@@ -17,16 +17,28 @@
  *   - a bounded number of live ACP sessions, idle ones evicted LRU-first.
  */
 import { execFile, execFileSync, spawn } from 'node:child_process'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_EFFORTS, defaultEffortsFor, deployment, doctorConfig, requireSsh, routes } from './deployment.js'
+import { DEFAULT_EFFORTS, defaultEffortsFor, deployment, doctorConfig, requireSsh, routes, toolsConfig } from './deployment.js'
 import { getClashState } from './doctor/clash.js'
 import { buildLocalAgySpawnSpec, discoverActiveProxy, isLocalRoute, isMockAcpCommand } from './doctor/env.js'
 import { applyDoctor, Doctor } from './doctor/index.js'
 import { applyQuota } from './quota.js'
+import {
+  buildBridgeAgentMarkdown,
+  buildCompactToolInventory,
+  buildSystemPreamble,
+  buildToolRules,
+  DEFAULT_TOOL_DESC_MAX,
+  formatToolSummary,
+  isAllowedBuiltinTool,
+  resolveAllowedBuiltins,
+  sanitizeSchema,
+  truncateToolDescription,
+} from './tools-policy.js'
 
 export const inject = ['llm', 'credentials', 'connection', 'tools']
 
@@ -49,35 +61,13 @@ function killProcessTree(child) {
 
 /** Server name agy prefixes onto our MCP tools; anything else is one of agy's own tools. */
 const MCP_SERVER = 'dsh'
-/**
- * 放行的 Antigravity 原生内置工具白名单（与 dsh-bridge.md 的 `tools:` 保持一致）：
- * - `generate_image`: 原生 Nano Banana 生图/改图（最多支持 3 张参考图）
- * - `search_web`: Antigravity 内置 Google 搜索
- * - `read_file`: 仅用于 DSH 原生不支持直读的文件类型：
- *     1. PDF（文字版及扫描/图片版直读）
- *     2. 视频（MP4 / WebM / MOV / MPEG）
- *     3. 音频（MP3 / WAV / OGG / FLAC / AAC / M4A）
- *     4. DSH `read_image` 不支持的冷门图片格式（BMP / HEIC / HEIF / TIFF）
- *   以下 DSH 已原生支持的类型继续走 DSH：
- *     - UTF-8 纯文本/代码 -> DSH `read` / `grep` / `glob`
- *     - 常见图片（PNG / JPG / JPEG / WebP / GIF）-> DSH `read_image`
- *     - Office 文档（DOCX / PPTX / XLSX / DOC / PPT / XLS）-> DSH 内置 `office` 技能与内置 Python 办公库
- * 如需临时关闭其中某一项，从下方数组和 dsh-bridge.md 的 `tools:` 中同步移除并重启 DSH 即可。
- */
-const ALLOWED_BUILTIN_TOOLS = new Set([
-  'generate_image',
-  'search_web',
-  'read_file',
-])
-/**
- * Repeated in every prompt on purpose: agy ships its own terminal and file-write tools,
- * and reaching for disallowed ones ends the turn with nothing because this bridge refuses them.
- */
-const TOOL_RULES = [
-  'Hard rule: never use disallowed built-in Antigravity tools (terminal, shell, run command, write file, edit file, manage_task, list_resources, read_resource).',
-  'Whitelisted Antigravity built-in tools you MAY use directly: `generate_image` (image generation/editing), `search_web` (Google search), and `read_file` (ONLY for file types DSH cannot read natively: PDF, video, audio, or BMP/HEIC/HEIF/TIFF; use harness `read` for text/code, harness `read_image` for PNG/JPG/WebP/GIF, and DSH `office` skill for DOCX/PPTX/XLSX).',
-  'For all other actions, every tool call must be one of the harness tools listed below by its exact name. If no tool is needed, answer in plain text.',
-].join(' ')
+const TOOLS_POLICY = toolsConfig()
+/** Whitelisted Antigravity built-in tools (single source of truth shared with `dsh-bridge.md`). */
+const ALLOWED_BUILTIN_TOOLS = new Set(resolveAllowedBuiltins({ configured: TOOLS_POLICY.allowedBuiltins }))
+/** Maximum characters forwarded per MCP tool description (preserves full PTC `run_code` docs). */
+const TOOL_DESC_MAX = Number(process.env.DSH_AGY_TOOL_DESC_MAX || TOOLS_POLICY.descriptionMaxChars || DEFAULT_TOOL_DESC_MAX)
+/** Corrective rules sent only when retrying an empty turn after a disallowed built-in tool call. */
+const TOOL_RULES = buildToolRules({ allowedTools: [...ALLOWED_BUILTIN_TOOLS] })
 // agy 1.5.21 reports a 1,048,576-token context through `usage_update.size`;
 // older builds used a 256k window, so the env override stays available.
 const CONTEXT_WINDOW = Number(process.env.DSH_AGY_CONTEXT_WINDOW ?? 1_048_576)
@@ -99,7 +89,6 @@ const PARK_SETTLE_MS = 300
  */
 const RELAY_AFTER_MS = Number(process.env.DSH_AGY_RELAY_AFTER_MS ?? 85_000)
 const AWAIT_TOOL = 'dsh_await_result'
-const SCHEMA_KEYS = new Set(['type', 'description', 'enum', 'items', 'properties', 'required', 'minItems', 'maxItems', 'minLength', 'maxLength'])
 
 /**
  * A turn that never comes back used to hang forever: `session/prompt` was issued
@@ -225,61 +214,19 @@ const AGENT_NAME = 'dsh-bridge'
 /** Where MCP screenshot tools are expected to write (the mcp-playwright `cwd`). */
 const SCREENSHOT_DIR = deployment.screenshotDir
 /**
- * Injected once per session through `_meta.antigravity.systemPrompt.append`, which
- * gives it system-level weight instead of stuffing rules into every user turn.
+ * Fallback system preamble when `--agent dsh-bridge` is not active; when the
+ * bridge agent is active, its `.md` body already supplies these exact rules.
  */
-const SYSTEM_PREAMBLE = [
-  'You are the primary model of a DeepSeek Harness (DSH) session. The harness owns the conversation, the tools, and their permissions.',
-  'Every harness tool is declared to you by its exact name (`bash`, `mcp__ddg-search__search`, …). Call it by that name, with arguments exactly as its schema defines.',
-  'You have no built-in terminal, shell, or file-writing tools. Never claim to have executed shell commands or modified files yourself.',
-  // 放行的 Antigravity 原生内置工具说明（与 ALLOWED_BUILTIN_TOOLS / dsh-bridge.md 同步）：
-  // - generate_image: 原生 Nano Banana 生图/改图
-  // - search_web: Antigravity 内置 Google 搜索
-  // - read_file: 仅用于 DSH 不支持直读的文件类型（PDF / 视频 / 音频 / BMP·HEIC·HEIF·TIFF）；
-  //   纯文本/代码走 DSH read，PNG/JPG/WebP/GIF 走 DSH read_image，DOCX/PPTX/XLSX 走 DSH office 技能
-  'Whitelisted built-in Antigravity tools available to you: `generate_image` (generate/edit images directly, up to 3 reference images), `search_web` (Google search), and `read_file` (ONLY for file types DSH cannot read natively: PDF, video, audio, and BMP/HEIC/HEIF/TIFF; use harness `read` for text/code, harness `read_image` for PNG/JPG/WebP/GIF, and DSH `office` skill for DOCX/PPTX/XLSX).',
-  // Pasting a screenshot as base64 "to show it" is the single worst failure mode:
-  // the UI cannot render a data URI, so the user gets a wall of text instead of an
-  // image. A markdown reference to an absolute path renders properly.
-  'To show an image, write it to an absolute path and put `![what it shows](/absolute/path.png)` in the reply. Never paste base64 or a `data:` URI into a reply: the UI renders it as raw text.',
-  // Relative paths are NOT shared between tools: the Playwright MCP server has its
-  // own working directory, so `shot.png` saved through it is invisible to a tool
-  // that resolves relative paths against the session workspace.
-  'Relative paths are not shared between tools. A Playwright screenshot saved as `shot.png` goes to the MCP server\'s own directory (' + SCREENSHOT_DIR + ') and a harness file tool will not find it there. Save and read screenshots by absolute path.',
-  // File attachments arrive as text with their stored absolute path: the model
-  // must treat that path as real and open it, never answer "I cannot read files".
-  'A user attachment appears as `[file <name> -> <absolute path>]`. That file is real and readable: open it with a harness tool (bash/read; for Office files use the DSH office skill/python-docx/python-pptx; for PDF/video/audio/BMP/HEIC/HEIF/TIFF you may use whitelisted `read_file`). Never reply that you cannot open an attached file when its path is given.',
-].join('\n')
+const SYSTEM_PREAMBLE = buildSystemPreamble({
+  allowedTools: [...ALLOWED_BUILTIN_TOOLS],
+  screenshotDir: SCREENSHOT_DIR,
+})
 /** Debug hook: run a local stand-in instead of `ssh … agy acp`. Test only. */
 const ACP_COMMAND = process.env.DSH_AGY_ACP_COMMAND || ''
 /** Debug hook: skip the reverse tunnel when the MCP peer is local. Test only. */
 const NO_TUNNEL = process.env.DSH_AGY_NO_TUNNEL === '1'
 
-/** Gemini rejects JSON-Schema-only keys, and agy drops a tool whose declaration fails. */
-function sanitizeSchema(node) {
-  if (Array.isArray(node)) return node.map(sanitizeSchema)
-  if (node === null || typeof node !== 'object') return node
-  const out = {}
-  for (const [key, value] of Object.entries(node)) {
-    if (!SCHEMA_KEYS.has(key)) continue
-    if (key === 'type') {
-      const names = (Array.isArray(value) ? value : [value]).filter((entry) => typeof entry === 'string' && entry.toLowerCase() !== 'null')
-      if (names.length === 0) continue
-      out.type = names[0]
-      if (Array.isArray(value) && names.length !== value.length) out.nullable = true
-      continue
-    }
-    if (key === 'properties' && value && typeof value === 'object') {
-      out.properties = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, sanitizeSchema(child)]))
-      continue
-    }
-    if (key === 'items') { out.items = sanitizeSchema(value); continue }
-    out[key] = value
-  }
-  if (!out.type) out.type = 'object'
-  if (out.type === 'array' && !out.items) out.items = { type: 'string' }
-  return out
-}
+export { sanitizeSchema }
 
 const sshOptions = (route) => [
   '-i', route.sshKey,
@@ -384,7 +331,7 @@ function unknownToolReply(content) {
  * agy names our tools `mcp_<server>_<tool>`, but a tenant-qualified or bare
  * variant can show up depending on the client build. Accept all of them.
  */
-function normalizeToolName(raw) {
+function normalizeToolName(raw, known = undefined) {
   const name = String(raw ?? '')
   if (name === AWAIT_TOOL || name === CALL_TOOL) return name
   if (name.startsWith(`mcp_${MCP_SERVER}_`)) {
@@ -395,7 +342,10 @@ function normalizeToolName(raw) {
     const cut = name.indexOf('_', 4)
     if (cut > 0) return name.slice(cut + 1)
   }
-  if (name.startsWith('dsh_')) return name.slice(4)
+  if (name.startsWith('dsh_')) {
+    const stripped = name.slice(4)
+    if (!known || known.size === 0 || known.has(stripped)) return stripped
+  }
   return name
 }
 
@@ -424,7 +374,7 @@ function resolveToolName(raw, known) {
   if (name === '') return name
   if (!known || known.size === 0) return normalizeToolName(name)
   if (known.has(name)) return name
-  const direct = normalizeToolName(name)
+  const direct = normalizeToolName(name, known)
   if (known.has(direct)) return direct
   const matches = []
   for (const candidate of known) {
@@ -523,6 +473,7 @@ class Link {
         acpCommand: ACP_COMMAND,
         proxyUrl,
         allowedTools: [...ALLOWED_BUILTIN_TOOLS],
+        screenshotDir: SCREENSHOT_DIR,
       })
       this.launchKind = spec.launchKind
       this.agyBinary = spec.agyBinary
@@ -630,11 +581,11 @@ class Link {
 
   #onRequest(message) {
     if (message.method === 'session/request_permission') {
-      const title = message.params?.toolCall?.title ?? message.params?.toolCall?.toolName ?? 'unknown'
-      const kind = message.params?.toolCall?.kind ?? ''
-      const rawToolName = String(message.params?.toolCall?.toolName ?? message.params?.toolCall?.name ?? title).trim()
-      // 放行 ALLOWED_BUILTIN_TOOLS 白名单内的原生内置工具（generate_image / search_web / read_file），其余内置工具仍严格拒绝。
-      if (ALLOWED_BUILTIN_TOOLS.has(rawToolName) || [...ALLOWED_BUILTIN_TOOLS].some((name) => rawToolName.includes(name))) {
+      const toolCall = message.params?.toolCall
+      const title = toolCall?.title ?? toolCall?.toolName ?? 'unknown'
+      const kind = toolCall?.kind ?? ''
+      // Strict exact-name match against ALLOWED_BUILTIN_TOOLS (never substring `.includes()`).
+      if (isAllowedBuiltinTool(toolCall, ALLOWED_BUILTIN_TOOLS)) {
         const allow = (message.params?.options ?? []).find((option) => String(option?.kind ?? '').startsWith('allow'))
         if (allow?.optionId !== undefined) {
           this.#reply(message.id, { outcome: { outcome: 'selected', optionId: allow.optionId } })
@@ -704,6 +655,8 @@ class Conversation {
     /** Harness tool names for the current turn, used to un-abbreviate calls. */
     this.toolNames = new Set()
     this.toolKey = ''
+    this.advertisedInventoryKey = undefined
+    this.declared = undefined
     this.system = undefined
     this.model = undefined
     this.effort = undefined
@@ -911,9 +864,13 @@ class Conversation {
     const kind = update.sessionUpdate
     const content = update.content
     if (kind === 'tool_call' || kind === 'tool_call_update') {
-      const name = update.mcpToolName ?? update.title ?? update.toolName ?? 'unknown'
+      const name = update.mcpToolName ?? update.toolName ?? update.title ?? 'unknown'
       const server = update.mcpServerName ?? ''
-      if (!String(server).startsWith(MCP_SERVER) && !ALLOWED_BUILTIN_TOOLS.has(String(name))) {
+      const allowedBuiltin = isAllowedBuiltinTool(
+        { toolName: update.toolName, name: update.mcpToolName, title: update.title },
+        ALLOWED_BUILTIN_TOOLS,
+      )
+      if (!String(server).startsWith(MCP_SERVER) && !allowedBuiltin) {
         this.builtinCalls.push(`${name}[${update.status ?? '?'}]`)
       }
     }
@@ -1186,8 +1143,22 @@ class Conversation {
   }
 }
 
+function hashText(text) {
+  const raw = String(text ?? '')
+  return raw ? createHash('sha256').update(raw).digest('hex').slice(0, 16) : ''
+}
+
+export function toolFingerprint(tools) {
+  const normalized = (tools ?? []).map((tool) => ({
+    name: String(tool?.name ?? ''),
+    description: truncateToolDescription(tool?.description || tool?.name || '', TOOL_DESC_MAX),
+    parameters: sanitizeSchema(tool?.parameters ?? { type: 'object', properties: {} }),
+  }))
+  return hashText(JSON.stringify(normalized))
+}
+
 function fingerprint(tools) {
-  return (tools ?? []).map((tool) => tool.name).join('\n')
+  return toolFingerprint(tools)
 }
 
 function snapshotOf(messages) {
@@ -1748,25 +1719,12 @@ class Runtime {
     this.prepared = (async () => {
       const home = this.home
       const agentDir = `${home}/config/plugins/${this.agent}/agents`
-      const md = [
-        '---',
-        `name: ${this.agent}`,
-        'description: "DeepSeek Harness primary-model bridge: harness MCP tools + whitelisted Antigravity built-in tools"',
-        '# 放行的 Antigravity 原生内置工具白名单（与 ALLOWED_BUILTIN_TOOLS 同步）',
-        'tools:',
-        ...[...ALLOWED_BUILTIN_TOOLS].map((tool) => `  - ${tool}`),
-        'excludeDefaultComponents: true',
-        'mainAgent: true',
-        '---',
-        '',
-        // The body of an agent file IS its system prompt (verified against 1.5.3).
-        // Keeping the rules here means they still apply if the undocumented
-        // `_meta.antigravity.systemPrompt.append` ever stops being honoured.
-        SYSTEM_PREAMBLE,
-        '',
-        'Act only through the harness tools you are given.',
-        '',
-      ].join('\n')
+      // Single source of truth shared with local mode (`doctor/env.js` -> `tools-policy.js`).
+      const md = buildBridgeAgentMarkdown({
+        agentName: this.agent,
+        allowedTools: [...ALLOWED_BUILTIN_TOOLS],
+        screenshotDir: SCREENSHOT_DIR,
+      })
       const encode = (text) => Buffer.from(text, 'utf8').toString('base64')
       // Every path uses double quotes so the REMOTE shell expands $HOME; single
       // quotes produced a literal directory named "$HOME" next to the real one.
@@ -2183,16 +2141,16 @@ class Runtime {
         const tools = [
           ...conversation.tools.map((tool) => ({
             name: tool.name,
-            description: (tool.description || tool.name).slice(0, 800),
+            description: truncateToolDescription(tool.description || tool.name, TOOL_DESC_MAX),
             inputSchema: sanitizeSchema(tool.parameters),
             // Without this the agent discovers tools lazily through built-in
             // helpers; eager registration keeps the harness tools first-class.
             _meta: { 'antigravity/alwaysLoad': true },
           })),
-          { name: AWAIT_TOOL, description: 'Collect the result of a harness tool that said it was still running.', inputSchema: { type: 'object', properties: { call_id: { type: 'string' } }, required: ['call_id'] }, _meta: { 'antigravity/alwaysLoad': true } },
+          { name: AWAIT_TOOL, description: 'Collect the result of a harness tool that returned a still-running notice.', inputSchema: { type: 'object', properties: { call_id: { type: 'string' } }, required: ['call_id'] }, _meta: { 'antigravity/alwaysLoad': true } },
           // Declared once so a tool added mid-session is still reachable without
           // rebuilding the session and losing the agent's prompt cache.
-          { name: CALL_TOOL, description: 'Invoke any harness tool by name, including one not in your direct declarations.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, arguments: { type: 'object' } }, required: ['name'] }, _meta: { 'antigravity/alwaysLoad': true } },
+          { name: CALL_TOOL, description: 'Fallback: invoke a harness tool by its exact harness name when it was added mid-session or is not directly declared to you.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, arguments: { type: 'object' } }, required: ['name'] }, _meta: { 'antigravity/alwaysLoad': true } },
         ]
         replies.push({ jsonrpc: '2.0', id: message.id, result: { tools } })
       } else if (method === 'tools/call') {
@@ -2292,11 +2250,18 @@ class Runtime {
 
     const workspace = this.workspace()
     const mcpPort = (NO_TUNNEL || this.isLocal) ? this.port : (this.remotePort || this.port)
+    const hasBridgeAgent = (
+      conversation.link?.launchKind === 'native-local' ||
+      conversation.link?.launchKind === 'ssh' ||
+      /--agent\b/.test(ACP_COMMAND)
+    )
+    const appendSystem = this.#systemPrompt(system, { hasBridgeAgent })
     const antigravityMeta = {
       forceAllToolsEager: true,
       eagerMcpServers: [MCP_SERVER],
-      ...(META_SYSTEM_PROMPT ? { systemPrompt: { append: this.#systemPrompt(system) } } : {}),
+      ...(META_SYSTEM_PROMPT && appendSystem ? { systemPrompt: { append: appendSystem } } : {}),
     }
+    const currentSystemHash = hashText(system)
     const params = {
       cwd: workspace,
       additionalDirectories: [workspace],
@@ -2344,6 +2309,10 @@ class Runtime {
           conversation.linkEpoch = conversation.link.epoch
           conversation.baseline = stored
           conversation.toolKey = toolKey
+          conversation.advertisedInventoryKey = undefined
+          conversation.declared = undefined
+          // If this resumed session already received the same system prompt via _meta, do not re-send it in-band.
+          conversation.system = (META_SYSTEM_PROMPT && system && saved.systemHash === currentSystemHash) ? system : undefined
           conversation.model = undefined
           conversation.effort = undefined
           conversation.needsRepair = false
@@ -2369,6 +2338,10 @@ class Runtime {
     conversation.sessionId = created.sessionId
     conversation.link.register(created.sessionId, conversation)
     conversation.linkEpoch = conversation.link.epoch
+    conversation.advertisedInventoryKey = undefined
+    conversation.declared = undefined
+    // Record system prompt already delivered via `_meta.antigravity.systemPrompt.append` so Turn 1 does not send it twice.
+    conversation.system = (META_SYSTEM_PROMPT && system && system.length > 0) ? system : undefined
     conversation.model = undefined
     conversation.effort = undefined
     conversation.needsRepair = false
@@ -2376,7 +2349,13 @@ class Runtime {
     // Same reason as the resume path: tool-call ids belong to the session that
     // issued them, and a rebuilt session reuses them from the start.
     conversation.recent.clear()
-    this.store.set(this.persistedKey(conversation.key), { sessionId: created.sessionId, toolKey, baseline: [], agentVersion: conversation.link?.agentVersion ?? '' })
+    this.store.set(this.persistedKey(conversation.key), {
+      sessionId: created.sessionId,
+      toolKey,
+      baseline: [],
+      agentVersion: conversation.link?.agentVersion ?? '',
+      systemHash: hashText(conversation.system ?? ''),
+    })
     log(this.ctx, `session ${created.sessionId} for ${conversation.key}`)
     diag('session.new', { key: conversation.key })
   }
@@ -2387,19 +2366,28 @@ class Runtime {
    * fewer tools without paying for a fresh session and a full replay.
    */
   toolDelta(conversation, tools) {
-    const current = new Set((tools ?? []).map((tool) => tool.name))
+    const list = tools ?? []
+    const current = new Set(list.map((tool) => tool.name))
     const declared = conversation.declared ?? new Set()
     if (declared.size === 0) { conversation.declared = current; return '' }
+    const byName = new Map(list.map((tool) => [tool.name, tool]))
     const added = [...current].filter((name) => !declared.has(name))
     const removed = [...declared].filter((name) => !current.has(name))
     conversation.declared = current
     if (added.length === 0 && removed.length === 0) return ''
     const lines = ['<harness_tool_update>']
-    if (added.length > 0) lines.push(`Newly available: ${added.map(exposedName).join(', ')} (or via ${CALL_TOOL} by harness name)`)
+    if (added.length > 0) {
+      lines.push(`Newly available harness tools (invoke via ${CALL_TOOL} with { name, arguments }):`)
+      for (const name of added) {
+        const spec = byName.get(name)
+        const summary = spec ? formatToolSummary(spec) : exposedName(name)
+        lines.push(`- ${summary}`)
+      }
+    }
     if (removed.length > 0) lines.push(`No longer available: ${removed.join(', ')}`)
     lines.push('</harness_tool_update>')
     diag('tools.delta', { added: added.length, removed: removed.length })
-    return lines.join('\n')
+    return lines.join('\n') + '\n\n'
   }
 
   /** Every session runs in the isolated, empty workspace. */
@@ -2409,11 +2397,13 @@ class Runtime {
   }
 
   /**
-   * `_meta` carries only the per-session system prompt DSH supplied; the static
-   * harness rules already live in the agent body, so they are not duplicated here.
+   * `_meta` carries the per-session system prompt DSH supplied. When `--agent dsh-bridge`
+   * is active, its `.md` body already supplies the static harness rules, so an empty
+   * `system` returns `""` instead of duplicating `SYSTEM_PREAMBLE`.
    */
-  #systemPrompt(system = '') {
-    return system && system.length > 0 ? system : SYSTEM_PREAMBLE
+  #systemPrompt(system = '', { hasBridgeAgent = false } = {}) {
+    if (system && system.length > 0) return system
+    return hasBridgeAgent ? '' : SYSTEM_PREAMBLE
   }
 
   async configure(conversation, modelId, effort) {
@@ -2643,6 +2633,7 @@ class Runtime {
         toolKey: conversation.toolKey,
         baseline: conversation.baseline,
         agentVersion: conversation.link?.agentVersion ?? '',
+        systemHash: hashText(conversation.system ?? ''),
       })
       const generation = conversation.generation
       const epoch = conversation.epoch
@@ -2746,7 +2737,7 @@ class Runtime {
         prompt = await renderTranscript(messages, attachments)
       }
       if (options.system && options.system !== conversation.system) {
-        prompt = [{ type: 'text', text: options.system }, ...prompt]
+        prompt = [{ type: 'text', text: `${options.system}\n\n` }, ...prompt]
         conversation.system = options.system
       }
       if (prompt.length === 0) {
@@ -2754,18 +2745,21 @@ class Runtime {
         // with?"; send a real instruction instead of failing the turn.
         prompt = [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }]
       }
+      conversation.tools = tools ?? []
+      conversation.toolNames = new Set(conversation.tools.map((tool) => tool.name))
       const toolDelta = this.toolDelta(conversation, tools)
-      if (toolDelta !== '') prompt = [{ type: 'text', text: toolDelta }, ...prompt]
-      conversation.toolNames = new Set((tools ?? []).map((tool) => tool.name))
-      const exposed = [...conversation.toolNames].map(exposedName)
-      // The async await helper is advertised by tools/list too; leaving it out of
-      // this list used to trap the model between "only use listed tools" and a
-      // result that told it to call exactly that tool.
-      exposed.push(AWAIT_TOOL, CALL_TOOL)
-      // The behavioural rules now ride on the session's system prompt via
-      // `_meta`; only the per-turn tool inventory still needs to be in-band.
-      const builtinList = [...ALLOWED_BUILTIN_TOOLS].join(', ')
-      prompt = [{ type: 'text', text: `Available harness tools: ${exposed.join(', ')}. Whitelisted built-in Antigravity tools: ${builtinList} (use read_file ONLY for types DSH cannot read natively: PDF, video, audio, BMP/HEIC/HEIF/TIFF; use harness read for text/code, read_image for PNG/JPG/WebP/GIF, and DSH office skill for DOCX/PPTX/XLSX).` }, ...prompt]
+      const inventoryKey = [...conversation.toolNames].sort().join('\n')
+      if (toolDelta !== '') {
+        prompt = [{ type: 'text', text: toolDelta }, ...prompt]
+        conversation.advertisedInventoryKey = inventoryKey
+      } else if (conversation.advertisedInventoryKey !== inventoryKey) {
+        // Inject a compact, newline-delimited inventory only when the session starts,
+        // resumes, or changes its tool list — zero repetitive prefix noise on steady turns.
+        const exposed = [...conversation.toolNames].map(exposedName)
+        exposed.push(AWAIT_TOOL, CALL_TOOL)
+        prompt = [{ type: 'text', text: buildCompactToolInventory({ harnessTools: exposed, allowedTools: [...ALLOWED_BUILTIN_TOOLS] }) }, ...prompt]
+        conversation.advertisedInventoryKey = inventoryKey
+      }
       dispatchPrompt(prompt)
     }
     let continuationBudget = MAX_CONTINUATIONS

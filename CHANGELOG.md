@@ -1,5 +1,15 @@
 # Changelog
 
+## 5.7.0
+
+- **工具注入核心优化（`tools-policy.js` + `index.js` + `doctor/env.js` + `deployment.js`）**：
+  - **移除 800 字符硬截断 & 修复复杂 Schema 失真**：MCP `tools/list` 描述上限由 800 提升至 8000 字符（可通过 `DSH_AGY_TOOL_DESC_MAX` 或本地配置 `tools.descriptionMaxChars` 调整），完整保留 DSH PTC `run_code` 全量使用规范；升级 `sanitizeSchema()`，正确处理 `const`、可空 `anyOf`/`oneOf` 及字面量联合类型，不再误转为 `{ type: "object" }`。
+  - **消除 System Prompt 重复注入与每轮前缀粘连（直接节省 Token 额度）**：修复首轮 `options.system` 在 `_meta.antigravity.systemPrompt.append` 与首条用户消息中双倍发送的 bug；启用 `--agent dsh-bridge` 时不再把 `SYSTEM_PREAMBLE` 重复拼接在 `dsh-bridge.md` 后方；每轮工具清单精简为独立 `<harness_tools>` XML 块并带 `\n\n` 分隔（不再与用户正文粘连），且仅在会话建立/恢复/变更时发送，稳态后续轮次零额外前缀开销。
+  - **单一配置真源 & 自动同步 `dsh-bridge.md`**：抽取 `tools-policy.js` 统一管理本地与远端 SSH 模式的白名单与提示词模板（支持 `antigravity-acp.local.json` `tools.allowedBuiltins` 或 `DSH_AGY_ALLOWED_BUILTINS` 统一配置）；`ensureLocalBridgeAgent()` 自动创建空的 `config/mcp_config.json` 隔离外部 MCP，并在插件升级或白名单变更时自动同步托管版/旧版 `dsh-bridge.md`（保留用户手写自定义文件）。
+  - **收紧运行时权限门禁**：`session/request_permission` 与 `session/update` 改为精确工具名匹配（`isAllowedBuiltinTool`），移除不安全的 `.includes()` 子串放行。
+  - **增强中途工具变更与 Schema 指纹**：`<harness_tool_update>` 附带新增工具的参数签名与简短描述；`toolFingerprint()` 纳入描述与参数 Schema 哈希，确保跨重启感知参数更新。
+  - 新增 `test/tool-injection.test.mjs`（20 项断言），全量 15 组自动化测试与实机 `agy 1.6.0` 端到端验证全部通过。
+
 ## 5.6.2
 
 - **按官方 `agy 1.6.0` CLI 校准每个模型的思考档位（`deployment.js` + `index.js`）**：

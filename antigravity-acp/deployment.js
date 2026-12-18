@@ -209,6 +209,24 @@ export function doctorConfig() {
   return normalizeDoctorConfig(current.doctor)
 }
 
+export function normalizeToolsConfig(raw) {
+  const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const allowedBuiltins = Array.isArray(source.allowedBuiltins)
+    ? normalizeStringList(source.allowedBuiltins)
+    : undefined
+  const descRaw = Number(source.descriptionMaxChars)
+  const descriptionMaxChars = Number.isFinite(descRaw) && descRaw >= 256 ? Math.floor(descRaw) : undefined
+  return {
+    allowedBuiltins,
+    descriptionMaxChars,
+  }
+}
+
+export function toolsConfig() {
+  const current = readLocalConfig()
+  return normalizeToolsConfig(current.tools)
+}
+
 export function saveDoctorConfig(patch) {
   const current = doctorConfig()
   const nextRaw = {

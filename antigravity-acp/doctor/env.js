@@ -11,10 +11,11 @@
  * - Automatic creation of local `dsh-bridge.md` agent definition on first launch
  */
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
+import { buildBridgeAgentMarkdown, DEFAULT_ALLOWED_BUILTIN_TOOLS, isManagedBridgeAgentFile } from '../tools-policy.js'
 
 const COMMON_PROXY_PORTS = [7897, 7890, 7898, 10809, 10808, 2080, 1081, 8080]
 const SYSTEM_PROXY_CACHE_MS = 15_000
@@ -414,40 +415,31 @@ export function defaultAgyHome(route = null, env = process.env) {
 }
 
 /**
- * Ensure the local `dsh-bridge.md` agent definition exists so first-time users
- * can run native local `agy acp` without manually creating any files.
- * Never overwrites an existing customized file.
+ * Ensure the local `dsh-bridge.md` agent definition and isolated `mcp_config.json`
+ * exist so first-time users can run native local `agy acp` cleanly.
+ * Managed or legacy auto-generated `dsh-bridge.md` files stay in sync with the
+ * configured whitelist; custom hand-authored files are preserved untouched.
  */
 export function ensureLocalBridgeAgent({
   agyHome = defaultAgyHome(),
   agentName = 'dsh-bridge',
-  allowedTools = ['generate_image', 'search_web', 'read_file'],
+  allowedTools = [...DEFAULT_ALLOWED_BUILTIN_TOOLS],
+  screenshotDir = '',
 } = {}) {
-  const agentsDir = join(agyHome, 'config', 'agents')
+  const configDir = join(agyHome, 'config')
+  const agentsDir = join(configDir, 'agents')
   const agentFile = join(agentsDir, `${agentName}.md`)
-  if (existsSync(agentFile)) return agentFile
   mkdirSync(agentsDir, { recursive: true })
-  const toolYaml = allowedTools.map((t) => `  - ${t}`).join('\n')
-  const content = [
-    '---',
-    `name: ${agentName}`,
-    'description: "DeepSeek Harness primary-model bridge: harness MCP tools + whitelisted Antigravity built-in tools"',
-    'tools:',
-    toolYaml,
-    'excludeDefaultComponents: true',
-    'mainAgent: true',
-    'subagent: false',
-    '---',
-    '',
-    'You are the primary model of a DeepSeek Harness (DSH) session. The harness owns the conversation, the tools, and their permissions.',
-    'Every harness tool is declared to you via MCP. Act primarily through the harness MCP tools you are given.',
-    'Three Antigravity built-in tools are explicitly whitelisted for you:',
-    '- `generate_image`: Use directly when the user asks to generate or edit images (supports up to 3 reference images via `image_paths`). Present the result with `![description](/absolute/path.png)` or copy it into the workspace if requested.',
-    '- `search_web`: Allowed alongside the harness `web_search` tool for Google web search.',
-    '- `read_file`: Use ONLY for file types that DSH cannot natively read directly: PDF (including scanned/image PDFs), video (MP4/WebM/MOV/MPEG), audio (MP3/WAV/OGG/FLAC/AAC/M4A), and image formats unsupported by DSH `read_image` (BMP/HEIC/HEIF/TIFF). For all types DSH supports, always use DSH tools/skills instead: harness `read` / `grep` / `glob` for UTF-8 text and code, harness `read_image` for PNG/JPG/JPEG/WebP/GIF, and the DSH `office` skill plus bundled Python for DOCX/PPTX/XLSX/DOC/PPT/XLS.',
-    'Never use any other built-in Antigravity tool (such as `manage_task`, `list_resources`, `read_resource`, shell, or file-write tools).',
-    '',
-  ].join('\n')
+  // Keep an empty local mcp_config.json so agy never inherits unrelated global MCP servers.
+  const mcpConfigFile = join(configDir, 'mcp_config.json')
+  if (!existsSync(mcpConfigFile)) writeFileSync(mcpConfigFile, '', 'utf8')
+  const content = buildBridgeAgentMarkdown({ agentName, allowedTools, screenshotDir })
+  if (existsSync(agentFile)) {
+    try {
+      const existing = readFileSync(agentFile, 'utf8')
+      if (!isManagedBridgeAgentFile(existing) || existing === content) return agentFile
+    } catch { return agentFile }
+  }
   writeFileSync(agentFile, content, 'utf8')
   return agentFile
 }
@@ -498,7 +490,8 @@ export function buildLocalAgySpawnSpec({
   route = {},
   acpCommand = process.env.DSH_AGY_ACP_COMMAND || '',
   proxyUrl = '',
-  allowedTools = ['generate_image', 'search_web', 'read_file'],
+  allowedTools = [...DEFAULT_ALLOWED_BUILTIN_TOOLS],
+  screenshotDir = '',
   env = process.env,
   platform = process.platform,
   ensureAgent = true,
@@ -506,9 +499,21 @@ export function buildLocalAgySpawnSpec({
   const spawnEnv = buildProxyEnv(proxyUrl, env)
 
   if (acpCommand && acpCommand.trim()) {
-    const rewritten = isMockAcpCommand(acpCommand)
+    const isMock = isMockAcpCommand(acpCommand)
+    const rewritten = isMock
       ? acpCommand
       : rewriteStaleProxyInCommand(acpCommand, proxyUrl)
+    if (!isMock && ensureAgent) {
+      const agentMatch = /--agent(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/.exec(rewritten)
+      if (agentMatch) {
+        const parsedAgent = agentMatch[1] || agentMatch[2] || agentMatch[3]
+        const homeMatch = /--gemini-dir(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/.exec(rewritten)
+        const parsedHome = homeMatch ? (homeMatch[1] || homeMatch[2] || homeMatch[3]) : defaultAgyHome(route, env)
+        try {
+          ensureLocalBridgeAgent({ agyHome: parsedHome, agentName: parsedAgent, allowedTools, screenshotDir })
+        } catch { /* best effort */ }
+      }
+    }
     const shBin = resolveShellBinary({ env, platform })
     return {
       launchKind: isMockAcpCommand(acpCommand) ? 'mock-local' : 'command-local',
@@ -525,7 +530,7 @@ export function buildLocalAgySpawnSpec({
   const agentName = String(route.agent || 'dsh-bridge').trim() || 'dsh-bridge'
   if (ensureAgent) {
     try {
-      ensureLocalBridgeAgent({ agyHome, agentName, allowedTools })
+      ensureLocalBridgeAgent({ agyHome, agentName, allowedTools, screenshotDir })
     } catch { /* best effort; agy still runs without custom dir if unwritable */ }
   }
 

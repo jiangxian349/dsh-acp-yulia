@@ -1,6 +1,6 @@
 {
   "name": "dsh-antigravity-acp",
-  "version": "5.6.2",
+  "version": "5.7.0",
   "license": "MIT",
   "type": "module",
   "description": "Gemini & Claude through the official Antigravity ACP server (zero-config local agy or SSH). Auto proxy discovery, Clash node priority failover & doctor, local CLI quota without a remote bridge, and local DSH tool execution.",
