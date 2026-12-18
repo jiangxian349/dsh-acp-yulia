@@ -9,9 +9,33 @@ window.__ModuleLoader__.load({
     const POLL_MS = 300_000
 
     /* ---------------- shared subscription store ---------------- */
+    function accountsOf(data) {
+      if (!data) return []
+      if (Array.isArray(data.accounts)) return data.accounts
+      if (data.gemini || data.claude) {
+        return [{
+          provider: 'antigravity',
+          ok: Boolean(data.ok),
+          error: data.error,
+          gemini: data.gemini ?? null,
+          claude: data.claude ?? null,
+        }]
+      }
+      return []
+    }
+
+    function hasValidQuota(data) {
+      if (!data?.ok) return false
+      if (typeof data.anyQuotaOk === 'boolean') return data.anyQuotaOk
+      return accountsOf(data).some((account) => account?.ok && (account.gemini || account.claude))
+    }
+
     let snapshot = readCache()
+    let lastGoodSnapshot = hasValidQuota(snapshot?.data) ? snapshot : null
     let lastError = null
     let inFlight = null
+    let inFlightForce = false
+    let requestSeq = 0
     const listeners = new Set()
 
     function readCache() {
@@ -25,12 +49,19 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function publish(next) {
-      snapshot = next
-      try { window.localStorage.setItem(CACHE_KEY, JSON.stringify(next)) } catch {}
-      for (const listener of listeners) {
+    function notify() {
+      for (const listener of [...listeners]) {
         try { listener() } catch {}
       }
+    }
+
+    function publish(next) {
+      snapshot = next
+      if (hasValidQuota(next?.data)) {
+        lastGoodSnapshot = next
+        try { window.localStorage.setItem(CACHE_KEY, JSON.stringify(next)) } catch {}
+      }
+      notify()
     }
 
     function subscribe(listener) {
@@ -39,7 +70,8 @@ window.__ModuleLoader__.load({
     }
 
     async function refresh({ force = false } = {}) {
-      if (inFlight && !force) return inFlight
+      if (inFlight && (!force || inFlightForce)) return inFlight
+      const seq = ++requestSeq
       const task = (async () => {
         try {
           const response = await fetch('/api/agy-subscription/status', {
@@ -47,19 +79,31 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(force ? { force: true } : {}),
           })
-          const data = await response.json()
-          lastError = data.ok ? null : (data.error ?? `HTTP ${response.status}`)
+          const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
+          if (seq !== requestSeq) return { ok: Boolean(response.ok && data?.ok), data, stale: true }
+          const ok = Boolean(response.ok && data?.ok)
+          const err = ok ? null : (data?.error ?? `HTTP ${response.status}`)
+          lastError = err
           publish({ data, at: Date.now() })
+          return { ok, data, error: err }
         } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error)
-          for (const listener of listeners) {
-            try { listener() } catch {}
+          const err = error instanceof Error ? error.message : String(error)
+          if (seq === requestSeq) {
+            lastError = err
+            notify()
           }
+          return { ok: false, data: null, error: err }
         } finally {
-          if (inFlight === task) inFlight = null
+          if (inFlight === task) {
+            inFlight = null
+            inFlightForce = false
+            notify()
+          }
         }
       })()
       inFlight = task
+      inFlightForce = Boolean(force)
+      notify()
       return task
     }
 
@@ -77,7 +121,13 @@ window.__ModuleLoader__.load({
         }, POLL_MS)
         return () => { off(); window.clearInterval(timer) }
       }, [])
-      return { state: snapshot, error: lastError }
+      return {
+        state: snapshot,
+        lastGood: lastGoodSnapshot,
+        error: lastError,
+        refreshing: inFlight !== null,
+        manualRefreshing: inFlight !== null && inFlightForce,
+      }
     }
 
     /* ---------------- doctor & clash API helper ---------------- */
@@ -716,7 +766,7 @@ window.__ModuleLoader__.load({
 
     /* ---------------- settings panel ---------------- */
     function Panel() {
-      const { state, error } = useSubscription()
+      const { state, error, manualRefreshing } = useSubscription()
       const [busy, setBusy] = React.useState(false)
       const [doctorState, setDoctorState] = React.useState(null)
 
@@ -791,9 +841,9 @@ window.__ModuleLoader__.load({
           h('button', {
             type: 'button',
             onClick: manualRefresh,
-            disabled: busy,
-            style: btnStyle(busy),
-          }, busy ? '刷新中…' : '刷新')))
+            disabled: busy || manualRefreshing,
+            style: btnStyle(busy || manualRefreshing),
+          }, (busy || manualRefreshing) ? '刷新中…' : '刷新')))
 
       if (!loadingQuota && !data.ok) {
         return h('div', { style: { maxWidth: '720px' } }, header,
@@ -922,8 +972,104 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------- composer badge ---------------- */
+    const BADGE_STYLE_ID = 'dsh-agy-quota-badge-style'
+    function ensureBadgeStyles() {
+      if (typeof document === 'undefined' || !document.head) return
+      if (document.getElementById(BADGE_STYLE_ID)) return
+      const style = document.createElement('style')
+      style.id = BADGE_STYLE_ID
+      style.textContent = [
+        '@keyframes dsh-agy-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }',
+        '.dsh-agy-badge {',
+        '  display: inline-flex; align-items: center; gap: 5px;',
+        '  font-size: 12px; line-height: 1.4; padding: 2px 6px;',
+        '  border-radius: 6px; border: none; background: transparent; color: inherit;',
+        '  opacity: 0.72; white-space: nowrap; font-variant-numeric: tabular-nums;',
+        '  cursor: pointer; transition: opacity 150ms ease, background-color 150ms ease;',
+        '}',
+        '.dsh-agy-badge:hover:not(:disabled) { opacity: 0.98; background: rgba(128,128,128,0.14); }',
+        '.dsh-agy-badge:active:not(:disabled) { background: rgba(128,128,128,0.22); }',
+        '.dsh-agy-badge:focus-visible { outline: 1px solid rgba(128,128,128,0.55); outline-offset: 1px; }',
+        '.dsh-agy-badge[data-busy="true"] { cursor: progress; opacity: 0.88; }',
+        '.dsh-agy-spin { animation: dsh-agy-spin 0.85s linear infinite; transform-origin: center; }',
+      ].join('\n')
+      document.head.appendChild(style)
+    }
+
+    function RefreshIcon({ spinning = false }) {
+      return h('svg', {
+        width: 12,
+        height: 12,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.6,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        className: spinning ? 'dsh-agy-spin' : undefined,
+        style: { flexShrink: 0, opacity: spinning ? 0.95 : 0.6 },
+      },
+        h('path', { d: 'M13.5 8a5.5 5.5 0 1 1-1.45-3.72' }),
+        h('path', { d: 'M13.5 2.5v2.8h-2.8' }),
+      )
+    }
+
+    function CheckIcon() {
+      return h('svg', {
+        width: 12,
+        height: 12,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: '#3fb950',
+        strokeWidth: 2,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        style: { flexShrink: 0 },
+      },
+        h('path', { d: 'M3.2 8.4l3.1 3.1 6.5-6.8' }),
+      )
+    }
+
+    function WarnIcon() {
+      return h('svg', {
+        width: 12,
+        height: 12,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: '#d29922',
+        strokeWidth: 1.6,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        style: { flexShrink: 0 },
+      },
+        h('circle', { cx: 8, cy: 8, r: 5.8 }),
+        h('path', { d: 'M8 5.2v3.3' }),
+        h('path', { d: 'M8 10.9h.01' }),
+      )
+    }
+
+    function pickAccount(accounts, provider) {
+      if (!Array.isArray(accounts) || accounts.length === 0) return null
+      return accounts.find((account) => account.provider === provider)
+        ?? (provider === 'antigravity' || provider === 'gemini' ? accounts[0] : null)
+    }
+
+    function pickWindowPair(account, currentModel) {
+      if (!account?.ok) return null
+      return /claude/i.test(currentModel) && account.claude ? account.claude : account.gemini
+    }
+
+    function isAntigravityProvider(provider, accounts) {
+      if (!provider) return false
+      if (provider === 'antigravity' || provider === 'gemini') return true
+      return Array.isArray(accounts) && accounts.some((account) => account.provider === provider)
+    }
+
     function Badge({ directory }) {
-      const { state } = useSubscription()
+      const { state, lastGood, error, manualRefreshing } = useSubscription()
       const modelState = React.useSyncExternalStore(
         (listener) => directory.subscribe(listener),
         () => directory.getSnapshot(),
@@ -931,34 +1077,123 @@ window.__ModuleLoader__.load({
       )
       const provider = modelState?.current?.provider
       const currentModel = String(modelState?.current?.model ?? modelState?.current?.id ?? '')
-      const data = state?.data
-      if (!data?.ok) return null
-      const accounts = Array.isArray(data.accounts) ? data.accounts : []
-      const selected = accounts.find((account) => account.provider === provider)
-        ?? (provider === 'antigravity' || provider === 'gemini' ? accounts[0] : null)
-      if (!selected?.ok) return null
-      const pair = /claude/i.test(currentModel) && selected.claude ? selected.claude : selected.gemini
-      const five = pair?.fiveHour
-      const weekly = pair?.weekly
-      if (!five && !weekly) return null
+      const [feedback, setFeedback] = React.useState('idle')
+      const [feedbackError, setFeedbackError] = React.useState(null)
+      const mountedRef = React.useRef(true)
+      const timerRef = React.useRef(null)
+
+      React.useEffect(() => {
+        ensureBadgeStyles()
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          if (timerRef.current) {
+            window.clearTimeout(timerRef.current)
+            timerRef.current = null
+          }
+        }
+      }, [])
+
+      React.useEffect(() => {
+        setFeedback('idle')
+        setFeedbackError(null)
+      }, [provider])
+
+      const data = state?.data ?? null
+      const accounts = accountsOf(data)
+      const fallbackAccounts = accountsOf(lastGood?.data)
+      if (!isAntigravityProvider(provider, accounts) && !isAntigravityProvider(provider, fallbackAccounts)) {
+        return null
+      }
+      if (state === null && lastGood === null) return null
+
+      const liveAccount = data?.ok ? pickAccount(accounts, provider) : null
+      const fallbackAccount = lastGood?.data?.ok ? pickAccount(fallbackAccounts, provider) : null
+      const livePair = pickWindowPair(liveAccount, currentModel)
+      const fallbackPair = pickWindowPair(fallbackAccount, currentModel)
+      const activePair = (livePair?.fiveHour || livePair?.weekly) ? livePair : fallbackPair
+      const usingFallback = activePair !== null && activePair !== livePair
+
+      const latestErr = !data?.ok
+        ? (error ?? data?.error ?? null)
+        : (liveAccount && !liveAccount.ok ? (liveAccount.error ?? '读取失败') : null)
+      const displayErr = feedback === 'err'
+        ? (feedbackError || latestErr || '刷新失败')
+        : (usingFallback || !activePair ? latestErr : null)
+
+      if (!activePair && !displayErr) return null
+
+      const handleRefresh = async (event) => {
+        event?.stopPropagation?.()
+        if (manualRefreshing) return
+        if (timerRef.current) {
+          window.clearTimeout(timerRef.current)
+          timerRef.current = null
+        }
+        setFeedback('idle')
+        setFeedbackError(null)
+        const result = await refresh({ force: true })
+        if (!mountedRef.current) return
+        const nextAccounts = accountsOf(result?.data)
+        const nextSelected = pickAccount(nextAccounts, provider)
+        const nextPair = pickWindowPair(nextSelected, currentModel)
+        const succeeded = Boolean(result?.ok && nextSelected?.ok && (nextPair?.fiveHour || nextPair?.weekly))
+        if (succeeded) {
+          setFeedback('ok')
+          timerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) setFeedback('idle')
+            timerRef.current = null
+          }, 1800)
+        } else {
+          setFeedback('err')
+          setFeedbackError(nextSelected?.error || result?.error || '额度刷新失败')
+        }
+      }
+
+      const five = activePair?.fiveHour ?? null
+      const weekly = activePair?.weekly ?? null
       const parts = []
       if (five) parts.push(`5h ${percent(five.remaining)}`)
       if (weekly) parts.push(`周 ${percent(weekly.remaining)}`)
-      const title = [five, weekly].filter(Boolean)
+      const label = parts.length > 0 ? parts.join(' · ') : (manualRefreshing ? '刷新额度中…' : '额度异常')
+
+      const detailLines = [five, weekly].filter(Boolean)
         .map((bucket) => `${bucket.label ?? bucket.window}：${percent(bucket.remaining)}，${remainingText(bucket.resetTime)}`)
-        .join('\n')
-      return h('span', {
-        title,
-        style: {
-          fontSize: '12px', opacity: 0.7, whiteSpace: 'nowrap',
-          fontVariantNumeric: 'tabular-nums', cursor: 'default',
-        },
-      }, parts.join(' · '))
+      const stamp = usingFallback ? lastGood?.at : state?.at
+      if (manualRefreshing) detailLines.push('正在刷新额度…')
+      else if (displayErr) detailLines.push(`刷新失败：${displayErr}（单击重试）`)
+      else if (feedback === 'ok') detailLines.push('已刷新（刚刚更新）· 单击再次刷新')
+      else detailLines.push(`${ago(stamp)} · 单击刷新额度`)
+
+      const icon = manualRefreshing
+        ? h(RefreshIcon, { spinning: true })
+        : displayErr
+          ? h(WarnIcon)
+          : feedback === 'ok'
+            ? h(CheckIcon)
+            : h(RefreshIcon, { spinning: false })
+
+      return h('button', {
+        type: 'button',
+        className: 'dsh-agy-badge',
+        title: detailLines.join('\n'),
+        disabled: manualRefreshing,
+        'aria-label': `刷新 Antigravity 额度（${label}）`,
+        'aria-busy': manualRefreshing ? 'true' : undefined,
+        'data-busy': manualRefreshing ? 'true' : undefined,
+        'data-status': manualRefreshing ? 'refreshing' : (displayErr ? 'error' : feedback),
+        onMouseDown: (event) => { event.preventDefault() },
+        onClick: handleRefresh,
+      },
+        h('span', null, label),
+        icon,
+      )
     }
 
     return {
       inject: ['slots', 'modelDirectories'],
       apply(ctx) {
+        ensureBadgeStyles()
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'agy-subscription',

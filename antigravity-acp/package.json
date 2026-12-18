@@ -1,6 +1,6 @@
 {
   "name": "dsh-antigravity-acp",
-  "version": "5.8.0",
+  "version": "5.8.1",
   "license": "MIT",
   "type": "module",
   "description": "Gemini & Claude through the official Antigravity ACP server (zero-config local agy or SSH). Auto proxy discovery, Clash node priority failover & doctor, local CLI quota without a remote bridge, and local DSH tool execution.",
@@ -47,7 +47,7 @@
     }
   },
   "scripts": {
-    "test": "node test/adapter.test.mjs && node test/capacity.test.mjs && node test/recovery.test.mjs && node test/model-switch.test.mjs && node test/turn-fence.test.mjs && node test/features.test.mjs && node test/file-attachment.test.mjs && node test/context-window.test.mjs && node test/front-stale.test.mjs && node test/session-lost-wording.test.mjs && node test/session-lost.test.mjs && node test/session-lost-budget.test.mjs && node test/prompt-shape.test.mjs && node test/doctor.test.mjs && node test/tool-injection.test.mjs && node test/native-progress-and-hot-reload.test.mjs",
+    "test": "node test/adapter.test.mjs && node test/capacity.test.mjs && node test/recovery.test.mjs && node test/model-switch.test.mjs && node test/turn-fence.test.mjs && node test/features.test.mjs && node test/file-attachment.test.mjs && node test/context-window.test.mjs && node test/front-stale.test.mjs && node test/session-lost-wording.test.mjs && node test/session-lost.test.mjs && node test/session-lost-budget.test.mjs && node test/prompt-shape.test.mjs && node test/doctor.test.mjs && node test/tool-injection.test.mjs && node test/native-progress-and-hot-reload.test.mjs && node test/client-badge.test.mjs",
     "test:real": "node test/real-host.mjs",
     "test:real:soak": "node test/real-soak.mjs"
   }
