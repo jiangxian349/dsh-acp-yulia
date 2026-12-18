@@ -5,23 +5,36 @@
     {
       "id": "primary",
       "provider": "antigravity",
-      "providerName": "Gemini on host A",
-      "modelId": "gemini-3.8-flash",
-      "modelName": "Gemini 3.8 Flash",
+      "providerName": "Gemini (AI Pro)",
+      "mode": "local",
+      "modelId": "gemini-4-neon",
+      "modelName": "Gemini 4 Neon",
+      "mcpPort": 0
+    },
+    {
+      "id": "remote-example",
+      "provider": "antigravity-ssh",
+      "providerName": "Gemini on Remote Host",
+      "mode": "ssh",
+      "modelId": "gemini-4-hydrogen",
+      "modelName": "Gemini 4 Hydrogen",
       "sshHost": "user@host-a",
       "sshKey": "/path/to/key-a",
       "mcpPort": 0,
       "quotaUrl": "http://127.0.0.1:<port>",
       "quotaCredential": "name-in-the-harness-credential-store"
-    },
-    {
-      "id": "second",
-      "provider": "antigravity-2",
-      "providerName": "Gemini on host B",
-      "modelName": "Gemini 3.8 Flash",
-      "sshHost": "user@host-b",
-      "sshKey": "/path/to/key-b",
-      "mcpPort": 0
     }
-  ]
+  ],
+  "doctor": {
+    "enabled": true,
+    "proxyUrl": "",
+    "clash": {
+      "enabled": true,
+      "group": "",
+      "nodePriority": [],
+      "disabledNodes": ["DIRECT", "REJECT"],
+      "controllerUrl": "",
+      "secret": ""
+    }
+  }
 }

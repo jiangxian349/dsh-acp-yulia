@@ -1,9 +1,9 @@
 {
   "name": "dsh-antigravity-acp",
-  "version": "5.5.18",
+  "version": "5.6.0",
   "license": "MIT",
   "type": "module",
-  "description": "Gemini through the official Antigravity ACP server over SSH. Any model id that agy accepts; Gemini 3.8 Flash is the default. Tools run locally. Shows the subscription quota.",
+  "description": "Gemini & Claude through the official Antigravity ACP server (zero-config local agy or SSH). Auto proxy discovery, Clash node priority failover & doctor, local CLI quota without a remote bridge, and local DSH tool execution.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/angusggsimid/dsh-antigravity-acp.git"
@@ -26,6 +26,7 @@
     "doctor/index.js",
     "doctor/clash.js",
     "doctor/auth.js",
+    "doctor/env.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.6.0
+
+- **零配置原生本地直启**：未配置 `sshHost` 时默认走本地模式，直接 `spawn(agy.exe, ...)` 启动官方 `agy acp`，彻底摆脱 Windows 下对 `sh.exe` / Git Bash PATH 与硬编码 `DSH_AGY_ACP_COMMAND` 的依赖；原生 Unicode 路径定位 `agy`，完整兼容含中文字符的用户目录（如 `C:\Users\尤海云`），并自动在隔离目录生成 `dsh-bridge.md`（同时放行白名单原生工具 `generate_image` / `search_web` / `read_file`）。
+- **免硬编码代理自动发现（`doctor/env.js`）**：按 Clash 实时 `mixed-port` → 插件配置 → 进程环境变量 → 系统代理（Windows WinInet 注册表 / macOS `scutil`）→ Clash TUN 直连 → 常见代理端口探测自动匹配；若旧 `DSH_AGY_ACP_COMMAND` 写死了过时端口会自动动态重写并给出告警。
+- **本地免额度桥实时额度（`quota.js` + `client.js`）**：本地模式未配置 `quotaUrl`/`quotaCredential` 时，直接通过自动匹配的代理调用 `agy -p "/usage" --output-format json` 与 `agy login --status`，完整解析并展示 **Gemini Models** 与 **Claude and GPT models** 全部配额组的 5h / 周进度和重置时间；设置页支持主动强刷，输入框角标按当前所选模型自动切换显示对应额度组；`gemini_quota` 工具同步支持本地直读。
+- **按需 4 层自动诊断与 Clash 节点优先级故障转移（`doctor/` + 设置页 UI）**：对话出错时按 L1（本地代理/MCP 桥）→ L2（Google 双端点连通性）→ L3（`agy` 登录态，仅提示不弹窗）→ L4（ACP 进程）自动排查；支持 Clash Verge / Mihomo Party / Nyanpasu / FlClash 命名管道、Unix Socket 及本地 YAML `external-controller`/`secret` 自动发现，支持自定义节点拖拽排序、单节点屏蔽与自动顺序切换（含单飞防抖与故障节点隔离）；内置 `antigravity_doctor` 工具。
+- **多模型默认目录与稳定性加固**：默认暴露完整 6 模型目录（Gemini 4 Neon / Carbon / Hydrogen / Argon、Claude Opus 5.5 / Sonnet 5.5）并支持 `low|medium|high|xhigh` 思考档位；动态读取 `antigravity-acp.local.json`；补齐 `AcpLink` spawn error 处理、本地模式隧道短路、精准原地剥离工具返回内嵌 base64 而保留周围有效文本；完整 14 组自动化测试全部通过。
+
 ## 5.5.18
 
 - agy 自更新后的自愈：前端进程若还在跑被改名的旧二进制，创建会话或切换 model/effort（都会重启 worker）会报
