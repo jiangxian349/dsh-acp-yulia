@@ -33,6 +33,7 @@ import {
   buildSystemPreamble,
   buildToolRules,
   DEFAULT_TOOL_DESC_MAX,
+  formatAttachmentHint,
   formatToolSummary,
   isAllowedBuiltinTool,
   resolveAllowedBuiltins,
@@ -1237,11 +1238,10 @@ async function blocksFromContent(content, attachments) {
       // upload, and the model can open it with bash/read (unzip, python-pptx, …).
       // Built-in tools do not exist here, so a bare name would be a dead end.
       const name = block.attachment?.name ?? ''
+      const mediaType = block.attachment?.mediaType ?? ''
       let hostPath
       try { hostPath = attachments?.fileHostPath?.(block.attachment) } catch { hostPath = undefined }
-      blocks.push({ type: 'text', text: hostPath
-        ? `[file ${name} -> ${hostPath}] The user attached this file; it exists at that absolute path. Inspect it with a harness tool (e.g. bash) instead of guessing.`
-        : `[file ${name}]` })
+      blocks.push({ type: 'text', text: formatAttachmentHint({ name, hostPath, mediaType, allowedTools: ALLOWED_BUILTIN_TOOLS }) })
     }
   }
   return blocks

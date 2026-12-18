@@ -12,7 +12,7 @@ Object.assign(process.env, {
   DSH_AGY_ACP_COMMAND: `node "${fileURLToPath(new URL('./mock-agy-acp.mjs', import.meta.url))}"`,
   DSH_AGY_NO_TUNNEL: '1',
   DSH_AGY_LOCAL_FILE: joinPath(tmpdir(), 'dsh-agy-test-none.json'),
-  DSH_AGY_MCP_PORT: '19991',
+  DSH_AGY_MCP_PORT: '19990',
   DSH_AGY_PROMPT_TIMEOUT_MS: '20000',
   DSH_AGY_MAX_SESSIONS: '16',
   DSH_AGY_MAX_SESSIONS_HARD: '32',
@@ -26,6 +26,7 @@ const { apply, sanitizeSchema, toolFingerprint } = await import('../index.js')
 const {
   DEFAULT_ALLOWED_BUILTIN_TOOLS,
   MANAGED_AGENT_MARKER,
+  formatAttachmentHint,
   formatToolSummary,
   isAllowedBuiltinTool,
   resolveAllowedBuiltins,
@@ -255,6 +256,14 @@ async function runTurn(sessionId, messages, { tools = [], system = '' } = {}) {
     'isAllowedBuiltinTool blocks substring lookalikes and command titles mentioning whitelisted names',
     blockedCases.every((v) => v === false),
     JSON.stringify(blockedCases),
+  )
+  const pdfNative = formatAttachmentHint({ name: 'paper.pdf', hostPath: '/tmp/paper.pdf', allowedTools: ['read_file'] })
+  const pdfNoNative = formatAttachmentHint({ name: 'paper.pdf', hostPath: '/tmp/paper.pdf', allowedTools: [] })
+  const audioNative = formatAttachmentHint({ name: 'voice.m4a', hostPath: '/tmp/voice.m4a', allowedTools: ['read_file'] })
+  record(
+    'formatAttachmentHint routes PDF/audio to native read_file only when read_file is whitelisted',
+    pdfNative.includes('whitelisted built-in `read_file`') && audioNative.includes('whitelisted built-in `read_file`') && !pdfNoNative.includes('read_file') && pdfNoNative.includes('Inspect it with a harness tool'),
+    'multimodal attachment routing ok',
   )
   record(
     'resolveAllowedBuiltins honors configured list and DSH_AGY_ALLOWED_BUILTINS=none',

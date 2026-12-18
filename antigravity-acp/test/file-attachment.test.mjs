@@ -38,6 +38,7 @@ const attachments = {
   async readImage() { return undefined },
   fileHostPath(ref) {
     if (ref?.name === 'missing.pptx') throw new Error('no stored object')
+    if (ref?.name && ref.name !== 'deck.pptx') return `/Users/agg/.dsh/attachments/v1/files/ab/abc/${ref.name}`
     return HOST_PATH
   },
 }
@@ -92,6 +93,31 @@ await turn('file-attach:fallback', [
 const fallback = logText().slice(from2)
 record('unresolvable file degrades to a bare name', fallback.includes('[file missing.pptx]') && !fallback.includes(HOST_PATH))
 record('unresolvable file does not fail the turn', fallback.includes('第二个附件'))
+
+const from3 = logText().length
+await turn('file-attach:multimodal', [
+  { type: 'text', text: '分析这两个多媒体附件' },
+  { type: 'file', attachment: { name: 'clip.mp4', mediaType: 'video/mp4' } },
+  { type: 'file', attachment: { name: 'scan.pdf', mediaType: 'application/pdf' } },
+])
+const mm = logText().slice(from3)
+record('video/PDF attachments guide the model to whitelisted native read_file', mm.includes('clip.mp4') && mm.includes('scan.pdf') && mm.includes('whitelisted built-in `read_file`'))
+
+const from4 = logText().length
+await turn('file-attach:code', [
+  { type: 'text', text: '看看脚本' },
+  { type: 'file', attachment: { name: 'app.ts', mediaType: 'text/typescript' } },
+])
+const codeLog = logText().slice(from4)
+record('code attachment guides the model to harness read/run_code', codeLog.includes('app.ts') && codeLog.includes('`read` / `run_code`'))
+
+const from5 = logText().length
+await turn('file-attach:image', [
+  { type: 'text', text: '看看截图' },
+  { type: 'file', attachment: { name: 'screen.png', mediaType: 'image/png' } },
+])
+const imgLog = logText().slice(from5)
+record('PNG file attachment guides the model to harness read_image', imgLog.includes('screen.png') && imgLog.includes('`read_image`'))
 
 const failed = results.filter((r) => !r.ok)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)

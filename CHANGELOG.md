@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.7.1
+
+- **附件按文件类型精准分流全模态工具（`tools-policy.js` + `index.js`）**：修复 `[file name -> path]` 附件提示词与系统全模态策略冲突的问题——PDF / 视频 / 音频 / BMP·HEIC·HEIF·TIFF 附件在放行 `read_file` 时直接引导走反重力原生全模态 `read_file`；常见图片引导走 DSH `read_image`；Office 文档引导走 DSH `office` 技能；其余代码/文本引导走 DSH `read` / `run_code`。
+
 ## 5.7.0
 
 - **工具注入核心优化（`tools-policy.js` + `index.js` + `doctor/env.js` + `deployment.js`）**：

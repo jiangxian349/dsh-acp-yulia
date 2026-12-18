@@ -337,6 +337,54 @@ export function buildToolRules({ allowedTools = DEFAULT_ALLOWED_BUILTIN_TOOLS } 
  * resumes, or changes its tool list (never repeated on every unchanged turn and
  * always terminated with `\n\n` so agy never glues it onto the user message).
  */
+const NATIVE_MULTIMODAL_EXTS = new Set([
+  '.pdf',
+  '.mp4', '.webm', '.mov', '.mpeg', '.mpg', '.avi', '.mkv', '.m4v',
+  '.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.opus', '.wma',
+  '.bmp', '.heic', '.heif', '.tif', '.tiff',
+])
+const NATIVE_MULTIMODAL_MIMES = /^(?:application\/pdf|video\/|audio\/|image\/(?:bmp|x-ms-bmp|heic|heif|tiff))$/i
+const DSH_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
+const DSH_IMAGE_MIMES = /^image\/(?:png|jpe?g|webp|gif)$/i
+const OFFICE_EXTS = new Set(['.docx', '.pptx', '.xlsx', '.doc', '.ppt', '.xls'])
+
+function extOf(filePath = '') {
+  const clean = String(filePath || '').trim().split(/[?#]/)[0]
+  const dot = clean.lastIndexOf('.')
+  const sep = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+  return dot > sep ? clean.slice(dot).toLowerCase() : ''
+}
+
+/**
+ * Route an attached file pointer `[file name -> hostPath]` to the right tool
+ * without contradicting the system-level multimodal policy:
+ * - PDF / video / audio / BMP·HEIC·HEIF·TIFF -> whitelisted built-in `read_file` (when enabled)
+ * - PNG / JPG / WebP / GIF -> harness `read_image`
+ * - Office docs (DOCX / PPTX / XLSX / DOC / PPT / XLS) -> harness `office` skill / Python
+ * - Everything else -> harness `read` / `run_code`
+ */
+export function formatAttachmentHint({
+  name = '',
+  hostPath = '',
+  mediaType = '',
+  allowedTools = DEFAULT_ALLOWED_BUILTIN_TOOLS,
+} = {}) {
+  if (!hostPath) return `[file ${name}]`
+  const ext = extOf(name) || extOf(hostPath)
+  const mime = String(mediaType || '').trim()
+  const allowedSet = allowedTools instanceof Set ? allowedTools : new Set(allowedTools)
+  if (allowedSet.has('read_file') && (NATIVE_MULTIMODAL_EXTS.has(ext) || NATIVE_MULTIMODAL_MIMES.test(mime))) {
+    return `[file ${name} -> ${hostPath}] The user attached this multimodal file; it exists at that absolute path. Inspect it directly with the whitelisted built-in \`read_file\` tool (native multimodal input) instead of guessing.`
+  }
+  if (DSH_IMAGE_EXTS.has(ext) || DSH_IMAGE_MIMES.test(mime)) {
+    return `[file ${name} -> ${hostPath}] The user attached this image; it exists at that absolute path. Inspect it with a harness tool (\`read_image\`) instead of guessing.`
+  }
+  if (OFFICE_EXTS.has(ext)) {
+    return `[file ${name} -> ${hostPath}] The user attached this Office document; it exists at that absolute path. Inspect it with a harness tool (DSH \`office\` skill / bundled Python) instead of guessing.`
+  }
+  return `[file ${name} -> ${hostPath}] The user attached this file; it exists at that absolute path. Inspect it with a harness tool (e.g. \`read\` / \`run_code\`) instead of guessing.`
+}
+
 export function buildCompactToolInventory({ harnessTools = [], allowedTools = DEFAULT_ALLOWED_BUILTIN_TOOLS } = {}) {
   const lines = ['<harness_tools>']
   lines.push(`Available harness tools: ${harnessTools.join(', ')}.`)
