@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.1
+
+- **屏蔽节点自动撤离（`doctor/index.js`）**：当 Clash 当前停留在用户 `disabledNodes` 屏蔽列表中的节点（例如 `DIRECT` 或已被屏蔽的间歇性不稳定 Hy2 节点）时，只读检查给出明确告警，执行「诊断并修复」或触发出错自愈时直接按优先级列表切回健康节点，不再因单次短探测偶发通过而继续停留在屏蔽节点上。
+
 ## 5.6.0
 
 - **零配置原生本地直启**：未配置 `sshHost` 时默认走本地模式，直接 `spawn(agy.exe, ...)` 启动官方 `agy acp`，彻底摆脱 Windows 下对 `sh.exe` / Git Bash PATH 与硬编码 `DSH_AGY_ACP_COMMAND` 的依赖；原生 Unicode 路径定位 `agy`，完整兼容含中文字符的用户目录（如 `C:\Users\尤海云`），并自动在隔离目录生成 `dsh-bridge.md`（同时放行白名单原生工具 `generate_image` / `search_web` / `read_file`）。

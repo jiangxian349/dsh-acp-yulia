@@ -452,6 +452,40 @@ function record(name, ok, detail = '') {
     cleaned.includes('Window title: session1') && cleaned.includes('Footer: complete') && cleaned.includes('[binary payload withheld') && !cleaned.includes('A'.repeat(200)),
     `len=${cleaned.length}`,
   )
+
+  // 12i. Doctor repair automatically evacuates Clash off an explicitly disabled active node (e.g. blacklisted flaky Hy2)
+  {
+    let active = 'Flaky-Hy2'
+    const doc = new Doctor(null, [{
+      statusSnapshot: () => ({ mode: 'local', mcpPort: 17891, linkAlive: true, agentVersion: '1.6.0', streamingConversations: 0 }),
+      restartFront: async () => {},
+    }], {
+      getConfig: () => ({
+        enabled: true,
+        clash: { enabled: true, group: 'PROXY', nodePriority: ['Good-Reality', 'Backup-Reality'], disabledNodes: ['DIRECT', 'REJECT', 'Flaky-Hy2'] },
+      }),
+      getClashState: async () => ({
+        available: true, version: 'v1.19.35', group: 'PROXY', activeNode: active, mixedPort: 7897,
+        nodes: [{ name: 'Flaky-Hy2' }, { name: 'Good-Reality' }],
+        controller: { kind: 'http', baseUrl: 'http://127.0.0.1:9097' },
+      }),
+      checkLocalPortListening: async () => ({ ok: true }),
+      probeGoogleViaProxy: async () => ({ ok: true, cloudcode: { elapsedMs: 90 }, oauth2: { elapsedMs: 90 } }),
+      failoverClashNode: async () => {
+        active = 'Good-Reality'
+        return { switched: true, group: 'PROXY', from: 'Flaky-Hy2', to: 'Good-Reality', delayMs: 80, closedConnections: 1, tried: [] }
+      },
+      checkAgyAuth: async () => ({ status: 'signed_in', ok: true, email: 'user@example.com' }),
+    })
+    const checkOnly = await doc.diagnose({ repair: false })
+    const repaired = await doc.diagnose({ repair: true })
+    record(
+      'Doctor warns on check and automatically evacuates disabled active Clash node on repair',
+      checkOnly.ok && checkOnly.warnings.some((w) => w.includes('已屏蔽列表'))
+        && repaired.ok && repaired.repaired && repaired.clash?.activeNode === 'Good-Reality' && active === 'Good-Reality',
+      `checkWarn=${checkOnly.warnings.length} repairedTo=${active}`,
+    )
+  }
 }
 
 try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* cleanup */ }

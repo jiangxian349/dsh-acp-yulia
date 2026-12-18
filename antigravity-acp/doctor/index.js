@@ -446,18 +446,35 @@ export class Doctor {
     }
 
     if (isLocalMode) {
-      const probe = proxy.tunDirect
-        ? await probeDirect()
-        : (proxyHost === '127.0.0.1' ? await probeGoogle(proxyPort) : await probeGoogle(proxyPort, 6000, proxyHost))
-      if (probe.ok) {
-        networkOk = true
-        report.layers.l2_network = {
-          status: 'ok',
-          label: 'Google AI 接口连通性',
-          detail: `cloudcode ${probe.cloudcode.elapsedMs}ms / oauth2 ${probe.oauth2.elapsedMs}ms（当前节点：${clash.activeNode || '代理直连'}）`,
+      const disabledSet = new Set(cfg.clash?.disabledNodes ?? ['DIRECT', 'REJECT'])
+      const activeIsDisabled = Boolean(clash.available && cfg.clash.enabled && clash.activeNode && disabledSet.has(clash.activeNode))
+      if (activeIsDisabled && repair) {
+        const failover = await attemptClashFailover(`当前节点「${clash.activeNode}」位于已屏蔽列表`)
+        if (failover?.switched) {
+          networkOk = true
+          report.layers.l2_network = {
+            status: 'ok',
+            label: 'Google AI 接口连通性',
+            detail: `已从屏蔽节点「${failover.from}」切换至「${failover.to}」（${failover.delayMs}ms），Google 接口已连通`,
+          }
         }
-      } else {
-        const failover = await attemptClashFailover(probe.error || 'Google 接口不可达')
+      }
+      if (!networkOk) {
+        const probe = proxy.tunDirect
+          ? await probeDirect()
+          : (proxyHost === '127.0.0.1' ? await probeGoogle(proxyPort) : await probeGoogle(proxyPort, 6000, proxyHost))
+        if (probe.ok) {
+          networkOk = true
+          if (activeIsDisabled && !repair) {
+            report.warnings.push(`当前 Clash 节点「${clash.activeNode}」位于已屏蔽列表，建议点击「诊断并修复」切回优先级节点`)
+          }
+          report.layers.l2_network = {
+            status: 'ok',
+            label: 'Google AI 接口连通性',
+            detail: `cloudcode ${probe.cloudcode.elapsedMs}ms / oauth2 ${probe.oauth2.elapsedMs}ms（当前节点：${clash.activeNode || '代理直连'}）`,
+          }
+        } else {
+          const failover = await attemptClashFailover(probe.error || 'Google 接口不可达')
         if (failover?.switched) {
           networkOk = true
           report.layers.l2_network = {
@@ -483,6 +500,7 @@ export class Doctor {
           this.lastUnrecoverable = { at: Date.now(), report }
           this.#finalize(report)
           return report
+        }
         }
       }
     } else {
