@@ -216,9 +216,13 @@ export function normalizeToolsConfig(raw) {
     : undefined
   const descRaw = Number(source.descriptionMaxChars)
   const descriptionMaxChars = Number.isFinite(descRaw) && descRaw >= 256 ? Math.floor(descRaw) : undefined
+  const showNativeProgress = source.showNativeProgress !== undefined ? Boolean(source.showNativeProgress) : undefined
+  const dedupeContext = source.dedupeContext !== undefined ? Boolean(source.dedupeContext) : undefined
   return {
     allowedBuiltins,
     descriptionMaxChars,
+    showNativeProgress,
+    dedupeContext,
   }
 }
 

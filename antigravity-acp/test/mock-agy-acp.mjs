@@ -66,12 +66,13 @@ function chunkText(sessionId, kind, text, size = 24, messageId = undefined) {
   }
 }
 
-/** Minimal SSE-aware JSON-RPC POST to the loopback MCP bridge. */
-async function mcpCall(url, headers, method, params) {
+let mcpSeq = 0
+/** Minimal SSE-aware JSON-RPC POST to the loopback MCP bridge (supports inline notifications). */
+async function mcpCall(url, headers, method, params, { onNotification } = {}) {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 'r1', method, params }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: `r${++mcpSeq}`, method, params }),
   })
   if (!response.ok) throw new Error(`MCP HTTP ${response.status}`)
   const type = response.headers.get('content-type') ?? ''
@@ -83,10 +84,17 @@ async function mcpCall(url, headers, method, params) {
     const { value, done } = await reader.read()
     if (done) break
     buffer += decoder.decode(value, { stream: true })
-    for (const line of buffer.split('\n')) {
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+    for (const line of lines) {
       if (!line.startsWith('data: ')) continue
+      const parsed = JSON.parse(line.slice(6))
+      if (parsed.id === undefined) {
+        if (onNotification) await onNotification(parsed)
+        continue
+      }
       reader.cancel().catch(() => {})
-      return JSON.parse(line.slice(6))
+      return parsed
     }
   }
   throw new Error('MCP SSE ended without a result')
@@ -113,7 +121,7 @@ async function handlePrompt(id, params) {
   const text = prompt.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
   const images = prompt.filter((b) => b?.type === 'image')
   log(`prompt session=${sessionId} blocks=${prompt.length} images=${images.length} age=${Date.now() - started}ms`)
-  log(`prompt-text session=${sessionId}: ${text.replace(/\n/g, ' | ').slice(0, 700)}`)
+  log(`prompt-text session=${sessionId}: ${text.replace(/\n/g, ' | ').slice(0, 2400)}`)
 
   // agy 1.5.21 sends live context occupancy before the answer. MOCK_USAGE_UPDATE
   // drives the plugin's adoption of the reported window size.
@@ -180,6 +188,37 @@ async function handlePrompt(id, params) {
     return
   }
 
+  const nativeMatch = /KW_NATIVE_TOOL:([A-Za-z0-9_]+)/.exec(text)
+  if (nativeMatch) {
+    const nativeName = nativeMatch[1]
+    const callId = `call_native_${Date.now()}`
+    const payload = nativeName === 'search_web'
+      ? { name: 'search_web', kind: 'search', title: '"Gemini multimodal" on Web', args: { query: 'Gemini multimodal' }, rawInput: { query: 'Gemini multimodal' } }
+      : nativeName === 'read_file'
+        ? { name: 'read_file', kind: 'read', title: 'File clip.mp4', args: { Path: 'D:/media/clip.mp4' }, rawInput: { Path: 'D:/media/clip.mp4' }, locations: [{ path: 'D:/media/clip.mp4' }] }
+        : nativeName === 'generate_image'
+          ? { name: 'generate_image', kind: 'other', title: 'Generate image', args: { ImageName: 'sunset_cat', Prompt: 'A cat at sunset' }, rawInput: { ImageName: 'sunset_cat', Prompt: 'A cat at sunset' } }
+          : { name: nativeName, kind: 'other', title: `Run ${nativeName}`, args: {} }
+    notify(sessionId, { sessionUpdate: 'tool_call', toolCallId: callId, status: 'in_progress', ...payload })
+    // Emit a duplicate in_progress frame to verify progress deduplication
+    notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: callId, status: 'in_progress', ...payload })
+    await sleep(30)
+    notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: callId, status: 'completed', ...payload })
+    notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: callId, status: 'completed', ...payload })
+    chunkText(sessionId, 'agent_message_chunk', `NATIVE_OK:${nativeName}`)
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+    return
+  }
+
+  const handleMcpNotification = async (server, headers, note) => {
+    log(`mcp notification session=${sessionId} method=${note.method}`)
+    if (note.method === 'notifications/tools/list_changed') {
+      const refreshed = await mcpCall(server.url, headers, 'tools/list', {})
+      const refreshedNames = (refreshed?.result?.tools ?? []).map((t) => t.name)
+      log(`mcp tools/list (hot-reload) session=${sessionId} -> ${JSON.stringify(refreshedNames)}`)
+    }
+  }
+
   if (text.includes('KW_VIA_CALL')) {
     const server = (scripts[sessionId] ?? {}).mcpServers?.[0]
     if (!server) throw new Error('no mcp server configured for session')
@@ -187,7 +226,7 @@ async function handlePrompt(id, params) {
     const call = await mcpCall(server.url, headers, 'tools/call', {
       name: 'mcp_dsh_dsh_call_tool',
       arguments: { name: 'echo', arguments: { probe: true } },
-    })
+    }, { onNotification: (note) => handleMcpNotification(server, headers, note) })
     const body = (call?.result?.content ?? []).map((b) => b.text).join(' ')
     log(`mcp call_tool unwrapped -> ${body}`)
     chunkText(sessionId, 'agent_message_chunk', `VIACALL_RESULT: ${body}`)
@@ -200,10 +239,19 @@ async function handlePrompt(id, params) {
     const server = config.mcpServers?.[0]
     if (!server) throw new Error('no mcp server configured for session')
     const headers = Object.fromEntries((server.headers ?? []).map((h) => [h.name, h.value]))
-    const list = await mcpCall(server.url, headers, 'tools/list', {})
-    const names = (list?.result?.tools ?? []).map((t) => t.name)
-    log(`mcp tools/list session=${sessionId} -> ${JSON.stringify(names)}`)
-    const call = await mcpCall(server.url, headers, 'tools/call', { name: tool[1], arguments: { probe: true } })
+    const skipList = text.includes('KW_NO_PRELIST')
+    if (!skipList) {
+      const list = await mcpCall(server.url, headers, 'tools/list', {})
+      const names = (list?.result?.tools ?? []).map((t) => t.name)
+      log(`mcp tools/list session=${sessionId} -> ${JSON.stringify(names)}`)
+    }
+    const call = await mcpCall(
+      server.url,
+      headers,
+      'tools/call',
+      { name: tool[1], arguments: { probe: true } },
+      { onNotification: (note) => handleMcpNotification(server, headers, note) },
+    )
     const body = (call?.result?.content ?? []).map((b) => b.text).join(' ')
     log(`mcp tools/call session=${sessionId} name=${tool[1]} -> ${body}`)
     chunkText(sessionId, 'agent_message_chunk', `TOOL_RESULT: ${body}`)

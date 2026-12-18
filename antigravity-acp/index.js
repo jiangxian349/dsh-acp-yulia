@@ -32,10 +32,15 @@ import {
   buildCompactToolInventory,
   buildSystemPreamble,
   buildToolRules,
+  classifyToolUpdate,
+  compactTranscriptMessages,
+  dedupeDeltaContextMessages,
   DEFAULT_TOOL_DESC_MAX,
   formatAttachmentHint,
+  formatNativeToolProgress,
   formatToolSummary,
   isAllowedBuiltinTool,
+  nativeToolPhase,
   resolveAllowedBuiltins,
   sanitizeSchema,
   truncateToolDescription,
@@ -67,6 +72,10 @@ const TOOLS_POLICY = toolsConfig()
 const ALLOWED_BUILTIN_TOOLS = new Set(resolveAllowedBuiltins({ configured: TOOLS_POLICY.allowedBuiltins }))
 /** Maximum characters forwarded per MCP tool description (preserves full PTC `run_code` docs). */
 const TOOL_DESC_MAX = Number(process.env.DSH_AGY_TOOL_DESC_MAX || TOOLS_POLICY.descriptionMaxChars || DEFAULT_TOOL_DESC_MAX)
+/** Emit live progress lines into the reasoning stream while whitelisted native tools run. */
+const SHOW_NATIVE_PROGRESS = process.env.DSH_AGY_NATIVE_PROGRESS !== '0' && TOOLS_POLICY.showNativeProgress !== false
+/** Deduplicate identical/superseded `<system-reminder>` & runtime-context snapshots across turns/replays. */
+const DEDUPE_CONTEXT = process.env.DSH_AGY_DEDUPE_CONTEXT !== '0' && TOOLS_POLICY.dedupeContext !== false
 /** Corrective rules sent only when retrying an empty turn after a disallowed built-in tool call. */
 const TOOL_RULES = buildToolRules({ allowedTools: [...ALLOWED_BUILTIN_TOOLS] })
 // agy 1.5.21 reports a 1,048,576-token context through `usage_update.size`;
@@ -706,6 +715,16 @@ class Conversation {
     this.builtinCalls = []
     /** Built-in tools this bridge refused during the current step. */
     this.refusals = []
+    /** Per-turn progress phase tracking for whitelisted native tool calls (toolCallId -> 'start'|'done'). */
+    this.nativeToolStates = new Map()
+    /** Latest delivered hashes of superseding context snapshots (session-context / skill-catalog / runtime-context). */
+    this.lastSnapshots = new Map()
+    /** Tool fingerprint last served via MCP `tools/list`, for live `notifications/tools/list_changed` hot-reload. */
+    this.mcpToolsSyncedKey = ''
+    /** Tool fingerprint for which we already emitted `notifications/tools/list_changed`. */
+    this.mcpToolsNotifiedKey = ''
+    /** Number of mid-session MCP tool hot-reloads completed in this conversation. */
+    this.mcpToolsRefreshes = 0
     /** Outstanding session/prompt, so a cancel can be awaited before the next turn. */
     this.inflight = undefined
     /** JSON-RPC id -> payload, so a client retry of the same tools/call is not re-executed. */
@@ -775,6 +794,7 @@ class Conversation {
     this.text = { index: null, text: '' }
     this.reasoning = { index: null, text: '' }
     this.reasoningChars = 0
+    this.nativeToolStates = new Map()
   }
 
   #open(buf, kind, chunks) {
@@ -784,11 +804,11 @@ class Conversation {
     chunks.push({ type: 'block-start', index: buf.index, blockType: kind })
   }
 
-  #delta(buf, kind, delta) {
+  #delta(buf, kind, delta, { synthetic = false } = {}) {
     const chunks = []
     this.#open(buf, kind, chunks)
     buf.text += delta
-    if (kind === 'reasoning') this.reasoningChars += delta.length
+    if (kind === 'reasoning' && !synthetic) this.reasoningChars += delta.length
     chunks.push(kind === 'text'
       ? { type: 'text-delta', index: buf.index, text: delta }
       : { type: 'reasoning-delta', index: buf.index, text: delta })
@@ -865,14 +885,26 @@ class Conversation {
     const kind = update.sessionUpdate
     const content = update.content
     if (kind === 'tool_call' || kind === 'tool_call_update') {
-      const name = update.mcpToolName ?? update.toolName ?? update.title ?? 'unknown'
-      const server = update.mcpServerName ?? ''
-      const allowedBuiltin = isAllowedBuiltinTool(
-        { toolName: update.toolName, name: update.mcpToolName, title: update.title },
-        ALLOWED_BUILTIN_TOOLS,
-      )
-      if (!String(server).startsWith(MCP_SERVER) && !allowedBuiltin) {
-        this.builtinCalls.push(`${name}[${update.status ?? '?'}]`)
+      const info = classifyToolUpdate(update, { mcpServer: MCP_SERVER, allowedTools: ALLOWED_BUILTIN_TOOLS })
+      if (!info.isMcp && !info.isAllowedBuiltin) {
+        this.builtinCalls.push(`${info.displayName}[${update.status ?? '?'}]`)
+      } else if (SHOW_NATIVE_PROGRESS && !info.isMcp && info.isAllowedBuiltin) {
+        const phase = nativeToolPhase(update.status, kind)
+        if (phase) {
+          const callKey = String(update.toolCallId ?? update.id ?? `${info.canonicalName}:${update.title ?? ''}`)
+          const prev = this.nativeToolStates.get(callKey)
+          const shouldEmit = (phase === 'start' && !prev) || (phase !== 'start' && prev !== 'done')
+          if (shouldEmit) {
+            this.nativeToolStates.set(callKey, phase === 'start' ? 'start' : 'done')
+            const line = formatNativeToolProgress(update, { canonicalName: info.canonicalName, phase })
+            if (line) {
+              this.#close(this.text, 'text')
+              const prefix = this.reasoning.text && !this.reasoning.text.endsWith('\n') ? '\n' : ''
+              this.#delta(this.reasoning, 'reasoning', `${prefix}${line}\n`, { synthetic: true })
+              diag('native-tool.progress', { tool: info.canonicalName, phase })
+            }
+          }
+        }
       }
     }
     if ((kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') && content?.type === 'text' && content.text) {
@@ -1305,9 +1337,29 @@ function latestUserRequest(messages, scope = messages) {
  * Replay the whole conversation as one text turn. Images from the most recent
  * user/tool turns and file attachment paths from recent user turns ride along.
  */
-async function renderTranscript(messages, attachments) {
+function hasMediaContent(message) {
+  return (message?.content ?? []).some((block) => block?.type === 'image' || block?.type === 'file')
+}
+
+async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT, snapshotOut = null } = {}) {
+  let source = messages
+  if (dedupe) {
+    const compacted = compactTranscriptMessages(messages, {
+      getText: textOf,
+      isInjected: isInjectedUserMessage,
+      isTimestamp: isTurnTimestampReminder,
+      hasMedia: hasMediaContent,
+      hashFn: hashText,
+    })
+    source = compacted.kept
+    if (snapshotOut) {
+      snapshotOut.clear()
+      for (const [cat, digest] of compacted.latestSnapshots) snapshotOut.set(cat, digest)
+    }
+    if (compacted.dropped > 0) diag('transcript.compact', { dropped: compacted.dropped })
+  }
   const lines = []
-  for (const message of messages) {
+  for (const message of source) {
     if (message.role === 'user' && isTurnTimestampReminder(message)) continue
     const body = textOf(message).trim()
     // Old transcripts may still carry a base64 payload the agent pasted before
@@ -2128,16 +2180,26 @@ class Runtime {
     const messages = Array.isArray(body) ? body : [body]
     const replies = []
     let parked = false
+    let isInit = false
     for (const message of messages) {
       if (message.id === undefined) continue
       const method = message.method
       if (method === 'initialize') {
+        isInit = true
         replies.push({ jsonrpc: '2.0', id: message.id, result: {
           protocolVersion: '2025-06-18',
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: true } },
           serverInfo: { name: 'dsh', version: '2.0.0' },
         } })
       } else if (method === 'tools/list') {
+        const currentKey = fingerprint(conversation.tools)
+        if (conversation.mcpToolsSyncedKey && conversation.mcpToolsSyncedKey !== currentKey) {
+          conversation.mcpToolsRefreshes += 1
+          log(this.ctx, `hot-reloaded ${conversation.tools.length} MCP tools for ${conversation.key}`)
+          diag('mcp.tools.refreshed', { key: conversation.key, count: conversation.tools.length, refreshes: conversation.mcpToolsRefreshes })
+        }
+        conversation.mcpToolsSyncedKey = currentKey
+        conversation.mcpToolsNotifiedKey = currentKey
         const tools = [
           ...conversation.tools.map((tool) => ({
             name: tool.name,
@@ -2148,15 +2210,15 @@ class Runtime {
             _meta: { 'antigravity/alwaysLoad': true },
           })),
           { name: AWAIT_TOOL, description: 'Collect the result of a harness tool that returned a still-running notice.', inputSchema: { type: 'object', properties: { call_id: { type: 'string' } }, required: ['call_id'] }, _meta: { 'antigravity/alwaysLoad': true } },
-          // Declared once so a tool added mid-session is still reachable without
-          // rebuilding the session and losing the agent's prompt cache.
+          // Declared once so a tool added mid-session is still reachable immediately
+          // on the same turn even before MCP list_changed hot-reload completes.
           { name: CALL_TOOL, description: 'Fallback: invoke a harness tool by its exact harness name when it was added mid-session or is not directly declared to you.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, arguments: { type: 'object' } }, required: ['name'] }, _meta: { 'antigravity/alwaysLoad': true } },
         ]
         replies.push({ jsonrpc: '2.0', id: message.id, result: { tools } })
       } else if (method === 'tools/call') {
         parked = true
         const params = message.params || {}
-        const respond = (result) => this.#sseResult(res, message.id, result)
+        const respond = (result) => this.#sseResult(res, message.id, result, conversation)
         this.#sseOpen(res)
         conversation.onTool(params.name, params.arguments || {}, respond, message.id)
       } else if (method === 'ping') replies.push({ jsonrpc: '2.0', id: message.id, result: {} })
@@ -2165,7 +2227,9 @@ class Runtime {
     if (parked) return
     if (replies.length === 0) { res.writeHead(202); res.end(); return }
     const payload = JSON.stringify(Array.isArray(body) ? replies : replies[0])
-    res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
+    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }
+    if (isInit) headers['mcp-session-id'] = conversation.tenant
+    res.writeHead(200, headers)
     res.end(payload)
   }
 
@@ -2178,8 +2242,24 @@ class Runtime {
     res.on('close', () => clearInterval(timer))
   }
 
-  #sseResult(res, id, result) {
+  #sseResult(res, id, result, conversation = undefined) {
     this.#sseOpen(res)
+    // agy 1.6.0 honors `notifications/tools/list_changed` emitted on a tools/call SSE
+    // stream and immediately re-fetches `tools/list`, hot-reloading newly added tools
+    // or updated schemas into first-class declarations without rebuilding the session.
+    if (conversation) {
+      const latestKey = conversation.toolKey || fingerprint(conversation.tools)
+      if (
+        conversation.mcpToolsSyncedKey &&
+        latestKey &&
+        conversation.mcpToolsSyncedKey !== latestKey &&
+        conversation.mcpToolsNotifiedKey !== latestKey
+      ) {
+        conversation.mcpToolsNotifiedKey = latestKey
+        res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`)
+        diag('mcp.tools.list_changed', { key: conversation.key })
+      }
+    }
     res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id, result })}\n\n`)
     res.end()
   }
@@ -2244,8 +2324,10 @@ class Runtime {
     conversation.settleStaleCalls('Tool execution was interrupted before a result was produced.')
     conversation.refusals = []
     conversation.lastMessageId = undefined
-    // Advertised before session/new: agy calls tools/list during the handshake.
+    // Advertised before session/new or session/resume: agy calls tools/list during the handshake.
     conversation.tools = tools ?? []
+    conversation.mcpToolsSyncedKey = ''
+    conversation.mcpToolsNotifiedKey = ''
     await conversation.link.start()
 
     const workspace = this.workspace()
@@ -2313,6 +2395,9 @@ class Runtime {
           conversation.declared = undefined
           // If this resumed session already received the same system prompt via _meta, do not re-send it in-band.
           conversation.system = (META_SYSTEM_PROMPT && system && saved.systemHash === currentSystemHash) ? system : undefined
+          conversation.lastSnapshots = new Map(
+            Object.entries(saved.snapshotHashes && typeof saved.snapshotHashes === 'object' ? saved.snapshotHashes : {}),
+          )
           conversation.model = undefined
           conversation.effort = undefined
           conversation.needsRepair = false
@@ -2334,12 +2419,15 @@ class Runtime {
 
     conversation.baseline = []
     conversation.toolKey = toolKey
+    conversation.mcpToolsSyncedKey = ''
+    conversation.mcpToolsNotifiedKey = ''
     const created = await conversation.link.request('session/new', params, 40_000)
     conversation.sessionId = created.sessionId
     conversation.link.register(created.sessionId, conversation)
     conversation.linkEpoch = conversation.link.epoch
     conversation.advertisedInventoryKey = undefined
     conversation.declared = undefined
+    conversation.lastSnapshots = new Map()
     // Record system prompt already delivered via `_meta.antigravity.systemPrompt.append` so Turn 1 does not send it twice.
     conversation.system = (META_SYSTEM_PROMPT && system && system.length > 0) ? system : undefined
     conversation.model = undefined
@@ -2355,6 +2443,7 @@ class Runtime {
       baseline: [],
       agentVersion: conversation.link?.agentVersion ?? '',
       systemHash: hashText(conversation.system ?? ''),
+      snapshotHashes: {},
     })
     log(this.ctx, `session ${created.sessionId} for ${conversation.key}`)
     diag('session.new', { key: conversation.key })
@@ -2634,6 +2723,7 @@ class Runtime {
         baseline: conversation.baseline,
         agentVersion: conversation.link?.agentVersion ?? '',
         systemHash: hashText(conversation.system ?? ''),
+        snapshotHashes: Object.fromEntries(conversation.lastSnapshots),
       })
       const generation = conversation.generation
       const epoch = conversation.epoch
@@ -2721,20 +2811,31 @@ class Runtime {
         const freshUsers = fresh.filter((message) => message?.role === 'user' && !isTurnTimestampReminder(message))
         const requests = freshUsers.filter((message) => !isInjectedUserMessage(message))
         const context = freshUsers.filter((message) => isInjectedUserMessage(message))
+        const dedupedContext = DEDUPE_CONTEXT
+          ? dedupeDeltaContextMessages(context, conversation.lastSnapshots, {
+              getText: textOf,
+              hasMedia: hasMediaContent,
+              hashFn: hashText,
+            })
+          : { kept: context, dropped: 0 }
+        if (dedupedContext.dropped > 0) diag('context.dedupe', { key: conversation.key, dropped: dedupedContext.dropped })
         const blocks = []
         if (requests.length > 0) {
           // Context first, request last: a prompt that ENDED with the skill catalogue
           // or the turn timestamp was answered as "已收到技能目录与运行环境更新…".
-          for (const message of [...context, ...requests]) blocks.push(...await blocksFromContent(message.content, attachments))
+          for (const message of [...dedupedContext.kept, ...requests]) blocks.push(...await blocksFromContent(message.content, attachments))
         } else {
           // No request in this turn (queued steering, a bare envelope): forward the
           // context and say what to do, instead of asking the agent to answer it.
-          for (const message of freshUsers) blocks.push(...await blocksFromContent(message.content, attachments))
+          for (const message of dedupedContext.kept) blocks.push(...await blocksFromContent(message.content, attachments))
           blocks.push({ type: 'text', text: EMPTY_INPUT_CONTINUATION })
         }
         prompt = blocks
       } else {
-        prompt = await renderTranscript(messages, attachments)
+        prompt = await renderTranscript(messages, attachments, {
+          dedupe: DEDUPE_CONTEXT,
+          snapshotOut: conversation.lastSnapshots,
+        })
       }
       if (options.system && options.system !== conversation.system) {
         prompt = [{ type: 'text', text: `${options.system}\n\n` }, ...prompt]

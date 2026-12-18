@@ -84,9 +84,14 @@ export function normalizeBuiltinToolName(raw) {
  * Uses exact tool name matching (never substring `.includes()`) so a disallowed tool
  * whose title merely mentions `read_file` or `search_web` can never bypass the gate.
  */
-export function isAllowedBuiltinTool(toolCallOrName, allowedTools = DEFAULT_ALLOWED_BUILTIN_TOOLS) {
+/**
+ * Return the canonical whitelisted built-in tool name when matched exactly, or '' otherwise.
+ * Never uses substring matching so disallowed tools whose titles mention `read_file` or
+ * `search_web` cannot bypass the gate.
+ */
+export function matchAllowedBuiltinTool(toolCallOrName, allowedTools = DEFAULT_ALLOWED_BUILTIN_TOOLS) {
   const allowedSet = allowedTools instanceof Set ? allowedTools : new Set(allowedTools)
-  if (allowedSet.size === 0) return false
+  if (allowedSet.size === 0) return ''
   let raw = ''
   if (typeof toolCallOrName === 'string') {
     raw = toolCallOrName
@@ -102,7 +107,117 @@ export function isAllowedBuiltinTool(toolCallOrName, allowedTools = DEFAULT_ALLO
     }
   }
   const normalized = normalizeBuiltinToolName(raw)
-  return normalized !== '' && allowedSet.has(normalized)
+  return normalized !== '' && allowedSet.has(normalized) ? normalized : ''
+}
+
+export function isAllowedBuiltinTool(toolCallOrName, allowedTools = DEFAULT_ALLOWED_BUILTIN_TOOLS) {
+  return matchAllowedBuiltinTool(toolCallOrName, allowedTools) !== ''
+}
+
+/**
+ * Classify an ACP `tool_call` / `tool_call_update` event across agy versions.
+ * agy 1.6.0 reports `update.name` (e.g. `search_web`, `mcp_dsh_run_code`) without
+ * `mcpServerName` or `mcpToolName`; older builds used `mcpServerName`/`toolName`.
+ */
+export function classifyToolUpdate(
+  update,
+  { mcpServer = 'dsh', allowedTools = DEFAULT_ALLOWED_BUILTIN_TOOLS } = {},
+) {
+  const rawName = String(update?.mcpToolName ?? update?.toolName ?? update?.name ?? '').trim()
+  const server = String(update?.mcpServerName ?? '').trim()
+  const mcpPrefix = `mcp_${mcpServer}_`
+  const isMcp = Boolean(
+    (server && (server === mcpServer || server.startsWith(`${mcpServer}_`))) ||
+    (rawName && rawName.startsWith(mcpPrefix)),
+  )
+  const canonicalName = isMcp
+    ? ''
+    : matchAllowedBuiltinTool(
+        { toolName: update?.toolName, name: update?.mcpToolName ?? update?.name, title: update?.title },
+        allowedTools,
+      )
+  return {
+    isMcp,
+    isAllowedBuiltin: canonicalName !== '',
+    canonicalName,
+    displayName: rawName || String(update?.title ?? 'unknown'),
+  }
+}
+
+const PROGRESS_DONE_STATUSES = new Set(['completed', 'complete', 'done', 'succeeded', 'success'])
+const PROGRESS_ERROR_STATUSES = new Set(['failed', 'error', 'cancelled', 'canceled', 'rejected', 'aborted'])
+const PROGRESS_START_STATUSES = new Set(['pending', 'in_progress', 'running', 'started'])
+
+export function nativeToolPhase(status, sessionUpdate = '') {
+  const s = String(status ?? '').trim().toLowerCase()
+  if (PROGRESS_DONE_STATUSES.has(s)) return 'done'
+  if (PROGRESS_ERROR_STATUSES.has(s)) return 'error'
+  if (PROGRESS_START_STATUSES.has(s)) return 'start'
+  if (s === '' && sessionUpdate === 'tool_call') return 'start'
+  return null
+}
+
+function cleanSnippet(value, maxChars = 56) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim()
+  if (!text) return ''
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1).trimEnd()}…` : text
+}
+
+function basenameOf(filePath = '') {
+  const clean = String(filePath ?? '').trim().replace(/[\\/]+$/, '')
+  if (!clean) return ''
+  const parts = clean.split(/[\\/]/)
+  return parts[parts.length - 1] || clean
+}
+
+function mediaKindLabel(fileName = '') {
+  const ext = extOf(fileName)
+  if (ext === '.pdf') return 'PDF'
+  if (['.mp4', '.webm', '.mov', '.mpeg', '.mpg', '.avi', '.mkv', '.m4v'].includes(ext)) return '视频'
+  if (['.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.opus', '.wma'].includes(ext)) return '音频'
+  if (['.bmp', '.heic', '.heif', '.tif', '.tiff', '.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) return '图片'
+  return '文件'
+}
+
+/**
+ * Render a concise, user-facing progress line for a whitelisted native Antigravity
+ * tool call so the DSH reasoning panel shows live activity instead of a frozen spinner.
+ */
+export function formatNativeToolProgress(update, { canonicalName, phase } = {}) {
+  if (!canonicalName || !phase) return ''
+  const args = (update?.args && typeof update.args === 'object' ? update.args : null)
+    ?? (update?.rawInput && typeof update.rawInput === 'object' ? update.rawInput : null)
+    ?? {}
+
+  if (canonicalName === 'generate_image') {
+    const label = cleanSnippet(args.ImageName ?? args.image_name ?? args.Prompt ?? args.prompt ?? '', 48)
+    if (phase === 'start') return `[原生工具] 正在生成图片${label ? `：${label}` : ''}…`
+    if (phase === 'done') return `[原生工具] 图片生成完成${label ? `（${label}）` : ''}`
+    return `[原生工具] 图片生成失败${label ? `（${label}）` : ''}`
+  }
+
+  if (canonicalName === 'search_web') {
+    const titleFallback = String(update?.title ?? '').replace(/\s+on Web$/i, '').replace(/^"|"$/g, '')
+    const query = cleanSnippet(args.query ?? args.Query ?? args.q ?? titleFallback, 60)
+    if (phase === 'start') return `[原生工具] 正在 Google 搜索${query ? `：${query}` : ''}…`
+    if (phase === 'done') return `[原生工具] Google 搜索完成${query ? `（${query}）` : ''}`
+    return `[原生工具] Google 搜索失败${query ? `（${query}）` : ''}`
+  }
+
+  if (canonicalName === 'read_file') {
+    const rawPath = String(
+      args.Path ?? args.path ?? args.AbsolutePath ?? args.file_path ?? update?.locations?.[0]?.path ?? '',
+    ).trim()
+    const fileName = cleanSnippet(basenameOf(rawPath) || String(update?.title ?? '').replace(/^File\s+/i, ''), 56)
+    const kind = mediaKindLabel(fileName)
+    if (phase === 'start') return `[原生工具] 正在原生读取${kind}${fileName ? `：${fileName}` : ''}…`
+    if (phase === 'done') return `[原生工具] ${kind}读取完成${fileName ? `（${fileName}）` : ''}`
+    return `[原生工具] ${kind}读取失败${fileName ? `（${fileName}）` : ''}`
+  }
+
+  if (phase === 'start') return `[原生工具] 正在调用 ${canonicalName}…`
+  if (phase === 'done') return `[原生工具] ${canonicalName} 完成`
+  return `[原生工具] ${canonicalName} 失败`
 }
 
 /** Trim a tool description cleanly at line/word boundaries when exceeding maxChars. */
@@ -395,4 +510,157 @@ export function buildCompactToolInventory({ harnessTools = [], allowedTools = DE
   }
   lines.push('</harness_tools>')
   return lines.join('\n') + '\n\n'
+}
+
+/**
+ * Identify DSH's superseding context snapshots (blocks whose own contract states
+ * that each new copy completely replaces earlier copies of the same category).
+ */
+export function classifySnapshotMessage(text) {
+  const trimmed = String(text ?? '').trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('<system-reminder>')) {
+    if (
+      trimmed.includes('The following information describes your current session.') &&
+      trimmed.includes('It replaces earlier versions of this context')
+    ) {
+      return 'session-context'
+    }
+    if (
+      trimmed.includes('The available skill catalog changed.') &&
+      trimmed.includes('replaces every earlier')
+    ) {
+      return 'skill-catalog'
+    }
+  }
+  if (trimmed.startsWith('Current runtime context.')) {
+    return 'runtime-context'
+  }
+  return null
+}
+
+/**
+ * Deduplicate injected context messages for a live delta turn:
+ * 1. Intra-turn: collapse repeated superseding snapshots to the newest copy and drop
+ *    exact duplicate injected reminders within the same turn.
+ * 2. Inter-turn: skip a superseding snapshot whose hash is identical to the latest copy
+ *    already delivered to this live ACP session (forward immediately whenever any char changes).
+ * Messages carrying image/file blocks are never dropped.
+ */
+export function dedupeDeltaContextMessages(
+  contextMessages,
+  lastSnapshots,
+  { getText, hasMedia, hashFn },
+) {
+  const list = Array.isArray(contextMessages) ? contextMessages : []
+  const lastCatIdx = new Map()
+  const meta = list.map((msg, idx) => {
+    const media = Boolean(hasMedia?.(msg))
+    const text = media ? '' : String(getText(msg) ?? '').trim()
+    const category = media ? null : classifySnapshotMessage(text)
+    if (category) lastCatIdx.set(category, idx)
+    return { msg, media, text, category }
+  })
+
+  const seenExact = new Set()
+  const kept = []
+  let dropped = 0
+
+  for (let i = 0; i < meta.length; i += 1) {
+    const item = meta[i]
+    if (item.media) {
+      kept.push(item.msg)
+      continue
+    }
+    if (item.category) {
+      if (lastCatIdx.get(item.category) !== i) {
+        dropped += 1
+        continue
+      }
+      const digest = hashFn(item.text)
+      if (lastSnapshots && lastSnapshots.get(item.category) === digest) {
+        dropped += 1
+        continue
+      }
+      lastSnapshots?.set(item.category, digest)
+      kept.push(item.msg)
+      continue
+    }
+    if (item.text) {
+      const exactKey = hashFn(item.text)
+      if (seenExact.has(exactKey)) {
+        dropped += 1
+        continue
+      }
+      seenExact.add(exactKey)
+    }
+    kept.push(item.msg)
+  }
+
+  return { kept, dropped }
+}
+
+/**
+ * Compact a full conversation transcript before cold replay:
+ * - Drops superseded earlier copies of `session-context`, `skill-catalog`, and `runtime-context`
+ *   so only the newest copy of each rides along (reclaiming huge replay budget in long chats).
+ * - Drops consecutive exact-duplicate injected user messages.
+ * Returns both the compacted message list and the latest snapshot digests for seeding the new session.
+ */
+export function compactTranscriptMessages(
+  messages,
+  { getText, isInjected, isTimestamp, hasMedia, hashFn },
+) {
+  const list = Array.isArray(messages) ? messages : []
+  const lastCatIdx = new Map()
+  const meta = list.map((msg, idx) => {
+    if (msg?.role !== 'user') return { msg, skip: false, injected: false, category: null, text: '' }
+    if (isTimestamp?.(msg)) return { msg, skip: true, injected: true, category: null, text: '' }
+    const media = Boolean(hasMedia?.(msg))
+    if (media || !isInjected?.(msg)) return { msg, skip: false, injected: false, category: null, text: '' }
+    const text = String(getText(msg) ?? '').trim()
+    const category = classifySnapshotMessage(text)
+    if (category) lastCatIdx.set(category, idx)
+    return { msg, skip: false, injected: true, category, text }
+  })
+
+  const kept = []
+  const latestSnapshots = new Map()
+  let lastInjectedKey = ''
+  let dropped = 0
+
+  for (let i = 0; i < meta.length; i += 1) {
+    const item = meta[i]
+    if (item.skip) {
+      dropped += 1
+      continue
+    }
+    if (!item.injected) {
+      lastInjectedKey = ''
+      kept.push(item.msg)
+      continue
+    }
+    if (item.category) {
+      if (lastCatIdx.get(item.category) !== i) {
+        dropped += 1
+        continue
+      }
+      const digest = hashFn(item.text)
+      latestSnapshots.set(item.category, digest)
+      lastInjectedKey = digest
+      kept.push(item.msg)
+      continue
+    }
+    if (item.text) {
+      const key = hashFn(item.text)
+      if (key === lastInjectedKey) {
+        dropped += 1
+        continue
+      }
+      lastInjectedKey = key
+    }
+    kept.push(item.msg)
+  }
+
+  return { kept, dropped, latestSnapshots }
 }

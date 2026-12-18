@@ -1,6 +1,6 @@
 {
   "name": "dsh-antigravity-acp",
-  "version": "5.7.1",
+  "version": "5.8.0",
   "license": "MIT",
   "type": "module",
   "description": "Gemini & Claude through the official Antigravity ACP server (zero-config local agy or SSH). Auto proxy discovery, Clash node priority failover & doctor, local CLI quota without a remote bridge, and local DSH tool execution.",
@@ -22,6 +22,7 @@
     "antigravity-acp/index.js",
     "antigravity-acp/quota.js",
     "antigravity-acp/deployment.js",
+    "antigravity-acp/tools-policy.js",
     "antigravity-acp/client.js",
     "antigravity-acp/doctor/index.js",
     "antigravity-acp/doctor/clash.js",

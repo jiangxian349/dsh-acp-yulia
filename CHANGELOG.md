@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.8.0
+
+- **反重力原生工具实时进度可见 + 修复 `agy 1.6.0` `tool_call` 字段识别（`tools-policy.js` + `index.js`）**：
+  - 修复 `Conversation.onUpdate()` 在 `agy 1.6.0` 下未能识别 `update.name`（`mcp_dsh_*` 与白名单原生工具）导致误记入 `builtinCalls` 的 bug。
+  - 调用白名单原生工具（`generate_image` 生图、`search_web` Google 搜索、`read_file` 读取 PDF/视频/音频/冷门图）时，实时向 DSH 思考区（`reasoning` 流）推送轻量中文进度状态（开始与完成/失败按 `toolCallId` 去重，绝不污染正文回复与空轮诊断），告别漫长静默转圈；支持通过 `tools.showNativeProgress: false` 或 `DSH_AGY_NATIVE_PROGRESS=0` 关闭。
+- **重复 `<system-reminder>` 与上下文快照智能去重（`tools-policy.js` + `index.js`）**：
+  - **同轮去重**：自动折叠同一轮里重复注入的 `<system-reminder>` 与快照块。
+  - **跨轮去重**：对具备覆盖语义的上下文快照（`session-context`、`skill-catalog`、`runtime-context`）按内容哈希追踪，内容未变化时不再跨轮重复发送（例如省去每轮重复发送 7KB 技能目录）；任一字符变化立即重新下发，且跨 `session/resume` 持久记忆；支持 `tools.dedupeContext: false` 或 `DSH_AGY_DEDUPE_CONTEXT=0` 关闭。
+  - **冷回放压缩**：会话重建回放（`renderTranscript`）时自动折叠历史中已被覆盖的旧快照，仅保留最新一份，释放更多历史上下文窗口。
+- **MCP 工具列表真·热更新（`index.js`）**：
+  - 经 `agy 1.6.0` 实测验证，桥接 MCP Server 升级声明 `capabilities.tools.listChanged: true` 并下发 `mcp-session-id`；会话中途新增 DSH 工具或变更参数 Schema 时，除当轮通过 `<harness_tool_update>` 立即提供参数签名供 `dsh_call_tool` 调用外，在最近一次 `tools/call` SSE 响应内联推送 `notifications/tools/list_changed`，触发 `agy 1.6.0` 实时重拉 `tools/list`，零重建、零丢缓存将新工具升级为一等原生声明工具。
+- **打包与测试完善**：补齐 `package.json` `files` 中的 `tools-policy.js` 与 `npm test` 完整 16 组测试脚本；新增 `test/native-progress-and-hot-reload.test.mjs`（16 项断言），全量 16 组自动化测试与实机 `agy 1.6.0` 端到端验证全部通过。
+
 ## 5.7.1
 
 - **附件按文件类型精准分流全模态工具（`tools-policy.js` + `index.js`）**：修复 `[file name -> path]` 附件提示词与系统全模态策略冲突的问题——PDF / 视频 / 音频 / BMP·HEIC·HEIF·TIFF 附件在放行 `read_file` 时直接引导走反重力原生全模态 `read_file`；常见图片引导走 DSH `read_image`；Office 文档引导走 DSH `office` 技能；其余代码/文本引导走 DSH `read` / `run_code`。
