@@ -22,7 +22,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_EFFORTS, deployment, requireSsh, routes } from './deployment.js'
+import { DEFAULT_EFFORTS, deployment, doctorConfig, requireSsh, routes } from './deployment.js'
+import { getClashState } from './doctor/clash.js'
+import { buildLocalAgySpawnSpec, discoverActiveProxy, isLocalRoute, isMockAcpCommand } from './doctor/env.js'
 import { applyDoctor, Doctor } from './doctor/index.js'
 import { applyQuota } from './quota.js'
 
@@ -498,15 +500,48 @@ class Link {
       ...(this.runtime?.home ? ['--gemini-dir', this.runtime.home, '--app-data-dir', 'agy'] : []),
       ...(this.runtime?.agent ? ['--agent', this.runtime.agent] : []),
     ].map((part) => (part === this.runtime?.home || part === this.runtime?.agent ? `"${part}"` : part)).join(' ')
-    if (ACP_COMMAND) {
-      this.child = spawn('sh', ['-c', ACP_COMMAND], { stdio: ['pipe', 'pipe', 'pipe'] })
+    const route = this.runtime?.route ?? {}
+    if (this.runtime?.isLocal || ACP_COMMAND) {
+      let proxyUrl = ''
+      let proxySource = 'none'
+      if (!isMockAcpCommand(ACP_COMMAND)) {
+        try {
+          const cfg = doctorConfig()
+          const clash = await getClashState(cfg.clash).catch(() => null)
+          const proxy = await discoverActiveProxy({
+            clashState: clash,
+            route,
+            doctorCfg: cfg,
+            acpCommand: ACP_COMMAND,
+          })
+          proxyUrl = proxy.url || ''
+          proxySource = proxy.source || 'none'
+        } catch { /* fallback to process env */ }
+      }
+      const spec = buildLocalAgySpawnSpec({
+        route,
+        acpCommand: ACP_COMMAND,
+        proxyUrl,
+        allowedTools: [...ALLOWED_BUILTIN_TOOLS],
+      })
+      this.launchKind = spec.launchKind
+      this.agyBinary = spec.agyBinary
+      this.proxyUrl = proxyUrl
+      this.proxySource = proxySource
+      log(this.ctx, `spawning local ACP (${spec.launchKind}): ${spec.command}${proxyUrl ? ` via ${proxyUrl} [${proxySource}]` : ''}`)
+      this.child = spawn(spec.command, spec.args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: spec.env,
+        windowsHide: true,
+      })
     } else {
-      const route = this.runtime.route
+      this.launchKind = 'ssh'
       requireSsh(route)
       this.child = spawn('ssh', [...sshOptions(route), '-T', route.sshHost, '--',
         `export PATH="$HOME/.local/bin:$PATH"; exec agy acp ${flags}`],
       { stdio: ['pipe', 'pipe', 'pipe'] })
     }
+    this.child.on('error', (error) => this.#onSpawnError(error, epoch))
     this.child.stdout.on('data', (chunk) => this.#onData(chunk.toString()))
     this.child.stderr.on('data', (chunk) => { this.stderr = (this.stderr + chunk.toString()).slice(-2000) })
     this.child.on('exit', (code) => this.#onExit(code, epoch))
@@ -519,6 +554,21 @@ class Link {
     this.agentVersion = info?.version
     log(this.ctx, `ACP ready: ${info?.name ?? 'unknown'} ${info?.version ?? ''} (sessions: ${this.listeners.size})`)
     return init
+  }
+
+  #onSpawnError(spawnError, epoch) {
+    if (epoch !== this.epoch || this.closed) return
+    const msg = spawnError instanceof Error ? spawnError.message : String(spawnError)
+    const hint = spawnError?.code === 'ENOENT'
+      ? `（未找到可执行文件：${this.agyBinary || 'agy'}，请确认 Antigravity CLI 已安装）`
+      : ''
+    const error = new Error(`agy acp failed to start: ${msg}${hint}`)
+    for (const pending of this.pending.values()) pending.reject(error)
+    this.pending.clear()
+    this.child = undefined
+    this.ready = undefined
+    for (const conversation of this.listeners.values()) conversation.fail(error)
+    log(this.ctx, `ACP spawn error: ${msg}`)
   }
 
   #onExit(code, epoch) {
@@ -1350,19 +1400,30 @@ const DATA_URI = /data:image\/[a-z0-9.+-]+;base64,/i
  * reference to an absolute file path) makes the wrong move fail immediately and
  * visibly instead of looking like success.
  */
-function sanitizeToolText(text) {
+const DATA_URI_GLOBAL = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{200,}/gi
+const BASE64_RUN_GLOBAL = /[A-Za-z0-9+/]{2000,}={0,2}/g
+
+export function sanitizeToolText(text) {
   const value = String(text ?? '')
   if (value.length < 2000) return value
   const uri = DATA_URI.test(value)
   const run = BASE64_RUN.exec(value)
   if (!uri && !run) return value
-  const size = uri ? value.length : run[0].length
-  return [
+  const notice = (size) => [
     `[binary payload withheld: ${size} characters of base64 image data were removed, because a reply cannot display them]`,
     'To show an image, write it to a file and reference that absolute path:',
     `  await page.screenshot({ path: '${SCREENSHOT_DIR}/page.png' })`,
     `then put ![what the image shows](${SCREENSHOT_DIR}/page.png) in the reply.`,
   ].join('\n')
+  const stripped = value
+    .replace(DATA_URI_GLOBAL, (m) => notice(m.length))
+    .replace(BASE64_RUN_GLOBAL, (m) => notice(m.length))
+  // If the entire payload was essentially a bare base64/data-URI blob, return the concise notice.
+  const withoutNotices = stripped.replace(/\[binary payload withheld:[\s\S]*?in the reply\./g, '').trim()
+  if (withoutNotices.length < 24) {
+    return notice(uri ? value.length : run[0].length)
+  }
+  return stripped
 }
 
 async function mcpContentOf(message, attachments) {
@@ -1472,6 +1533,7 @@ class Runtime {
     /** Shared `agy acp` front process. */
     this.link = undefined
     /** Isolated `--gemini-dir` and bridge agent on the remote host. */
+    this.isLocal = isLocalRoute(route)
     this.home = route.home
     this.agent = route.agent || AGENT_NAME
     this.prepared = undefined
@@ -1484,7 +1546,7 @@ class Runtime {
    * ACP front/worker sessions and the quota tunnels do not match the pattern.
    */
   #reapOrphanTunnels() {
-    if (NO_TUNNEL || ACP_COMMAND || !this.route.sshHost || !this.route.sshKey) return
+    if (NO_TUNNEL || this.isLocal || !this.route.sshHost || !this.route.sshKey) return
     if (process.platform === 'win32') return
     let listing = ''
     try { listing = execFileSync('ps', ['-ax', '-o', 'pid=,command='], { encoding: 'utf8' }) } catch { return }
@@ -1525,8 +1587,12 @@ class Runtime {
       id: this.route.id,
       provider: this.route.provider,
       providerName: this.route.providerName,
-      mode: ACP_COMMAND ? 'local' : 'ssh',
+      mode: this.isLocal ? 'local' : 'ssh',
+      launchKind: this.link?.launchKind ?? (this.isLocal ? (ACP_COMMAND ? 'command-local' : 'native-local') : 'ssh'),
       acpCommand: ACP_COMMAND || undefined,
+      agyBinary: this.link?.agyBinary ?? null,
+      proxyUrl: this.link?.proxyUrl ?? '',
+      proxySource: this.link?.proxySource ?? '',
       mcpPort: this.port ?? this.route.mcpPort,
       remotePort: this.remotePort,
       linkAlive: this.link?.alive ?? false,
@@ -1645,7 +1711,7 @@ class Runtime {
    * operator should hear that from the plugin instead of from an outage.
    */
   async #reportRemote() {
-    if (NO_TUNNEL || ACP_COMMAND) return
+    if (NO_TUNNEL || this.isLocal) return
     try {
       requireSsh(this.route)
       const text = await new Promise((resolve) => {
@@ -1677,7 +1743,7 @@ class Runtime {
    * The OAuth token is copied so the official CLI stays logged in.
    */
   async #prepareRemoteHome() {
-    if (ACP_COMMAND) return undefined
+    if (this.isLocal) return undefined
     if (this.prepared) return this.prepared
     this.prepared = (async () => {
       const home = this.home
@@ -1756,7 +1822,7 @@ class Runtime {
       })
     })
     this.port = this.server.address()?.port
-    if (NO_TUNNEL || ACP_COMMAND) this.remotePort = this.port
+    if (NO_TUNNEL || this.isLocal) this.remotePort = this.port
     log(this.ctx, `MCP bridge on 127.0.0.1:${this.port}`)
   }
 
@@ -1770,7 +1836,7 @@ class Runtime {
    * the gate and took the turn with it.
    */
   async ensureReachable({ verify = true } = {}) {
-    if (NO_TUNNEL || ACP_COMMAND) return
+    if (NO_TUNNEL || this.isLocal) return
     requireSsh(this.route)
     const alive = this.tunnel !== undefined && this.tunnel.exitCode == null
     if (!alive) {
@@ -1995,7 +2061,7 @@ class Runtime {
   }
 
   #scheduleTunnelRestart() {
-    if (this.stopping || NO_TUNNEL) return
+    if (this.stopping || NO_TUNNEL || this.isLocal) return
     this.tunnelAttempts += 1
     if (this.tunnelAttempts > 5) {
       log(this.ctx, 'reverse tunnel keeps failing; tool calls will fail until it recovers')
@@ -2225,7 +2291,7 @@ class Runtime {
     await conversation.link.start()
 
     const workspace = this.workspace()
-    const mcpPort = (NO_TUNNEL || ACP_COMMAND) ? this.port : (this.remotePort || this.port)
+    const mcpPort = (NO_TUNNEL || this.isLocal) ? this.port : (this.remotePort || this.port)
     const antigravityMeta = {
       forceAllToolsEager: true,
       eagerMcpServers: [MCP_SERVER],

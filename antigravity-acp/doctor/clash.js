@@ -2,13 +2,17 @@
  * Clash / Mihomo controller adapter and proxy reachability prober.
  *
  * Uses zero third-party dependencies:
- * - Windows Clash Verge IPC named pipe (\\.\pipe\verge-mihomo-*) via Node native fs + http
- * - Standard Mihomo / Clash HTTP external-controller fallback (or configured URL + secret)
- * - Direct HTTP CONNECT + TLS probes through the local proxy port against Google AI endpoints
+ * - Windows Clash Verge / Mihomo Party / Nyanpasu IPC named pipes via Node native fs + http
+ * - macOS / Linux Unix socket discovery for Clash Verge / Mihomo Party / Nyanpasu
+ * - Auto-discovery of `external-controller` & `secret` from local Clash / Mihomo config files
+ * - Standard local HTTP external-controller fallback (or user-configured URL + secret)
+ * - Direct HTTP CONNECT + TLS probes (and TUN direct TLS probes) against Google AI endpoints
  */
-import { readdirSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import tls from 'node:tls'
 
 export const GOOGLE_PROBE_URLS = {
@@ -18,6 +22,7 @@ export const GOOGLE_PROBE_URLS = {
 
 const GOOGLE_HOST_PATTERN = /(?:^|\.)(?:googleapis\.com|google\.com|gstatic\.com|antigravity\.google)$/i
 const SPECIAL_NON_PROXY_TYPES = new Set(['Direct', 'Reject', 'RejectDrop', 'Compatible', 'Pass'])
+const PREFERRED_GROUP_PATTERN = /^(?:proxy|proxies|节点选择|🚀\s*节点选择|🔰\s*节点选择|手动切换|select|main)$/i
 
 /** Perform an HTTP request over either a Windows named pipe / Unix socket or TCP host:port. */
 export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined, timeoutMs = 5000 } = {}) {
@@ -77,6 +82,71 @@ function parseHttpController(urlString, secret = '') {
   }
 }
 
+/**
+ * Extract `external-controller` (TCP or pipe/unix) and `secret` from a Clash/Mihomo YAML config
+ * without requiring a third-party YAML parser.
+ */
+export function parseControllerFromYaml(yamlText) {
+  if (!yamlText) return null
+  const secretMatch = /^\s*secret\s*:\s*['"]?([^'"#\r\n]*)['"]?/m.exec(yamlText)
+  const secret = secretMatch ? secretMatch[1].trim() : ''
+
+  const pipeMatch = /^\s*external-controller-(?:pipe|unix)\s*:\s*['"]?([^'"#\r\n]+)['"]?/m.exec(yamlText)
+  const ctrlMatch = /^\s*external-controller\s*:\s*['"]?([^'"#\r\n]+)['"]?/m.exec(yamlText)
+  const out = []
+
+  if (pipeMatch && pipeMatch[1].trim()) {
+    out.push({ transport: 'pipe', target: pipeMatch[1].trim(), secret })
+  }
+  if (ctrlMatch && ctrlMatch[1].trim()) {
+    let raw = ctrlMatch[1].trim()
+    if (raw.startsWith(':')) raw = `127.0.0.1${raw}`
+    raw = raw.replace(/^0\.0\.0\.0(?=:)/, '127.0.0.1').replace(/^\[::\](?=:)/, '127.0.0.1')
+    const parsed = parseHttpController(raw, secret)
+    if (parsed) out.push(parsed)
+  }
+  return out.length > 0 ? out : null
+}
+
+/** Enumerate candidate Clash / Mihomo config YAML files across common desktop clients. */
+function candidateClashConfigFiles() {
+  const home = homedir()
+  const files = []
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming')
+    files.push(
+      join(appData, 'io.github.clash-verge-rev.clash-verge-rev', 'clash-verge.yaml'),
+      join(appData, 'io.github.clash-verge-rev.clash-verge-rev', 'config.yaml'),
+      join(appData, 'clash-verge', 'clash-verge.yaml'),
+      join(appData, 'mihomo-party', 'mihomo.yaml'),
+      join(appData, 'mihomo-party', 'config.yaml'),
+      join(appData, 'clash-nyanpasu', 'clash-config.yaml'),
+      join(appData, 'flclash', 'config.yaml'),
+      join(home, '.config', 'clash', 'config.yaml'),
+      join(home, '.config', 'mihomo', 'config.yaml'),
+    )
+  } else if (process.platform === 'darwin') {
+    const appSupport = join(home, 'Library', 'Application Support')
+    files.push(
+      join(appSupport, 'io.github.clash-verge-rev.clash-verge-rev', 'clash-verge.yaml'),
+      join(appSupport, 'clash-verge', 'clash-verge.yaml'),
+      join(appSupport, 'mihomo-party', 'mihomo.yaml'),
+      join(home, '.config', 'clash', 'config.yaml'),
+      join(home, '.config', 'mihomo', 'config.yaml'),
+    )
+  } else {
+    const xdg = process.env.XDG_CONFIG_HOME || join(home, '.config')
+    files.push(
+      join(xdg, 'io.github.clash-verge-rev.clash-verge-rev', 'clash-verge.yaml'),
+      join(xdg, 'clash-verge', 'clash-verge.yaml'),
+      join(xdg, 'mihomo-party', 'mihomo.yaml'),
+      join(xdg, 'clash', 'config.yaml'),
+      join(xdg, 'mihomo', 'config.yaml'),
+    )
+  }
+  return files
+}
+
 /** Verify that a candidate Mihomo endpoint actually speaks the Mihomo /version API. */
 async function verifyEndpoint(candidate, timeoutMs = 1500) {
   try {
@@ -91,7 +161,7 @@ async function verifyEndpoint(candidate, timeoutMs = 1500) {
   return null
 }
 
-/** Discover a reachable Clash / Mihomo controller (configured URL/pipe, Verge named pipe, or local HTTP). */
+/** Discover a reachable Clash / Mihomo controller (configured, IPC pipe/socket, local YAML configs, or local HTTP). */
 export async function discoverController(clashCfg = {}) {
   const secret = String(clashCfg.secret || process.env.DSH_AGY_CLASH_SECRET || '').trim()
   const configured = String(clashCfg.controllerUrl || process.env.DSH_AGY_CLASH_API || '').trim()
@@ -107,33 +177,83 @@ export async function discoverController(clashCfg = {}) {
     return { available: false, error: `无法连接配置的 Clash 控制器: ${configured}` }
   }
 
-  // 1. Windows Clash Verge Mihomo IPC named pipes (fast native fs enumeration)
+  const seenTargets = new Set()
+  const tryCandidate = async (candidate, timeoutMs = 1200) => {
+    if (!candidate) return null
+    const key = `${candidate.transport}:${candidate.target}:${candidate.secret ? 's' : ''}`
+    if (seenTargets.has(key)) return null
+    seenTargets.add(key)
+    const verified = await verifyEndpoint(candidate, timeoutMs)
+    return verified?.available ? verified : null
+  }
+
+  // 1. Windows IPC named pipes (Clash Verge / Mihomo Party / Nyanpasu / FlClash)
   if (process.platform === 'win32') {
     let pipeNames = []
     try {
-      pipeNames = readdirSync('\\\\.\\pipe\\').filter((name) => /mihomo/i.test(name))
+      pipeNames = readdirSync('\\\\.\\pipe\\').filter((name) => /mihomo|clash|nyanpasu|flclash/i.test(name))
     } catch { pipeNames = [] }
-    // Prefer verge-mihomo-production-* over any other mihomo pipe
     pipeNames.sort((a, b) => {
-      const aScore = /^verge-mihomo/i.test(a) ? 0 : 1
-      const bScore = /^verge-mihomo/i.test(b) ? 0 : 1
+      const aScore = /^verge-mihomo/i.test(a) ? 0 : /mihomo/i.test(a) ? 1 : 2
+      const bScore = /^verge-mihomo/i.test(b) ? 0 : /mihomo/i.test(b) ? 1 : 2
       return aScore - bScore || a.localeCompare(b)
     })
     for (const name of pipeNames) {
-      const verified = await verifyEndpoint({ transport: 'pipe', target: `\\\\.\\pipe\\${name}`, secret }, 1500)
+      const verified = await tryCandidate({ transport: 'pipe', target: `\\\\.\\pipe\\${name}`, secret }, 1500)
+      if (verified) return verified
+    }
+  } else {
+    // 1b. macOS / Linux Unix sockets
+    const unixSockets = [
+      '/tmp/verge/verge-mihomo.sock',
+      '/tmp/mihomo-party.sock',
+      '/tmp/clash-nyanpasu.sock',
+      ...(process.env.XDG_RUNTIME_DIR ? [join(process.env.XDG_RUNTIME_DIR, 'verge-mihomo.sock')] : []),
+    ]
+    for (const sockPath of unixSockets) {
+      if (!existsSync(sockPath)) continue
+      const verified = await tryCandidate({ transport: 'pipe', target: sockPath, secret }, 1200)
       if (verified) return verified
     }
   }
 
-  // 2. Standard local HTTP external-controller fallback
-  for (const fallbackUrl of ['http://127.0.0.1:9097', 'http://127.0.0.1:9090']) {
+  // 2. Local Clash / Mihomo client YAML configs (reads custom external-controller & secret automatically!)
+  for (const cfgFile of candidateClashConfigFiles()) {
+    try {
+      if (!existsSync(cfgFile)) continue
+      const text = readFileSync(cfgFile, 'utf8').slice(0, 16_384)
+      const parsedList = parseControllerFromYaml(text)
+      if (!parsedList) continue
+      for (const cand of parsedList) {
+        const merged = { ...cand, secret: secret || cand.secret }
+        const verified = await tryCandidate(merged, 1000)
+        if (verified) return verified
+      }
+    } catch { /* ignore unreadable config */ }
+  }
+
+  // 3. Standard local HTTP external-controller fallback
+  for (const fallbackUrl of ['http://127.0.0.1:9097', 'http://127.0.0.1:9090', 'http://127.0.0.1:9091']) {
     const candidate = parseHttpController(fallbackUrl, secret)
-    if (!candidate) continue
-    const verified = await verifyEndpoint(candidate, 800)
+    const verified = await tryCandidate(candidate, 800)
     if (verified) return verified
   }
 
   return { available: false, error: '未检测到运行中的 Clash / Mihomo 控制器' }
+}
+
+/** Pick the best primary Selector proxy group when the user has not pinned a valid group name. */
+export function selectDefaultGroup(groups = [], desiredGroup = '') {
+  if (!Array.isArray(groups) || groups.length === 0) return null
+  if (desiredGroup) {
+    const exact = groups.find((g) => g.name === desiredGroup)
+    if (exact) return exact
+  }
+  const preferredSelector = groups.find((g) => g.type === 'Selector' && g.name !== 'GLOBAL' && PREFERRED_GROUP_PATTERN.test(g.name))
+  if (preferredSelector) return preferredSelector
+  const anySelector = groups.find((g) => g.type === 'Selector' && g.name !== 'GLOBAL')
+  if (anySelector) return anySelector
+  return groups.find((g) => g.name !== 'GLOBAL') ?? groups[0]
 }
 
 /** Read Clash configs, proxy groups, active node, and node metadata. */
@@ -148,6 +268,7 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
       activeNode: null,
       nodes: [],
       mixedPort: 0,
+      tunEnabled: false,
     }
   }
 
@@ -168,17 +289,14 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
         all: entry.all.map(String),
       }))
       .sort((a, b) => {
-        if (a.name === 'PROXY') return -1
-        if (b.name === 'PROXY') return 1
-        if (a.name === 'GLOBAL') return 1
-        if (b.name === 'GLOBAL') return -1
+        const aPref = PREFERRED_GROUP_PATTERN.test(a.name) ? 0 : a.name === 'GLOBAL' ? 2 : 1
+        const bPref = PREFERRED_GROUP_PATTERN.test(b.name) ? 0 : b.name === 'GLOBAL' ? 2 : 1
+        if (aPref !== bPref) return aPref - bPref
         return a.name.localeCompare(b.name)
       })
 
-    const desiredGroup = String(clashCfg.group || 'PROXY')
-    const chosenGroup = groups.find((g) => g.name === desiredGroup)
-      ?? groups.find((g) => g.type === 'Selector' && g.name !== 'GLOBAL')
-      ?? groups[0]
+    const desiredGroup = String(clashCfg.group || '').trim()
+    const chosenGroup = selectDefaultGroup(groups, desiredGroup)
 
     const nodes = (chosenGroup?.all ?? []).map((name) => {
       const info = proxiesMap[name] ?? {}
@@ -204,7 +322,7 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
       mode: String(cfg.mode || ''),
       tunEnabled: Boolean(cfg.tun?.enable),
       groups,
-      group: chosenGroup?.name ?? desiredGroup,
+      group: chosenGroup?.name ?? (desiredGroup || 'PROXY'),
       groupType: chosenGroup?.type ?? '',
       activeNode: chosenGroup?.now ?? null,
       nodes,
@@ -218,6 +336,7 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
       activeNode: null,
       nodes: [],
       mixedPort: 0,
+      tunEnabled: false,
     }
   }
 }
@@ -332,8 +451,47 @@ export function checkLocalPortListening(port, host = '127.0.0.1', timeoutMs = 15
   })
 }
 
-/** Probe an HTTPS host end-to-end through a local HTTP CONNECT proxy. */
-export function probeHostViaProxy(proxyPort, targetHost, timeoutMs = 6000) {
+function probeTlsHttpOverSocket(socket, targetHost, timeoutMs, done) {
+  const tlsSock = tls.connect(
+    socket ? { socket, servername: targetHost, timeout: timeoutMs } : { host: targetHost, port: 443, servername: targetHost, timeout: timeoutMs },
+    () => {
+      tlsSock.write(
+        `GET / HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: antigravity-acp-doctor/1.0\r\nConnection: close\r\n\r\n`,
+      )
+    },
+  )
+  let buf = ''
+  tlsSock.setTimeout(timeoutMs, () => {
+    tlsSock.destroy()
+    done({ ok: false, error: 'TLS/HTTP response timeout' })
+  })
+  tlsSock.on('error', (err) => {
+    tlsSock.destroy()
+    done({ ok: false, error: `TLS: ${err.code || err.message}` })
+  })
+  tlsSock.on('data', (chunk) => {
+    buf += chunk.toString('latin1')
+    const match = /^HTTP\/\d\.\d\s+(\d{3})/.exec(buf)
+    if (match) {
+      const status = Number(match[1])
+      tlsSock.destroy()
+      if (status >= 500) done({ ok: false, httpStatus: status, error: `HTTP ${status}` })
+      else done({ ok: true, httpStatus: status })
+    }
+  })
+  tlsSock.on('end', () => {
+    const match = /^HTTP\/\d\.\d\s+(\d{3})/.exec(buf)
+    if (match) {
+      const status = Number(match[1])
+      done(status >= 500 ? { ok: false, httpStatus: status, error: `HTTP ${status}` } : { ok: true, httpStatus: status })
+    } else {
+      done({ ok: false, error: 'EOF (empty response)' })
+    }
+  })
+}
+
+/** Probe an HTTPS host end-to-end through an HTTP CONNECT proxy. */
+export function probeHostViaProxy(proxyPort, targetHost, timeoutMs = 6000, proxyHost = '127.0.0.1') {
   return new Promise((resolve) => {
     const start = Date.now()
     let settled = false
@@ -344,7 +502,7 @@ export function probeHostViaProxy(proxyPort, targetHost, timeoutMs = 6000) {
     }
 
     const req = http.request({
-      host: '127.0.0.1',
+      host: proxyHost || '127.0.0.1',
       port: proxyPort,
       method: 'CONNECT',
       path: `${targetHost}:443`,
@@ -360,49 +518,31 @@ export function probeHostViaProxy(proxyPort, targetHost, timeoutMs = 6000) {
         done({ ok: false, httpStatus: res.statusCode, error: `CONNECT HTTP ${res.statusCode}` })
         return
       }
-      const tlsSock = tls.connect({ socket, servername: targetHost, timeout: timeoutMs }, () => {
-        tlsSock.write(
-          `GET / HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: antigravity-acp-doctor/1.0\r\nConnection: close\r\n\r\n`,
-        )
-      })
-      let buf = ''
-      tlsSock.setTimeout(timeoutMs, () => {
-        tlsSock.destroy()
-        done({ ok: false, error: 'TLS/HTTP response timeout' })
-      })
-      tlsSock.on('error', (err) => {
-        tlsSock.destroy()
-        done({ ok: false, error: `TLS: ${err.code || err.message}` })
-      })
-      tlsSock.on('data', (chunk) => {
-        buf += chunk.toString('latin1')
-        const match = /^HTTP\/\d\.\d\s+(\d{3})/.exec(buf)
-        if (match) {
-          const status = Number(match[1])
-          tlsSock.destroy()
-          if (status >= 500) done({ ok: false, httpStatus: status, error: `HTTP ${status}` })
-          else done({ ok: true, httpStatus: status })
-        }
-      })
-      tlsSock.on('end', () => {
-        const match = /^HTTP\/\d\.\d\s+(\d{3})/.exec(buf)
-        if (match) {
-          const status = Number(match[1])
-          done(status >= 500 ? { ok: false, httpStatus: status, error: `HTTP ${status}` } : { ok: true, httpStatus: status })
-        } else {
-          done({ ok: false, error: 'EOF (empty response)' })
-        }
-      })
+      probeTlsHttpOverSocket(socket, targetHost, timeoutMs, done)
     })
     req.end()
   })
 }
 
-/** Probe both daily-cloudcode-pa.googleapis.com and oauth2.googleapis.com via the local proxy. */
-export async function probeGoogleViaProxy(proxyPort, timeoutMs = 6000) {
+/** Probe an HTTPS host directly (used in Clash TUN mode when no HTTP proxy port is needed). */
+export function probeHostDirect(targetHost, timeoutMs = 6000) {
+  return new Promise((resolve) => {
+    const start = Date.now()
+    let settled = false
+    const done = (result) => {
+      if (settled) return
+      settled = true
+      resolve({ host: targetHost, ...result, elapsedMs: Date.now() - start })
+    }
+    probeTlsHttpOverSocket(null, targetHost, timeoutMs, done)
+  })
+}
+
+/** Probe both daily-cloudcode-pa.googleapis.com and oauth2.googleapis.com via proxy. */
+export async function probeGoogleViaProxy(proxyPort, timeoutMs = 6000, proxyHost = '127.0.0.1') {
   const [cloudcode, oauth2] = await Promise.all([
-    probeHostViaProxy(proxyPort, 'daily-cloudcode-pa.googleapis.com', timeoutMs),
-    probeHostViaProxy(proxyPort, 'oauth2.googleapis.com', timeoutMs),
+    probeHostViaProxy(proxyPort, 'daily-cloudcode-pa.googleapis.com', timeoutMs, proxyHost),
+    probeHostViaProxy(proxyPort, 'oauth2.googleapis.com', timeoutMs, proxyHost),
   ])
   const ok = cloudcode.ok && oauth2.ok
   const issues = []
@@ -410,7 +550,27 @@ export async function probeGoogleViaProxy(proxyPort, timeoutMs = 6000) {
   if (!oauth2.ok) issues.push(`oauth2(${oauth2.error})`)
   return {
     ok,
+    proxyHost,
     proxyPort,
+    cloudcode,
+    oauth2,
+    error: issues.length > 0 ? issues.join(', ') : undefined,
+  }
+}
+
+/** Probe both Google endpoints directly (for TUN mode). */
+export async function probeGoogleDirect(timeoutMs = 6000) {
+  const [cloudcode, oauth2] = await Promise.all([
+    probeHostDirect('daily-cloudcode-pa.googleapis.com', timeoutMs),
+    probeHostDirect('oauth2.googleapis.com', timeoutMs),
+  ])
+  const ok = cloudcode.ok && oauth2.ok
+  const issues = []
+  if (!cloudcode.ok) issues.push(`cloudcode(${cloudcode.error})`)
+  if (!oauth2.ok) issues.push(`oauth2(${oauth2.error})`)
+  return {
+    ok,
+    direct: true,
     cloudcode,
     oauth2,
     error: issues.length > 0 ? issues.join(', ') : undefined,
@@ -466,7 +626,7 @@ export function buildFailoverOrder({
 
 /**
  * Walk user-prioritized Clash nodes in order until one passes both Google endpoint probes,
- * switch the group to it, clear stale Google connections, and verify through the proxy port.
+ * switch the group to it, clear stale Google connections, and verify end-to-end through the proxy/TUN.
  */
 export async function failoverClashNode({
   clashCfg = {},
@@ -481,6 +641,7 @@ export async function failoverClashNode({
   const runSelect = deps.selectClashNode ?? selectClashNode
   const runCloseConns = deps.closeGoogleConnections ?? closeGoogleConnections
   const runProxyProbe = deps.probeGoogleViaProxy ?? probeGoogleViaProxy
+  const runDirectProbe = deps.probeGoogleDirect ?? probeGoogleDirect
 
   const clash = state ?? await readState(clashCfg)
   if (!clash?.available || !clash.controller) {
@@ -513,11 +674,17 @@ export async function failoverClashNode({
       continue
     }
     const closed = await runCloseConns(clash.controller, { oldNode: active })
-    // Verify the live proxy port actually routes Google endpoints through the newly selected node.
+    // Verify the live proxy port (or TUN direct path) actually routes Google endpoints through the new node.
     if (clash.mixedPort > 0) {
       const verified = await runProxyProbe(clash.mixedPort, timeoutMs)
       if (!verified.ok) {
         tried.push({ node: candidate, ok: false, stage: 'proxy_verify', error: verified.error || '代理验证失败' })
+        continue
+      }
+    } else if (clash.tunEnabled) {
+      const verified = await runDirectProbe(timeoutMs)
+      if (!verified.ok) {
+        tried.push({ node: candidate, ok: false, stage: 'tun_verify', error: verified.error || 'TUN 验证失败' })
         continue
       }
     }

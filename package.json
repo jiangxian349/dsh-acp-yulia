@@ -26,6 +26,7 @@
     "antigravity-acp/doctor/index.js",
     "antigravity-acp/doctor/clash.js",
     "antigravity-acp/doctor/auth.js",
+    "antigravity-acp/doctor/env.js",
     "antigravity-acp/cordis.patch.yml",
     "antigravity-acp/locale",
     "antigravity-acp/icon.svg",

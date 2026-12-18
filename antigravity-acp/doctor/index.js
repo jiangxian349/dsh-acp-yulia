@@ -9,17 +9,20 @@
  * - Single-flight lock, node quarantine, switch budget, and cooldown prevent repair storms.
  */
 import { doctorConfig, routes, saveDoctorConfig } from '../deployment.js'
-import { checkAgyAuth, parseProxyFromCommand, portOfProxyUrl, resolveAgyBinary } from './auth.js'
+import { invalidateQuotaCache } from '../quota.js'
+import { checkAgyAuth, resolveAgyBinary } from './auth.js'
 import {
   buildFailoverOrder,
   checkLocalPortListening,
   closeGoogleConnections,
   failoverClashNode,
   getClashState,
+  probeGoogleDirect,
   probeGoogleViaProxy,
   selectClashNode,
   testClashNode,
 } from './clash.js'
+import { discoverActiveProxy, isLocalRoute, isMockAcpCommand } from './env.js'
 
 const SESSION_LOST_PATTERN = /session not found|unknown session|no such session|trajectory not found/i
 const FRONT_STALE_PATTERN = /starting worker|fork\/exec .*\.old\b|no such file or directory.*\/agy|CreateProcess.*\.old\b|cannot find the file specified.*agy/i
@@ -66,20 +69,19 @@ export function classifyRepairableError(error) {
   return { repairable: false, category: 'other', message }
 }
 
-/** Avoid hijacking mock-acp unit tests with the real host's Clash/agy unless explicitly enabled. */
-function isMockAcpCommand(acpCommand) {
-  return /mock-agy-acp|flaky-acp/i.test(String(acpCommand || ''))
-}
-
 function log(ctx, message) {
   try { ctx?.logger?.info?.(`[antigravity-doctor] ${message}`) } catch { /* ignore */ }
 }
 
-function activeProxyUrl(mixedPort, acpCommand) {
-  if (mixedPort > 0) return `http://127.0.0.1:${mixedPort}`
-  const fromEnv = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy || ''
-  if (fromEnv) return fromEnv
-  return parseProxyFromCommand(acpCommand)
+const PROXY_SOURCE_LABELS = {
+  clash: 'Clash 自动匹配',
+  config: '插件配置',
+  env: '环境变量',
+  system: '系统代理',
+  command: '启动命令',
+  clash_tun: 'Clash TUN 模式',
+  probed: '本地端口自动探测',
+  none: '未检测到',
 }
 
 export class Doctor {
@@ -142,10 +144,18 @@ export class Doctor {
   async getStatus() {
     const cfg = this.getConfig()
     const readClash = this.deps.getClashState ?? getClashState
+    const findProxy = this.deps.discoverActiveProxy ?? discoverActiveProxy
     const clash = await readClash(cfg.clash)
     const runtimeSnapshots = this.runtimes.map((rt) => rt.statusSnapshot?.() ?? {})
     const primary = runtimeSnapshots[0] ?? null
     const allRoutes = routes()
+    const proxy = await findProxy({
+      clashState: clash,
+      route: this.runtimes[0]?.route ?? allRoutes[0],
+      doctorCfg: cfg,
+      acpCommand: primary?.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND ?? '',
+      probeFallbackPorts: !isMockAcpCommand(primary?.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND),
+    })
     const models = allRoutes.flatMap((route) => (route.models ?? [{ id: route.modelId, name: route.modelName }]).map((m) => ({
       provider: route.provider,
       providerName: route.providerName,
@@ -179,6 +189,15 @@ export class Doctor {
         activeNode: clash.activeNode,
         nodes: clash.nodes,
         orderedNames,
+      },
+      proxy: {
+        url: proxy.url,
+        host: proxy.host,
+        port: proxy.port,
+        source: proxy.source,
+        sourceLabel: PROXY_SOURCE_LABELS[proxy.source] ?? proxy.source,
+        tunDirect: proxy.tunDirect,
+        warnings: proxy.warnings,
       },
       runtime: primary,
       runtimes: runtimeSnapshots,
@@ -228,6 +247,7 @@ export class Doctor {
     const sel = await runSelect(clash.controller, clash.group, node)
     if (!sel.ok) return { ok: false, error: sel.error || '切换节点失败' }
     const closed = await runClose(clash.controller, { oldNode })
+    invalidateQuotaCache()
     return {
       ok: true,
       group: clash.group,
@@ -277,8 +297,9 @@ export class Doctor {
   async diagnose({ repair = false, triggerError = null, triggerCategory = '', runtime = null } = {}) {
     const cfg = this.getConfig()
     const rt = this.primaryRuntime(runtime)
+    const fallbackRoute = routes()[0]
     const snap = rt?.statusSnapshot?.() ?? {
-      mode: process.env.DSH_AGY_ACP_COMMAND ? 'local' : 'ssh',
+      mode: isLocalRoute(fallbackRoute) ? 'local' : 'ssh',
       acpCommand: process.env.DSH_AGY_ACP_COMMAND || undefined,
       mcpPort: 0,
       linkAlive: false,
@@ -289,8 +310,10 @@ export class Doctor {
     const acpCommand = snap.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND ?? ''
 
     const readClash = this.deps.getClashState ?? getClashState
+    const findProxy = this.deps.discoverActiveProxy ?? discoverActiveProxy
     const checkPort = this.deps.checkLocalPortListening ?? checkLocalPortListening
     const probeGoogle = this.deps.probeGoogleViaProxy ?? probeGoogleViaProxy
+    const probeDirect = this.deps.probeGoogleDirect ?? probeGoogleDirect
     const runFailover = this.deps.failoverClashNode ?? failoverClashNode
     const runAuthCheck = this.deps.checkAgyAuth ?? checkAgyAuth
 
@@ -327,34 +350,45 @@ export class Doctor {
       error: clash.error,
     }
 
-    const proxyUrl = activeProxyUrl(clash.mixedPort, acpCommand)
-    const proxyPort = portOfProxyUrl(proxyUrl)
-    const cmdProxyUrl = parseProxyFromCommand(acpCommand)
-    const cmdProxyPort = portOfProxyUrl(cmdProxyUrl)
-    if (clash.available && clash.mixedPort > 0 && cmdProxyPort > 0 && cmdProxyPort !== clash.mixedPort) {
-      report.warnings.push(`环境变量 DSH_AGY_ACP_COMMAND 中代理端口为 ${cmdProxyPort}，而 Clash 当前混合端口为 ${clash.mixedPort}`)
-    }
+    const proxy = await findProxy({
+      clashState: clash,
+      route: rt?.route ?? fallbackRoute,
+      doctorCfg: cfg,
+      acpCommand,
+      probeFallbackPorts: Object.keys(this.deps).length === 0 && !isMockAcpCommand(acpCommand),
+    })
+    const proxyUrl = proxy.url
+    const proxyHost = proxy.host || '127.0.0.1'
+    const proxyPort = proxy.port
+    const proxySourceLabel = PROXY_SOURCE_LABELS[proxy.source] ?? proxy.source
+    for (const w of proxy.warnings ?? []) report.warnings.push(w)
+    report.proxy = { url: proxyUrl, host: proxyHost, port: proxyPort, source: proxy.source, tunDirect: proxy.tunDirect }
 
     let portStatus = { ok: false, error: '未检测到本地代理端口' }
-    if (proxyPort > 0) {
-      portStatus = await checkPort(proxyPort)
+    if (proxy.tunDirect) {
+      portStatus = { ok: true, tunDirect: true }
+    } else if (proxyPort > 0) {
+      portStatus = await checkPort(proxyPort, proxyHost)
     }
 
     const mcpOk = !rt || (typeof snap.mcpPort === 'number' && snap.mcpPort > 0)
     if (isLocalMode) {
       if (portStatus.ok) {
+        const proxyDesc = proxy.tunDirect
+          ? `Clash TUN 直通（${clash.activeNode || '未选节点'}）`
+          : `代理 ${proxyHost}:${proxyPort}（${clash.available ? `Clash ${clash.activeNode || '未选节点'}` : proxySourceLabel}）`
         report.layers.l1_infra = {
           status: 'ok',
           label: '本地代理与 MCP 桥',
-          detail: `代理 127.0.0.1:${proxyPort}${clash.available ? `（Clash ${clash.activeNode || '未选节点'}）` : ''} 正常；MCP 端口 ${snap.mcpPort || '-'}`,
+          detail: `${proxyDesc} 正常；MCP 端口 ${snap.mcpPort || '-'}`,
         }
       } else {
         report.layers.l1_infra = {
           status: 'error',
           label: '本地代理与 MCP 桥',
           detail: proxyPort > 0
-            ? `本地代理端口 127.0.0.1:${proxyPort} 未监听（${portStatus.error}），请确认 Clash Verge 已启动`
-            : '未检测到本地代理端口（Clash 未运行且未设置 HTTP_PROXY/HTTPS_PROXY）',
+            ? `本地代理端口 ${proxyHost}:${proxyPort} 未监听（${portStatus.error}），请确认代理客户端已启动`
+            : '未检测到本地代理端口（Clash 未运行且系统代理 / HTTP_PROXY 均未开启）',
         }
         report.rootCause = 'proxy_down'
         report.summary = report.layers.l1_infra.detail
@@ -412,7 +446,9 @@ export class Doctor {
     }
 
     if (isLocalMode) {
-      const probe = await probeGoogle(proxyPort)
+      const probe = proxy.tunDirect
+        ? await probeDirect()
+        : (proxyHost === '127.0.0.1' ? await probeGoogle(proxyPort) : await probeGoogle(proxyPort, 6000, proxyHost))
       if (probe.ok) {
         networkOk = true
         report.layers.l2_network = {
@@ -573,6 +609,7 @@ export class Doctor {
 
     report.ok = networkOk && authOk && report.layers.l4_process.status !== 'error'
     if (report.repaired && report.ok) {
+      invalidateQuotaCache()
       report.rootCause = switchedNode ? 'proxy_node_recovered' : 'acp_process_recovered'
       report.retryRecommended = true
       report.summary = report.actions.join('；')

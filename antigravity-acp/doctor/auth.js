@@ -7,66 +7,21 @@
  * logged-out / expired OAuth state so users never get false logout prompts.
  */
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import {
+  buildProxyEnv,
+  parseProxyFromCommand,
+  portOfProxyUrl,
+  resolveAgyBinary as resolveAgyBinaryFromEnv,
+} from './env.js'
 
-const NETWORK_ERR_PATTERN = /EOF|timed? ?out|context deadline|connection refused|connection reset|no such host|proxyconnect|tls|handshake|dial tcp|network is unreachable|bad gateway|service unavailable|ECONNREFUSED|ECONNRESET|ETIMEDOUT|\b502\b|\b503\b|\b504\b/i
-const AUTH_ERR_PATTERN = /not signed in|not logged in|invalid_grant|token.*expired|unauthorized|authentication required|no saved credentials|no credentials|please run.*agy login|\b401\b/i
+const NETWORK_ERR_PATTERN = /EOF|timed? ?out|context deadline|connection refused|connection reset|no such host|proxyconnect|tls|handshake|network is unreachable|temporary failure|i\/o timeout|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT/i
+const AUTH_ERR_PATTERN = /not signed in|not logged in|no saved credentials|invalid_grant|token expired|unauthenticated|authentication required|please run.*agy login/i
 
-/** Convert MSYS2/Git-Bash paths like `/c/Users/...` into `C:/Users/...` on Windows. */
-function normalizeBashPath(rawPath) {
-  if (!rawPath) return ''
-  const trimmed = String(rawPath).trim().replace(/^["']|["']$/g, '')
-  if (process.platform === 'win32') {
-    const msys = /^\/([a-zA-Z])\/(.*)$/.exec(trimmed)
-    if (msys) return `${msys[1].toUpperCase()}:/${msys[2]}`
-  }
-  return trimmed
-}
+export { parseProxyFromCommand, portOfProxyUrl }
 
-/** Resolve the local `agy` binary path from DSH_AGY_ACP_COMMAND, env, or standard install paths. */
+/** Resolve the local `agy` binary path with full Unicode support. */
 export function resolveAgyBinary(acpCommand = process.env.DSH_AGY_ACP_COMMAND || '') {
-  if (process.env.DSH_AGY_BIN) return normalizeBashPath(process.env.DSH_AGY_BIN)
-  if (acpCommand) {
-    // Match quoted or unquoted path ending in agy or agy.exe
-    const quoted = /"([^"]*\bagy(?:\.exe)?)"/i.exec(acpCommand) ?? /'([^']*\bagy(?:\.exe)?)'/i.exec(acpCommand)
-    if (quoted) {
-      const candidate = normalizeBashPath(quoted[1])
-      if (candidate && existsSync(candidate)) return candidate
-    }
-    const bare = /(?:^|\s)([^\s"']*\bagy(?:\.exe)?)(?:\s|$)/i.exec(acpCommand)
-    if (bare) {
-      const candidate = normalizeBashPath(bare[1])
-      if (candidate && (candidate === 'agy' || candidate === 'agy.exe' || existsSync(candidate))) return candidate
-    }
-  }
-  if (process.platform === 'win32') {
-    const winDefault = join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'agy', 'bin', 'agy.exe')
-    if (existsSync(winDefault)) return winDefault
-  } else {
-    const unixDefault = join(homedir(), '.local', 'bin', 'agy')
-    if (existsSync(unixDefault)) return unixDefault
-  }
-  return process.platform === 'win32' ? 'agy.exe' : 'agy'
-}
-
-/** Extract proxy URL if hardcoded in DSH_AGY_ACP_COMMAND (e.g. HTTPS_PROXY=http://127.0.0.1:7897). */
-export function parseProxyFromCommand(acpCommand = process.env.DSH_AGY_ACP_COMMAND || '') {
-  if (!acpCommand) return ''
-  const match = /(?:HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy)=([^\s"']+)/.exec(acpCommand)
-  return match ? match[1].trim() : ''
-}
-
-/** Parse port number from a proxy URL string like http://127.0.0.1:7897. */
-export function portOfProxyUrl(urlString) {
-  if (!urlString) return 0
-  try {
-    const parsed = new URL(urlString.includes('://') ? urlString : `http://${urlString}`)
-    return Number(parsed.port || 0) || 0
-  } catch {
-    return 0
-  }
+  return resolveAgyBinaryFromEnv({ acpCommand })
 }
 
 /** Classify raw `agy login --status` exit code & combined output. */
@@ -78,7 +33,7 @@ export function classifyAuthOutput({ code, stdout = '', stderr = '', spawnError 
       ok: false,
       email: null,
       message: '未找到本地 agy 可执行文件',
-      hint: '请确认 agy CLI 已安装并在 PATH 或 DSH_AGY_ACP_COMMAND 中配置正确。',
+      hint: '请确认已安装 Antigravity CLI（agy）并加入 PATH，或在配置中指定 agyBinary。',
       raw: combined || spawnError.message,
     }
   }
@@ -130,14 +85,7 @@ export function checkAgyAuth({ agyBinary = resolveAgyBinary(), proxyUrl = '', ti
   if (typeof execFn === 'function') {
     return Promise.resolve(execFn({ agyBinary, proxyUrl, timeoutMs })).then(classifyAuthOutput)
   }
-  const env = { ...process.env }
-  if (proxyUrl) {
-    env.HTTP_PROXY = proxyUrl
-    env.HTTPS_PROXY = proxyUrl
-    env.http_proxy = proxyUrl
-    env.https_proxy = proxyUrl
-    env.NO_PROXY = env.NO_PROXY || '127.0.0.1,localhost,::1'
-  }
+  const env = buildProxyEnv(proxyUrl)
   return new Promise((resolve) => {
     execFile(agyBinary, ['login', '--status'], {
       env,

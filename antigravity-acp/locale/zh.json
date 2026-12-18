@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity ACP",
-    "description": "用官方 Antigravity ACP 在远端运行 Gemini。工具经反向隧道回到本机执行。设置页和输入框显示订阅额度。"
+    "description": "通过官方 Antigravity ACP（agy acp）接入 Gemini 与 Claude 模型。支持零配置本机原生直启与 SSH 远端模式，自动匹配代理端口与 Clash 节点优先级故障切换，直接显示订阅额度。"
   }
 }

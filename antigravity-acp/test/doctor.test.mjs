@@ -300,6 +300,160 @@ function record(name, ok, detail = '') {
   )
 }
 
+// 12. Zero-hardcoding proxy auto-discovery priority & Windows system proxy parsing
+{
+  const {
+    buildLocalAgySpawnSpec,
+    discoverActiveProxy,
+    ensureLocalBridgeAgent,
+    isLocalRoute,
+    parseWindowsProxyServer,
+  } = await import('../doctor/env.js')
+  const { parseControllerFromYaml, selectDefaultGroup } = await import('../doctor/clash.js')
+  const { collectLocalRoute, parseLocalUsageOutput } = await import('../quota.js')
+  const { sanitizeToolText } = await import('../index.js')
+  const { existsSync } = await import('node:fs')
+
+  // 12a. Live Clash mixed-port overrides stale hardcoded DSH_AGY_ACP_COMMAND port with warning
+  const p1 = await discoverActiveProxy({
+    clashState: { available: true, mixedPort: 17890, tunEnabled: false },
+    acpCommand: 'HTTPS_PROXY=http://127.0.0.1:7897 exec agy acp',
+    env: {},
+    probeFallbackPorts: false,
+    readSystemProxyFn: async () => 'http://127.0.0.1:10809',
+  })
+  record(
+    'discoverActiveProxy prefers live Clash mixed-port over stale hardcoded env/command port',
+    p1.port === 17890 && p1.source === 'clash' && p1.warnings.length === 1,
+    `port=${p1.port} source=${p1.source} warnings=${p1.warnings.length}`,
+  )
+
+  // 12b. Falls back to OS system proxy when Clash & env are absent
+  const p2 = await discoverActiveProxy({
+    clashState: { available: false, mixedPort: 0, tunEnabled: false },
+    acpCommand: '',
+    env: {},
+    probeFallbackPorts: false,
+    readSystemProxyFn: async () => 'http://127.0.0.1:10809',
+  })
+  record(
+    'discoverActiveProxy falls back cleanly to OS system proxy (e.g. v2rayN 10809)',
+    p2.port === 10809 && p2.source === 'system' && p2.url === 'http://127.0.0.1:10809',
+    `url=${p2.url} source=${p2.source}`,
+  )
+
+  // 12c. Windows Registry multi-protocol ProxyServer parsing
+  const winP1 = parseWindowsProxyServer('http=127.0.0.1:10809;https=127.0.0.1:10810;socks=127.0.0.1:10808')
+  const winP2 = parseWindowsProxyServer('127.0.0.1:7897')
+  record(
+    'parseWindowsProxyServer handles both bare host:port and per-protocol strings',
+    winP1 === 'http://127.0.0.1:10810' && winP2 === 'http://127.0.0.1:7897',
+    `winP1=${winP1} winP2=${winP2}`,
+  )
+
+  // 12d. Clash TUN mode without HTTP mixed-port is recognized as tunDirect
+  const pTun = await discoverActiveProxy({
+    clashState: { available: true, mixedPort: 0, tunEnabled: true },
+    acpCommand: '',
+    env: {},
+    probeFallbackPorts: false,
+    readSystemProxyFn: async () => '',
+  })
+  record(
+    'discoverActiveProxy detects Clash TUN direct mode when mixed-port is 0',
+    pTun.tunDirect === true && pTun.source === 'clash_tun',
+    `source=${pTun.source} tunDirect=${pTun.tunDirect}`,
+  )
+
+  // 12e. Zero-config local mode & CJK username Unicode path preservation + auto dsh-bridge.md
+  const cjkHome = join(tmpDir, '尤海云', 'agy-home')
+  const agentFile = ensureLocalBridgeAgent({ agyHome: cjkHome, agentName: 'dsh-bridge' })
+  const spawnSpec = buildLocalAgySpawnSpec({
+    route: { agyHome: cjkHome, agent: 'dsh-bridge' },
+    acpCommand: '',
+    proxyUrl: 'http://127.0.0.1:7890',
+    env: { PATH: '' },
+    ensureAgent: true,
+  })
+  record(
+    'zero-config local mode spawns native agy directly with CJK Unicode path, dynamic proxy, and auto dsh-bridge.md',
+    isLocalRoute({}, {}) === true
+      && spawnSpec.launchKind === 'native-local'
+      && spawnSpec.args.includes(cjkHome)
+      && spawnSpec.env.HTTPS_PROXY === 'http://127.0.0.1:7890'
+      && existsSync(agentFile),
+    `kind=${spawnSpec.launchKind} proxy=${spawnSpec.env.HTTPS_PROXY} agentExists=${existsSync(agentFile)}`,
+  )
+
+  // 12f. Clash YAML controller + secret auto-parser & non-PROXY default group selector
+  const yamlParsed = parseControllerFromYaml('mixed-port: 7890\nexternal-controller: 0.0.0.0:19090\nsecret: "my-sec-123"\n')
+  const pickedGrp = selectDefaultGroup([
+    { name: 'GLOBAL', type: 'Selector' },
+    { name: '🚀 节点选择', type: 'Selector' },
+    { name: 'Fallback', type: 'Fallback' },
+  ], 'PROXY')
+  record(
+    'Clash YAML parses external-controller/secret and selects non-PROXY Chinese primary Selector group',
+    yamlParsed?.[0]?.port === 19090 && yamlParsed?.[0]?.secret === 'my-sec-123' && pickedGrp?.name === '🚀 节点选择',
+    `port=${yamlParsed?.[0]?.port} group=${pickedGrp?.name}`,
+  )
+
+  // 12g. Local quota.js parses agy -p "/usage" --output-format json for both Gemini and Claude groups
+  const sampleUsageJson = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.27, reset_time: '2026-12-22T02:35:01Z' },
+              { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 0.44, reset_time: '2026-12-18T05:02:08Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.5, reset_time: '2026-12-24T07:17:15Z' },
+              { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1, reset_time: null },
+            ],
+          },
+        ],
+      },
+    },
+  })
+  const parsedUsage = parseLocalUsageOutput({ code: 0, stdout: sampleUsageJson })
+  const localQuota = await collectLocalRoute(
+    { id: 'primary', provider: 'antigravity', providerName: 'Gemini (AI Pro)', models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+    {
+      getClashState: async () => ({ available: true, mixedPort: 7897 }),
+      discoverActiveProxy: async () => ({ url: 'http://127.0.0.1:7897', host: '127.0.0.1', port: 7897, source: 'clash' }),
+      execUsage: async () => ({ code: 0, stdout: sampleUsageJson }),
+      checkAuth: async () => ({ status: 'signed_in', ok: true, email: 'user@example.com' }),
+    },
+  )
+  record(
+    'local quota collects both Gemini and Claude/GPT windows and signed-in email without remote bridge',
+    parsedUsage.ok === true
+      && localQuota.ok === true
+      && localQuota.account?.email === 'user@example.com'
+      && localQuota.groups.length === 2
+      && localQuota.gemini?.fiveHour?.remaining === 0.44
+      && localQuota.claude?.weekly?.remaining === 0.5,
+    `groups=${localQuota.groups?.length} email=${localQuota.account?.email} gemini5h=${localQuota.gemini?.fiveHour?.remaining}`,
+  )
+
+  // 12h. sanitizeToolText strips embedded base64 data URI while keeping surrounding useful text
+  const mixedText = 'Window title: session1\nElements: 16\n' + 'data:image/png;base64,' + 'A'.repeat(3000) + '\nFooter: complete'
+  const cleaned = sanitizeToolText(mixedText)
+  record(
+    'sanitizeToolText strips inline base64 blobs without destroying surrounding text',
+    cleaned.includes('Window title: session1') && cleaned.includes('Footer: complete') && cleaned.includes('[binary payload withheld') && !cleaned.includes('A'.repeat(200)),
+    `len=${cleaned.length}`,
+  )
+}
+
 try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* cleanup */ }
 
 const failed = results.filter((r) => !r.ok)

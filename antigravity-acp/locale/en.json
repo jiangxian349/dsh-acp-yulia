@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity ACP",
-    "description": "Runs Gemini through the official Antigravity ACP server over SSH. Tool calls return over a reverse tunnel and run locally. Quota appears in Settings and beside the composer."
+    "description": "Runs Gemini and Claude models through the official Antigravity ACP server (agy acp). Supports zero-config native local launch and SSH remote mode, automatic proxy port discovery, Clash priority failover, and live subscription quota display."
   }
 }

@@ -38,14 +38,14 @@ window.__ModuleLoader__.load({
       return () => { listeners.delete(listener) }
     }
 
-    async function refresh() {
-      if (inFlight) return inFlight
-      inFlight = (async () => {
+    async function refresh({ force = false } = {}) {
+      if (inFlight && !force) return inFlight
+      const task = (async () => {
         try {
           const response = await fetch('/api/agy-subscription/status', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: '{}',
+            body: JSON.stringify(force ? { force: true } : {}),
           })
           const data = await response.json()
           lastError = data.ok ? null : (data.error ?? `HTTP ${response.status}`)
@@ -56,10 +56,11 @@ window.__ModuleLoader__.load({
             try { listener() } catch {}
           }
         } finally {
-          inFlight = null
+          if (inFlight === task) inFlight = null
         }
       })()
-      return inFlight
+      inFlight = task
+      return task
     }
 
     function ensureFresh() {
@@ -277,7 +278,7 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------- Clash Priority & Doctor Section ---------------- */
-    function DoctorSection({ doctorState, onReloadDoctor }) {
+    function DoctorSection({ doctorState, onReloadDoctor, onRefreshQuota }) {
       const [doctorEnabled, setDoctorEnabled] = React.useState(true)
       const [clashEnabled, setClashEnabled] = React.useState(true)
       const [selectedGroup, setSelectedGroup] = React.useState('PROXY')
@@ -408,6 +409,7 @@ window.__ModuleLoader__.load({
           if (res.ok) {
             setNotice(`已切换至「${nodeName}」（清理 ${res.closedConnections ?? 0} 条旧 Google 连接）`)
             await onReloadDoctor()
+            if (typeof onRefreshQuota === 'function') void onRefreshQuota()
           } else {
             setNotice(res.error || '切换失败')
           }
@@ -424,6 +426,9 @@ window.__ModuleLoader__.load({
           if (res && res.layers) {
             setLiveReport(res)
             await onReloadDoctor()
+            if (mode === 'repair' && res.repaired && typeof onRefreshQuota === 'function') {
+              void onRefreshQuota()
+            }
           } else {
             setNotice(res?.error || '诊断执行失败')
           }
@@ -724,13 +729,17 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => { void loadDoctor() }, [loadDoctor])
 
-      if (state === null) return Skeleton()
-      const data = state.data
+      const data = state?.data ?? null
+      const loadingQuota = state === null
+
+      const forceRefreshQuota = React.useCallback(async () => {
+        await refresh({ force: true })
+      }, [])
 
       const manualRefresh = async () => {
         setBusy(true)
         try {
-          await Promise.all([refresh(), loadDoctor()])
+          await Promise.all([refresh({ force: true }), loadDoctor()])
         } finally {
           setBusy(false)
         }
@@ -739,10 +748,15 @@ window.__ModuleLoader__.load({
       const authInfo = doctorState?.lastReport?.auth
       const runtime = doctorState?.runtime
       const clash = doctorState?.clash
-      const isLocal = runtime?.mode === 'local'
+      const proxy = doctorState?.proxy
+      const isLocal = runtime?.mode === 'local' || (!runtime && data?.accounts?.[0]?.security?.transport === 'local')
 
       let subtitle
-      if (!data.ok) {
+      if (loadingQuota) {
+        subtitle = authInfo?.email
+          ? `已登录（${authInfo.email}）· 正在读取额度…`
+          : '正在读取订阅额度…'
+      } else if (!data.ok) {
         subtitle = error ?? data.error ?? '读取失败'
       } else if (data.account?.email) {
         subtitle = data.account.email
@@ -763,7 +777,7 @@ window.__ModuleLoader__.load({
         },
       },
         h('div', null,
-          h('div', { style: { fontSize: '15px', fontWeight: 600 } }, data.ok ? 'Antigravity' : 'Antigravity（离线）'),
+          h('div', { style: { fontSize: '15px', fontWeight: 600 } }, (!loadingQuota && !data.ok) ? 'Antigravity（离线）' : 'Antigravity'),
           h('div', {
             style: {
               fontSize: '12px',
@@ -773,7 +787,7 @@ window.__ModuleLoader__.load({
             },
           }, subtitle)),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '12px' } },
-          h('span', { style: { fontSize: '11px', opacity: 0.55 } }, ago(state.at)),
+          h('span', { style: { fontSize: '11px', opacity: 0.55 } }, state ? ago(state.at) : '加载中…'),
           h('button', {
             type: 'button',
             onClick: manualRefresh,
@@ -781,44 +795,75 @@ window.__ModuleLoader__.load({
             style: btnStyle(busy),
           }, busy ? '刷新中…' : '刷新')))
 
-      if (!data.ok) {
+      if (!loadingQuota && !data.ok) {
         return h('div', { style: { maxWidth: '720px' } }, header,
           h('p', { style: { fontSize: '13px', opacity: 0.7, marginTop: '16px' } },
-            '暂时读不到订阅。桥接或隧道可能没起来，点刷新重试。'),
-          h(DoctorSection, { doctorState, onReloadDoctor: loadDoctor }))
+            '暂时读不到订阅。桥接或代理可能未就绪，点刷新或下方诊断重试。'),
+          h(DoctorSection, { doctorState, onReloadDoctor: loadDoctor, onRefreshQuota: forceRefreshQuota }))
       }
 
-      const accounts = Array.isArray(data.accounts) && data.accounts.length > 0
-        ? data.accounts
-        : [{ name: 'Antigravity', ok: data.ok, error: data.error, gemini: data.gemini, account: data.account }]
+      const accounts = data
+        ? (Array.isArray(data.accounts) && data.accounts.length > 0
+          ? data.accounts
+          : [{ name: 'Antigravity', ok: data.ok, error: data.error, groups: data.groups, gemini: data.gemini, account: data.account }])
+        : []
 
-      const displayModels = Array.isArray(data.models) && data.models.length > 0
+      const displayModels = Array.isArray(data?.models) && data.models.length > 0
         ? data.models
         : (Array.isArray(doctorState?.models) ? doctorState.models : [])
+
+      const renderAccountQuota = (account) => {
+        if (!account.ok) {
+          return h('div', { style: { ...card, fontSize: '12px', opacity: 0.72 } },
+            account.error ?? '这条线路暂时没有额度数据')
+        }
+        const groups = Array.isArray(account.groups) && account.groups.length > 0
+          ? account.groups
+          : (account.gemini ? [{
+            name: account.gemini.name || 'Gemini Models',
+            windows: [account.gemini.fiveHour, account.gemini.weekly].filter(Boolean),
+          }] : [])
+
+        if (groups.length === 0) {
+          return h('div', { style: { ...card, fontSize: '12px', opacity: 0.65 } }, '暂无额度分组数据')
+        }
+
+        return h('div', { style: { display: 'grid', gap: '12px' } },
+          groups.map((group) => {
+            const five = group.windows?.find((w) => w.window === '5h') ?? group.windows?.[0] ?? null
+            const weekly = group.windows?.find((w) => w.window === 'weekly') ?? group.windows?.[1] ?? null
+            return h('div', { key: group.name },
+              groups.length > 1 && h('div', {
+                style: { fontSize: '12px', fontWeight: 500, opacity: 0.75, marginBottom: '6px' },
+              }, group.name),
+              h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' } },
+                h(WindowCard, { title: '5 小时窗口', bucket: five }),
+                h(WindowCard, { title: '每周窗口', bucket: weekly })))
+          }))
+      }
 
       return h('div', { style: { maxWidth: '720px' } },
         header,
 
-        h(DoctorSection, { doctorState, onReloadDoctor: loadDoctor }),
+        h(DoctorSection, { doctorState, onReloadDoctor: loadDoctor, onRefreshQuota: forceRefreshQuota }),
 
         h(SectionTitle, null, '额度'),
-        h('div', { style: { display: 'grid', gap: '16px' } },
-          accounts.map((account) => h('div', { key: account.id ?? account.provider ?? account.name },
-            h('div', {
-              style: {
-                display: 'flex', justifyContent: 'space-between', alignItems: 'baseline',
-                gap: '12px', marginBottom: '8px',
+        loadingQuota
+          ? h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' } },
+            h('div', { style: { ...card, height: '104px', opacity: 0.5, fontSize: '12px', display: 'flex', alignItems: 'center' } }, '正在读取本机 agy 订阅额度…'),
+            h('div', { style: { ...card, height: '104px', opacity: 0.35 } }))
+          : h('div', { style: { display: 'grid', gap: '16px' } },
+            accounts.map((account) => h('div', { key: account.id ?? account.provider ?? account.name },
+              h('div', {
+                style: {
+                  display: 'flex', justifyContent: 'space-between', alignItems: 'baseline',
+                  gap: '12px', marginBottom: '8px',
+                },
               },
-            },
-              h('span', { style: { fontSize: '13px', fontWeight: 600 } }, account.name ?? 'Antigravity'),
-              h('span', { style: { fontSize: '11px', opacity: 0.55 } },
-                account.ok ? (account.account?.email ?? '') : (account.error ?? '读取失败'))),
-            account.ok
-              ? h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' } },
-                h(WindowCard, { title: '5 小时窗口', bucket: account.gemini?.fiveHour }),
-                h(WindowCard, { title: '每周窗口', bucket: account.gemini?.weekly }))
-              : h('div', { style: { ...card, fontSize: '12px', opacity: 0.65 } },
-                account.error ?? '这条线路还没有额度数据')))),
+                h('span', { style: { fontSize: '13px', fontWeight: 600 } }, account.name ?? 'Antigravity'),
+                h('span', { style: { fontSize: '11px', opacity: 0.55 } },
+                  account.ok ? (account.account?.email ?? '') : (account.error ?? '读取失败'))),
+              renderAccountQuota(account)))),
 
         h(SectionTitle, null, '模型'),
         displayModels.length > 0
@@ -849,13 +894,19 @@ window.__ModuleLoader__.load({
         h(SectionTitle, null, '连接'),
         isLocal
           ? h('div', { style: card },
-            h(Line, { label: '通路' }, `本机官方 agy acp${runtime?.agentVersion ? ` (v${runtime.agentVersion})` : ''}`),
+            h(Line, { label: '通路' }, `本机官方 agy acp${runtime?.agentVersion ? ` (v${runtime.agentVersion})` : ''}${runtime?.launchKind === 'native-local' ? ' · 零配置原生直启' : runtime?.launchKind === 'command-local' ? ' · 环境变量启动' : ''}`),
             h(Line, { label: '工具' }, `本机回环 MCP 桥（127.0.0.1:${runtime?.mcpPort || '-'}）`),
             h(Line, { label: '代理' }, clash?.available
-              ? `Clash Verge · 组 ${clash.group} · 当前 ${clash.activeNode || '-'}（端口 ${clash.mixedPort || '-'}）`
-              : '未检测到 Clash 控制器（使用环境变量代理）'),
+              ? `Clash · 组 ${clash.group} · 当前 ${clash.activeNode || '-'}（${proxy?.tunDirect ? 'TUN 直通' : `端口 ${proxy?.port || clash.mixedPort || '-'}`}，自动匹配）`
+              : proxy?.port > 0
+                ? `${proxy.host || '127.0.0.1'}:${proxy.port}（${proxy.sourceLabel || proxy.source}）`
+                : '未检测到本地代理（请启动代理客户端或设置系统代理）'),
+            h(Line, { label: '额度' }, '直接读取本机 agy /usage（无需单独部署额度桥）'),
             h(Line, { label: '凭证' }, '登录态保留在本机官方 agy CLI 中，不写进插件'),
-            h(Line, { label: '数据' }, '提示词不记录；每个会话使用独立 bearer'))
+            h(Line, { label: '数据' }, '提示词不记录；每个会话使用独立 bearer'),
+            Array.isArray(proxy?.warnings) && proxy.warnings.length > 0 && h('div', {
+              style: { marginTop: '8px', fontSize: '11px', color: '#d29922', lineHeight: 1.5 },
+            }, proxy.warnings.map((w, i) => h('div', { key: i }, `⚠ ${w}`))))
           : h('div', { style: card },
             h(Line, { label: '通路' }, 'SSH 上的官方 agy acp'),
             h(Line, { label: '工具' }, '经反向隧道回到运行 DSH 的这台机器上执行'),
@@ -865,7 +916,7 @@ window.__ModuleLoader__.load({
 
         h('div', { style: { fontSize: '11px', opacity: 0.45, marginTop: '14px' } },
           isLocal
-            ? '节点优先级保存在 ~/.dsh/antigravity-acp.local.json；故障诊断仅在对话报错或手动点击时执行。'
+            ? '代理端口与 Clash 控制器均自动匹配；节点优先级保存在 ~/.dsh/antigravity-acp.local.json；故障诊断仅在对话报错或手动点击时执行。'
             : '数据来自服务器上 Antigravity CLI 自己的 /usage 与 models 命令。'),
       )
     }
@@ -879,14 +930,16 @@ window.__ModuleLoader__.load({
         () => directory.getSnapshot(),
       )
       const provider = modelState?.current?.provider
+      const currentModel = String(modelState?.current?.model ?? modelState?.current?.id ?? '')
       const data = state?.data
       if (!data?.ok) return null
       const accounts = Array.isArray(data.accounts) ? data.accounts : []
       const selected = accounts.find((account) => account.provider === provider)
         ?? (provider === 'antigravity' || provider === 'gemini' ? accounts[0] : null)
       if (!selected?.ok) return null
-      const five = selected.gemini?.fiveHour
-      const weekly = selected.gemini?.weekly
+      const pair = /claude/i.test(currentModel) && selected.claude ? selected.claude : selected.gemini
+      const five = pair?.fiveHour
+      const weekly = pair?.weekly
       if (!five && !weekly) return null
       const parts = []
       if (five) parts.push(`5h ${percent(five.remaining)}`)

@@ -3,8 +3,9 @@
  * particular machine. Values come from the environment, then from
  * ~/.dsh/antigravity-acp.local.json, which is outside the repository.
  *
- * One file can list several routes. Each route is one DSH provider, one remote
- * host, and one Antigravity login. The chat path is the same for every route.
+ * Zero-config local mode works out of the box without any local JSON or
+ * hardcoded environment variables: when no SSH host is configured, the plugin
+ * runs the local `agy` CLI directly and auto-discovers the active proxy port.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -43,14 +44,30 @@ function pick(envName, localValue, fallback = '') {
 
 export const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh']
 
+export const DEFAULT_MODELS = [
+  { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
+  { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
+  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
+  { id: 'gemini-4-argon', name: 'Gemini 4 Argon', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
+  { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
+  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
+]
+
 function normalizeModels(rawModels, fallbackId, fallbackName) {
   if (!Array.isArray(rawModels) || rawModels.length === 0) {
-    return [{
+    // Include the requested primary model first, followed by the remaining standard models
+    // so zero-config and minimal single-model configs still expose the full agy catalogue.
+    const primary = DEFAULT_MODELS.find((m) => m.id === fallbackId) ?? {
       id: fallbackId,
       name: fallbackName,
       efforts: [...DEFAULT_EFFORTS],
       defaultEffort: 'medium',
-    }]
+    }
+    const rest = DEFAULT_MODELS.filter((m) => m.id !== primary.id).map((m) => ({
+      ...m,
+      efforts: [...m.efforts],
+    }))
+    return [{ ...primary, efforts: [...primary.efforts] }, ...rest]
   }
   return rawModels.map((entry) => {
     const item = entry !== null && typeof entry === 'object' ? entry : {}
@@ -77,13 +94,15 @@ function routeFrom(raw, index) {
     id: String(source.id || (index === 0 ? 'primary' : `route-${index + 1}`)),
     provider: String(source.provider || (index === 0 ? 'antigravity' : `antigravity-${index + 1}`)),
     providerName: String(source.providerName || (index === 0 ? 'Gemini (AI Pro)' : `Gemini (AI Pro ${index + 1})`)),
-    // Whatever id `agy` accepts on that host. The default is the one this plugin
-    // was brought up on; the tunnel and the tool path do not change with it.
+    mode: String(source.mode || '').trim().toLowerCase(),
     modelId: models[0].id,
     modelName: models[0].name,
     models,
     sshHost: String(source.sshHost || ''),
     sshKey: String(source.sshKey || ''),
+    proxyUrl: String(source.proxyUrl || ''),
+    agyBinary: String(source.agyBinary || ''),
+    agyHome: String(source.agyHome || ''),
     mcpPort: Number((index === 0 ? process.env.DSH_AGY_MCP_PORT : '') || source.mcpPort || 0) || 0,
     /**
      * The port the remote host dials. Left at 0 the plugin moves it itself when
@@ -97,9 +116,8 @@ function routeFrom(raw, index) {
   }
 }
 
-const local = readLocalConfig()
-
 function configuredRoutes() {
+  const local = readLocalConfig()
   if (Array.isArray(local.routes) && local.routes.length > 0) {
     return local.routes.map((entry, index) => routeFrom(entry, index))
   }
@@ -107,10 +125,14 @@ function configuredRoutes() {
     id: 'primary',
     provider: 'antigravity',
     providerName: 'Gemini (AI Pro)',
+    mode: pick('DSH_AGY_MODE', local.mode, ''),
     modelId: pick('DSH_AGY_MODEL_ID', local.modelId, 'gemini-4-hydrogen'),
     modelName: pick('DSH_AGY_MODEL_NAME', local.modelName, 'Gemini 4 Hydrogen'),
     sshHost: pick('DSH_AGY_SSH_HOST', local.sshHost),
     sshKey: pick('DSH_AGY_SSH_KEY', local.sshKey),
+    proxyUrl: pick('DSH_AGY_PROXY', local.proxyUrl),
+    agyBinary: pick('DSH_AGY_BINARY', local.agyBinary),
+    agyHome: pick('DSH_AGY_LOCAL_HOME', local.agyHome),
     mcpPort: pick('DSH_AGY_MCP_PORT', local.mcpPort, '0'),
     home: pick('DSH_AGY_HOME', local.home, '$HOME/.dsh-antigravity'),
     quotaUrl: pick('DSH_AGY_QUOTA_URL', local.quotaUrl),
@@ -121,11 +143,7 @@ function configuredRoutes() {
 /** Routes that should actually start. */
 export function routes() {
   const all = configuredRoutes()
-  const named = disambiguate(all)
-  // Every route is a separate provider and a separate MCP port, so the model
-  // picker can offer all of them; agy itself is started lazily when warmup=0.
-  if (process.env.DSH_AGY_ACP_COMMAND) return named
-  return named
+  return disambiguate(all)
 }
 
 /** Two routes that share a model label would be indistinguishable in the picker. */
@@ -158,9 +176,10 @@ export function normalizeDoctorConfig(raw) {
   const disabledRaw = rawClash.disabledNodes !== undefined ? rawClash.disabledNodes : ['DIRECT', 'REJECT']
   return {
     enabled: source.enabled !== false,
+    proxyUrl: String(source.proxyUrl || '').trim(),
     clash: {
       enabled: rawClash.enabled !== false,
-      group: String(rawClash.group || 'PROXY').trim() || 'PROXY',
+      group: String(rawClash.group ?? '').trim() || 'PROXY',
       nodePriority: normalizeStringList(rawClash.nodePriority),
       disabledNodes: normalizeStringList(disabledRaw),
       controllerUrl: String(rawClash.controllerUrl || '').trim(),
@@ -178,6 +197,7 @@ export function saveDoctorConfig(patch) {
   const current = doctorConfig()
   const nextRaw = {
     enabled: patch?.enabled !== undefined ? Boolean(patch.enabled) : current.enabled,
+    proxyUrl: patch?.proxyUrl !== undefined ? String(patch.proxyUrl || '').trim() : current.proxyUrl,
     clash: {
       ...current.clash,
       ...(patch?.clash && typeof patch.clash === 'object' ? patch.clash : {}),
@@ -191,6 +211,7 @@ export function saveDoctorConfig(patch) {
   return normalized
 }
 
+const initialLocal = readLocalConfig()
 const first = configuredRoutes()[0]
 
 export const deployment = {
@@ -199,12 +220,12 @@ export const deployment = {
   mcpPort: first.mcpPort,
   quotaUrl: first.quotaUrl,
   quotaCredential: first.quotaCredential,
-  clientName: pick('DSH_AGY_CLIENT_NAME', local.clientName, 'dsh'),
-  screenshotDir: pick('DSH_AGY_SCREENSHOT_DIR', local.screenshotDir, join(homedir(), '.dsh', 'cache', 'screenshots')).replaceAll('\\', '/'),
+  clientName: pick('DSH_AGY_CLIENT_NAME', initialLocal.clientName, 'dsh'),
+  screenshotDir: pick('DSH_AGY_SCREENSHOT_DIR', initialLocal.screenshotDir, join(homedir(), '.dsh', 'cache', 'screenshots')).replaceAll('\\', '/'),
 }
 
 export function requireSsh(route = first) {
   if (!route.sshHost || !route.sshKey) {
-    throw new Error('antigravity-acp: each route needs sshHost and sshKey in ~/.dsh/antigravity-acp.local.json')
+    throw new Error('antigravity-acp: SSH mode requires sshHost and sshKey in ~/.dsh/antigravity-acp.local.json')
   }
 }
