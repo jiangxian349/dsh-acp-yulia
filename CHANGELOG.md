@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.6.2
+
+- **按官方 `agy 1.6.0` CLI 校准每个模型的思考档位（`deployment.js` + `index.js`）**：
+  - `gemini-4-neon`、`gemini-4-hydrogen` 保留 4 档（`low` / `medium` / `high` / `xhigh`）。
+  - `gemini-4-carbon`、`claude-opus-5-5`、`claude-sonnet-5-5` 校准为真实 3 档（`low` / `medium` / `high`），不再虚标 `agy` 会拒绝的 `xhigh`。
+  - 移除 `agy 1.6.0` 已下线且会报 `Unknown model ID` 的 `gemini-4-argon`。
+  - `configure()` 对外部传入的 `max`/`xhigh` 保持平滑降级到最高可用档位；新增单元测试验证完整档位矩阵。
+
 ## 5.6.1
 
 - **屏蔽节点自动撤离（`doctor/index.js`）**：当 Clash 当前停留在用户 `disabledNodes` 屏蔽列表中的节点（例如 `DIRECT` 或已被屏蔽的间歇性不稳定 Hy2 节点）时，只读检查给出明确告警，执行「诊断并修复」或触发出错自愈时直接按优先级列表切回健康节点，不再因单次短探测偶发通过而继续停留在屏蔽节点上。

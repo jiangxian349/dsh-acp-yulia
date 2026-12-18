@@ -43,15 +43,31 @@ function pick(envName, localValue, fallback = '') {
 }
 
 export const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh']
+export const THREE_LEVEL_EFFORTS = ['low', 'medium', 'high']
 
+/**
+ * Exact thinking-level catalogue verified against official agy 1.6.0 CLI:
+ * - gemini-4-neon / gemini-4-hydrogen: low, medium, high, xhigh
+ * - gemini-4-carbon / claude-opus-5-5 / claude-sonnet-5-5: low, medium, high (no xhigh)
+ * - orchestrator models: no thought_level
+ * - none of agy's models accept "max"
+ */
 export const DEFAULT_MODELS = [
   { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
-  { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
+  { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', efforts: [...THREE_LEVEL_EFFORTS], defaultEffort: 'medium' },
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
-  { id: 'gemini-4-argon', name: 'Gemini 4 Argon', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
-  { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
-  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
+  { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: [...THREE_LEVEL_EFFORTS], defaultEffort: 'medium' },
+  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [...THREE_LEVEL_EFFORTS], defaultEffort: 'medium' },
 ]
+
+export function defaultEffortsFor(modelId) {
+  const id = String(modelId || '').toLowerCase()
+  const known = DEFAULT_MODELS.find((m) => m.id === id)
+  if (known) return [...known.efforts]
+  if (id.includes('orchestrator')) return []
+  if (id.startsWith('claude-') || id.includes('carbon')) return [...THREE_LEVEL_EFFORTS]
+  return [...DEFAULT_EFFORTS]
+}
 
 function normalizeModels(rawModels, fallbackId, fallbackName) {
   if (!Array.isArray(rawModels) || rawModels.length === 0) {
@@ -60,7 +76,7 @@ function normalizeModels(rawModels, fallbackId, fallbackName) {
     const primary = DEFAULT_MODELS.find((m) => m.id === fallbackId) ?? {
       id: fallbackId,
       name: fallbackName,
-      efforts: [...DEFAULT_EFFORTS],
+      efforts: defaultEffortsFor(fallbackId),
       defaultEffort: 'medium',
     }
     const rest = DEFAULT_MODELS.filter((m) => m.id !== primary.id).map((m) => ({
@@ -75,7 +91,7 @@ function normalizeModels(rawModels, fallbackId, fallbackName) {
     const name = String(item.name || id)
     const efforts = Array.isArray(item.efforts)
       ? item.efforts.map(String).filter(Boolean)
-      : [...DEFAULT_EFFORTS]
+      : defaultEffortsFor(id)
     const defaultEffort = efforts.length === 0
       ? undefined
       : String(item.defaultEffort && efforts.includes(String(item.defaultEffort))

@@ -22,7 +22,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_EFFORTS, deployment, doctorConfig, requireSsh, routes } from './deployment.js'
+import { DEFAULT_EFFORTS, defaultEffortsFor, deployment, doctorConfig, requireSsh, routes } from './deployment.js'
 import { getClashState } from './doctor/clash.js'
 import { buildLocalAgySpawnSpec, discoverActiveProxy, isLocalRoute, isMockAcpCommand } from './doctor/env.js'
 import { applyDoctor, Doctor } from './doctor/index.js'
@@ -2425,7 +2425,7 @@ class Runtime {
       // Switching model resets agy's active thought_level to that model's default.
       conversation.effort = res?.configOptions?.find((c) => c.id === 'thought_level')?.currentValue
     }
-    const supported = Array.isArray(entry.efforts) ? entry.efforts : DEFAULT_EFFORTS
+    const supported = Array.isArray(entry.efforts) ? entry.efforts : defaultEffortsFor(targetModel)
     if (supported.length === 0) {
       conversation.effort = undefined
       return
@@ -2433,7 +2433,9 @@ class Runtime {
     let level
     if (effort && supported.includes(effort)) {
       level = effort
-    } else if (effort === 'xhigh' && supported.includes('high')) {
+    } else if ((effort === 'max' || effort === 'xhigh') && supported.includes('xhigh')) {
+      level = 'xhigh'
+    } else if ((effort === 'max' || effort === 'xhigh') && supported.includes('high')) {
       level = 'high'
     } else {
       level = entry.defaultEffort && supported.includes(entry.defaultEffort)
@@ -2851,11 +2853,12 @@ const EFFORT_LABELS = {
 
 function modelListFor(route) {
   if (Array.isArray(route.models) && route.models.length > 0) return route.models
+  const efforts = defaultEffortsFor(route.modelId)
   return [{
     id: route.modelId,
     name: route.modelName,
-    efforts: DEFAULT_EFFORTS,
-    defaultEffort: 'medium',
+    efforts,
+    defaultEffort: efforts.includes('medium') ? 'medium' : efforts[0],
   }]
 }
 
@@ -2863,11 +2866,12 @@ function modelEntryFor(route, modelId) {
   const id = modelId || route.modelId
   const hit = modelListFor(route).find((entry) => entry.id === id)
   if (hit) return hit
+  const efforts = defaultEffortsFor(id)
   return {
     id,
     name: id === route.modelId ? route.modelName : id,
-    efforts: DEFAULT_EFFORTS,
-    defaultEffort: 'medium',
+    efforts,
+    defaultEffort: efforts.includes('medium') ? 'medium' : efforts[0],
   }
 }
 
@@ -2893,7 +2897,7 @@ function createAdapter(runtime) {
     },
     async resolveModel(provider, model) {
       const entry = modelEntryFor(route, model)
-      const efforts = Array.isArray(entry.efforts) ? entry.efforts : DEFAULT_EFFORTS
+      const efforts = Array.isArray(entry.efforts) ? entry.efforts : defaultEffortsFor(entry.id)
       const contextWindow = route.contextWindows?.[entry.id] ?? route.contextWindow ?? CONTEXT_WINDOW
       return {
         provider,

@@ -16,7 +16,7 @@ writeFileSync(localFile, JSON.stringify({
 process.env.DSH_AGY_LOCAL_FILE = localFile
 process.env.DSH_AGY_DOCTOR = '1'
 
-const { doctorConfig, readLocalConfig, saveDoctorConfig } = await import('../deployment.js')
+const { DEFAULT_MODELS, defaultEffortsFor, doctorConfig, readLocalConfig, saveDoctorConfig } = await import('../deployment.js')
 const { classifyAuthOutput } = await import('../doctor/auth.js')
 const { buildFailoverOrder, failoverClashNode } = await import('../doctor/clash.js')
 const { applyDoctor, classifyRepairableError, Doctor } = await import('../doctor/index.js')
@@ -484,6 +484,24 @@ function record(name, ok, detail = '') {
       checkOnly.ok && checkOnly.warnings.some((w) => w.includes('已屏蔽列表'))
         && repaired.ok && repaired.repaired && repaired.clash?.activeNode === 'Good-Reality' && active === 'Good-Reality',
       `checkWarn=${checkOnly.warnings.length} repairedTo=${active}`,
+    )
+  }
+
+  // 12j. DEFAULT_MODELS and defaultEffortsFor match official agy 1.6.0 thought_level sets (no fake xhigh/max or removed argon)
+  {
+    const byId = new Map(DEFAULT_MODELS.map((m) => [m.id, m.efforts]))
+    const neonOk = JSON.stringify(byId.get('gemini-4-neon')) === JSON.stringify(['low', 'medium', 'high', 'xhigh'])
+    const hydroOk = JSON.stringify(byId.get('gemini-4-hydrogen')) === JSON.stringify(['low', 'medium', 'high', 'xhigh'])
+    const carbonOk = JSON.stringify(byId.get('gemini-4-carbon')) === JSON.stringify(['low', 'medium', 'high'])
+    const opusOk = JSON.stringify(byId.get('claude-opus-5-5')) === JSON.stringify(['low', 'medium', 'high'])
+    const sonnetOk = JSON.stringify(byId.get('claude-sonnet-5-5')) === JSON.stringify(['low', 'medium', 'high'])
+    const noArgon = !byId.has('gemini-4-argon')
+    const noMaxAnywhere = DEFAULT_MODELS.every((m) => !m.efforts.includes('max'))
+    const orchEmpty = defaultEffortsFor('gemini-pro-orchestrator-neon').length === 0
+    record(
+      'DEFAULT_MODELS and defaultEffortsFor match real agy 1.6.0 per-model thought_level matrix',
+      neonOk && hydroOk && carbonOk && opusOk && sonnetOk && noArgon && noMaxAnywhere && orchEmpty,
+      `models=${DEFAULT_MODELS.map((m) => `${m.id}(${m.efforts.length})`).join(',')}`,
     )
   }
 }
