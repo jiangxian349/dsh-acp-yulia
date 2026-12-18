@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * Prompt-shape regression tests: what the adapter actually forwards to agy.
  *
@@ -11,14 +13,15 @@
 import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 
 import { fileURLToPath } from 'node:url'
-const MOCK_LOG = '/tmp/mock-acp-prompt.log'
-const PLUGIN_STORE = '/tmp/plugin-store-prompt.json'
+const MOCK_LOG = joinPath(tmpdir(), 'mock-acp-prompt.log')
+const PLUGIN_STORE = joinPath(tmpdir(), 'plugin-store-prompt.json')
 for (const file of [MOCK_LOG, PLUGIN_STORE]) { try { rmSync(file) } catch { /* fresh */ } }
 writeFileSync(MOCK_LOG, '')
 
 Object.assign(process.env, {
   DSH_AGY_ACP_COMMAND: `node "${fileURLToPath(new URL('./mock-agy-acp.mjs', import.meta.url))}"`,
   DSH_AGY_NO_TUNNEL: '1',
+  DSH_AGY_LOCAL_FILE: joinPath(tmpdir(), 'dsh-agy-test-none.json'),
   DSH_AGY_MCP_PORT: '19997',
   DSH_AGY_PROMPT_TIMEOUT_MS: '20000',
   DSH_AGY_MAX_SESSIONS: '16',

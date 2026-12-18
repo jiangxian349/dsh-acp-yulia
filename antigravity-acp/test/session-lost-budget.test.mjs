@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * Retry-budget stress: the host loses the session on EVERY retry, not just once.
  *
@@ -9,23 +11,24 @@
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-const MOCK_LOG = '/tmp/mock-acp-budget.log'
+const MOCK_LOG = joinPath(tmpdir(), 'mock-acp-budget.log')
 try { rmSync(MOCK_LOG) } catch { /* fresh */ }
 writeFileSync(MOCK_LOG, '')
-try { rmSync('/tmp/mock-state-budget.json') } catch { /* fresh */ }
-try { rmSync('/tmp/plugin-store-budget.json') } catch { /* fresh */ }
+try { rmSync(joinPath(tmpdir(), 'mock-state-budget.json')) } catch { /* fresh */ }
+try { rmSync(joinPath(tmpdir(), 'plugin-store-budget.json')) } catch { /* fresh */ }
 
 Object.assign(process.env, {
   DSH_AGY_ACP_COMMAND: `node "${fileURLToPath(new URL('./mock-agy-acp.mjs', import.meta.url))}"`,
   DSH_AGY_NO_TUNNEL: '1',
+  DSH_AGY_LOCAL_FILE: joinPath(tmpdir(), 'dsh-agy-test-none.json'),
   DSH_AGY_MCP_PORT: '19997',
   DSH_AGY_PROMPT_TIMEOUT_MS: '15000',
   DSH_AGY_MAX_SESSIONS: '16',
   DSH_AGY_MAX_SESSIONS_HARD: '32',
   DSH_AGY_IDLE_MS: '600000',
-  DSH_AGY_SESSION_STORE: '/tmp/plugin-store-budget.json',
+  DSH_AGY_SESSION_STORE: joinPath(tmpdir(), 'plugin-store-budget.json'),
   MOCK_LOG,
-  MOCK_STATE: '/tmp/mock-state-budget.json',
+  MOCK_STATE: joinPath(tmpdir(), 'mock-state-budget.json'),
   // Lose prompts 2, 3, 4: three rebuilds in one request.
   MOCK_PROMPT_LOST_AT: '2,3,4',
 })

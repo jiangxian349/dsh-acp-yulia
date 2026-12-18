@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * Session lifecycle across model switches, idle reclaim and lost sessions.
  *
@@ -11,9 +13,9 @@
 import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 
 import { fileURLToPath } from 'node:url'
-const MOCK_LOG = '/tmp/mock-acp-switch.log'
-const MOCK_STATE = '/tmp/mock-state-switch.json'
-const PLUGIN_STORE = '/tmp/plugin-store-switch.json'
+const MOCK_LOG = joinPath(tmpdir(), 'mock-acp-switch.log')
+const MOCK_STATE = joinPath(tmpdir(), 'mock-state-switch.json')
+const PLUGIN_STORE = joinPath(tmpdir(), 'plugin-store-switch.json')
 const PORT = 19995
 for (const file of [MOCK_LOG, MOCK_STATE, PLUGIN_STORE]) {
   try { rmSync(file) } catch { /* fresh */ }
@@ -23,6 +25,7 @@ writeFileSync(MOCK_LOG, '')
 Object.assign(process.env, {
   DSH_AGY_ACP_COMMAND: `node "${fileURLToPath(new URL('./mock-agy-acp.mjs', import.meta.url))}"`,
   DSH_AGY_NO_TUNNEL: '1',
+  DSH_AGY_LOCAL_FILE: joinPath(tmpdir(), 'dsh-agy-test-none.json'),
   DSH_AGY_MCP_PORT: String(PORT),
   DSH_AGY_PROMPT_TIMEOUT_MS: '20000',
   DSH_AGY_MAX_SESSIONS: '16',

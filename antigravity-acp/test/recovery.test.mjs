@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * Failure-recovery tests: a spawn that fails must not brick the provider, and a
  * crash mid-turn must fail only the session that crashed.
@@ -5,17 +7,18 @@
 import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 
 import { fileURLToPath } from 'node:url'
-const MOCK_LOG = '/tmp/mock-acp-recovery.log'
+const MOCK_LOG = joinPath(tmpdir(), 'mock-acp-recovery.log')
 const PORT = 19993
 try { rmSync(MOCK_LOG) } catch { /* fresh */ }
 writeFileSync(MOCK_LOG, '')
-try { rmSync('/tmp/mock-state-recovery.json') } catch { /* fresh */ }
-try { rmSync('/tmp/plugin-store-recovery.json') } catch { /* fresh */ }
-try { rmSync('/tmp/flaky.count') } catch { /* fresh */ }
+try { rmSync(joinPath(tmpdir(), 'mock-state-recovery.json')) } catch { /* fresh */ }
+try { rmSync(joinPath(tmpdir(), 'plugin-store-recovery.json')) } catch { /* fresh */ }
+try { rmSync(joinPath(tmpdir(), 'flaky.count')) } catch { /* fresh */ }
 
 Object.assign(process.env, {
   DSH_AGY_ACP_COMMAND: `sh "${fileURLToPath(new URL('./flaky-acp.sh', import.meta.url))}"`,
   DSH_AGY_NO_TUNNEL: '1',
+  DSH_AGY_LOCAL_FILE: joinPath(tmpdir(), 'dsh-agy-test-none.json'),
   DSH_AGY_MCP_PORT: String(PORT),
   DSH_AGY_PROMPT_TIMEOUT_MS: '15000',
   DSH_AGY_MAX_SESSIONS: '16',
@@ -23,8 +26,8 @@ Object.assign(process.env, {
   DSH_AGY_IDLE_MS: '600000',
   FLAKY_FAIL_FIRST: '1',
   MOCK_LOG,
-  MOCK_STATE: '/tmp/mock-state-recovery.json',
-  DSH_AGY_SESSION_STORE: '/tmp/plugin-store-recovery.json',
+  MOCK_STATE: joinPath(tmpdir(), 'mock-state-recovery.json'),
+  DSH_AGY_SESSION_STORE: joinPath(tmpdir(), 'plugin-store-recovery.json'),
 })
 
 const { apply } = await import('../index.js')

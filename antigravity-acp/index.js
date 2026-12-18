@@ -16,26 +16,64 @@
  *     tenant used to 401 in-flight tool calls);
  *   - a bounded number of live ACP sessions, idle ones evicted LRU-first.
  */
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { deployment, requireSsh, routes } from './deployment.js'
+import { DEFAULT_EFFORTS, deployment, requireSsh, routes } from './deployment.js'
 import { applyQuota } from './quota.js'
 
 export const inject = ['llm', 'credentials', 'connection', 'tools']
 
+/**
+ * Terminate a child process and, on Windows, its entire descendant tree.
+ * Spawning `sh -c ...` on Windows creates `sh.exe -> bash.exe -> agy.exe -> workers`;
+ * plain `child.kill('SIGTERM')` only terminates `sh.exe` and leaks the real `agy.exe`
+ * front and worker processes forever.
+ */
+function killProcessTree(child) {
+  if (!child || child.exitCode != null) return
+  if (process.platform === 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      const killer = execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
+      killer.unref?.()
+    } catch { /* fall through */ }
+  }
+  try { child.kill('SIGTERM') } catch { /* already gone */ }
+}
+
 /** Server name agy prefixes onto our MCP tools; anything else is one of agy's own tools. */
 const MCP_SERVER = 'dsh'
 /**
- * Repeated in every prompt on purpose: agy ships its own terminal and file tools,
- * and reaching for one ends the turn with nothing because this bridge refuses them.
+ * 放行的 Antigravity 原生内置工具白名单（与 dsh-bridge.md 的 `tools:` 保持一致）：
+ * - `generate_image`: 原生 Nano Banana 生图/改图（最多支持 3 张参考图）
+ * - `search_web`: Antigravity 内置 Google 搜索
+ * - `read_file`: 仅用于 DSH 原生不支持直读的文件类型：
+ *     1. PDF（文字版及扫描/图片版直读）
+ *     2. 视频（MP4 / WebM / MOV / MPEG）
+ *     3. 音频（MP3 / WAV / OGG / FLAC / AAC / M4A）
+ *     4. DSH `read_image` 不支持的冷门图片格式（BMP / HEIC / HEIF / TIFF）
+ *   以下 DSH 已原生支持的类型继续走 DSH：
+ *     - UTF-8 纯文本/代码 -> DSH `read` / `grep` / `glob`
+ *     - 常见图片（PNG / JPG / JPEG / WebP / GIF）-> DSH `read_image`
+ *     - Office 文档（DOCX / PPTX / XLSX / DOC / PPT / XLS）-> DSH 内置 `office` 技能与内置 Python 办公库
+ * 如需临时关闭其中某一项，从下方数组和 dsh-bridge.md 的 `tools:` 中同步移除并重启 DSH 即可。
+ */
+const ALLOWED_BUILTIN_TOOLS = new Set([
+  'generate_image',
+  'search_web',
+  'read_file',
+])
+/**
+ * Repeated in every prompt on purpose: agy ships its own terminal and file-write tools,
+ * and reaching for disallowed ones ends the turn with nothing because this bridge refuses them.
  */
 const TOOL_RULES = [
-  'Hard rule: never use any built-in Antigravity tool (terminal, shell, run command, read file, write file, manage_task, list_resources, read_resource).',
-  'Every tool call must be one of the harness tools listed below, by its exact name. If no tool is needed, answer in plain text.',
+  'Hard rule: never use disallowed built-in Antigravity tools (terminal, shell, run command, write file, edit file, manage_task, list_resources, read_resource).',
+  'Whitelisted Antigravity built-in tools you MAY use directly: `generate_image` (image generation/editing), `search_web` (Google search), and `read_file` (ONLY for file types DSH cannot read natively: PDF, video, audio, or BMP/HEIC/HEIF/TIFF; use harness `read` for text/code, harness `read_image` for PNG/JPG/WebP/GIF, and DSH `office` skill for DOCX/PPTX/XLSX).',
+  'For all other actions, every tool call must be one of the harness tools listed below by its exact name. If no tool is needed, answer in plain text.',
 ].join(' ')
 // agy 1.5.21 reports a 1,048,576-token context through `usage_update.size`;
 // older builds used a 256k window, so the env override stays available.
@@ -129,7 +167,7 @@ const SESSION_LOST = /session not found|unknown session|no such session|trajecto
  * `fork/exec …/agy.<ts>.old: no such file or directory`. The front is alive but
  * useless: replace it and retry instead of reporting the turn as failed.
  */
-const FRONT_STALE = /starting worker|fork\/exec .*\.old\b|no such file or directory.*\/agy/i
+const FRONT_STALE = /starting worker|fork\/exec .*\.old\b|no such file or directory.*\/agy|CreateProcess.*\.old\b|cannot find the file specified.*agy/i
 /**
  * A remote port is a shared name on someone else's machine. When an earlier DSH
  * process died without tearing its forward down, sshd can still be holding that
@@ -190,7 +228,13 @@ const SCREENSHOT_DIR = deployment.screenshotDir
 const SYSTEM_PREAMBLE = [
   'You are the primary model of a DeepSeek Harness (DSH) session. The harness owns the conversation, the tools, and their permissions.',
   'Every harness tool is declared to you by its exact name (`bash`, `mcp__ddg-search__search`, …). Call it by that name, with arguments exactly as its schema defines.',
-  'You have no built-in terminal, shell, file, or directory tools. Never claim to have inspected the machine yourself.',
+  'You have no built-in terminal, shell, or file-writing tools. Never claim to have executed shell commands or modified files yourself.',
+  // 放行的 Antigravity 原生内置工具说明（与 ALLOWED_BUILTIN_TOOLS / dsh-bridge.md 同步）：
+  // - generate_image: 原生 Nano Banana 生图/改图
+  // - search_web: Antigravity 内置 Google 搜索
+  // - read_file: 仅用于 DSH 不支持直读的文件类型（PDF / 视频 / 音频 / BMP·HEIC·HEIF·TIFF）；
+  //   纯文本/代码走 DSH read，PNG/JPG/WebP/GIF 走 DSH read_image，DOCX/PPTX/XLSX 走 DSH office 技能
+  'Whitelisted built-in Antigravity tools available to you: `generate_image` (generate/edit images directly, up to 3 reference images), `search_web` (Google search), and `read_file` (ONLY for file types DSH cannot read natively: PDF, video, audio, and BMP/HEIC/HEIF/TIFF; use harness `read` for text/code, harness `read_image` for PNG/JPG/WebP/GIF, and DSH `office` skill for DOCX/PPTX/XLSX).',
   // Pasting a screenshot as base64 "to show it" is the single worst failure mode:
   // the UI cannot render a data URI, so the user gets a wall of text instead of an
   // image. A markdown reference to an absolute path renders properly.
@@ -201,7 +245,7 @@ const SYSTEM_PREAMBLE = [
   'Relative paths are not shared between tools. A Playwright screenshot saved as `shot.png` goes to the MCP server\'s own directory (' + SCREENSHOT_DIR + ') and a harness file tool will not find it there. Save and read screenshots by absolute path.',
   // File attachments arrive as text with their stored absolute path: the model
   // must treat that path as real and open it, never answer "I cannot read files".
-  'A user attachment appears as `[file <name> -> <absolute path>]`. That file is real and readable: open it with a harness tool (bash/read; for Office files unzip the package or use python-docx/python-pptx). Never reply that you cannot open an attached file when its path is given.',
+  'A user attachment appears as `[file <name> -> <absolute path>]`. That file is real and readable: open it with a harness tool (bash/read; for Office files use the DSH office skill/python-docx/python-pptx; for PDF/video/audio/BMP/HEIC/HEIF/TIFF you may use whitelisted `read_file`). Never reply that you cannot open an attached file when its path is given.',
 ].join('\n')
 /** Debug hook: run a local stand-in instead of `ssh … agy acp`. Test only. */
 const ACP_COMMAND = process.env.DSH_AGY_ACP_COMMAND || ''
@@ -230,6 +274,7 @@ function sanitizeSchema(node) {
     out[key] = value
   }
   if (!out.type) out.type = 'object'
+  if (out.type === 'array' && !out.items) out.items = { type: 'string' }
   return out
 }
 
@@ -293,6 +338,14 @@ class SessionStore {
 
   save() {
     try {
+      const maxEntries = Number(process.env.DSH_AGY_SESSION_STORE_MAX ?? 120)
+      const keys = Object.keys(this.entries)
+      if (Number.isFinite(maxEntries) && maxEntries > 0 && keys.length > maxEntries) {
+        keys
+          .sort((a, b) => String(this.entries[a]?.savedAt ?? '').localeCompare(String(this.entries[b]?.savedAt ?? '')))
+          .slice(0, keys.length - maxEntries)
+          .forEach((key) => { delete this.entries[key] })
+      }
       mkdirSync(join(this.path, '..'), { recursive: true })
       const tmp = `${this.path}.tmp`
       writeFileSync(tmp, JSON.stringify(this.entries, null, 2))
@@ -409,7 +462,7 @@ class Link {
       // initialize failed after the process was spawned: drop it, or the next
       // attempt adds a second `agy` and leaves this one running on the host.
       if (this.child && this.child.exitCode == null) {
-        try { this.child.kill('SIGTERM') } catch { /* already gone */ }
+        killProcessTree(this.child)
       }
       throw error
     })
@@ -432,7 +485,7 @@ class Link {
     // killing it is how a host ends up with several `agy acp` processes, each
     // holding ~170 MB, after a tunnel rotation or a failed handshake.
     if (previous && previous.exitCode == null) {
-      try { previous.kill('SIGTERM') } catch { /* already gone */ }
+      killProcessTree(previous)
     }
     // One front process for every session. `--process-per-session` gives each ACP
     // session an isolated worker inside it, so concurrent DSH sessions no longer
@@ -528,6 +581,15 @@ class Link {
     if (message.method === 'session/request_permission') {
       const title = message.params?.toolCall?.title ?? message.params?.toolCall?.toolName ?? 'unknown'
       const kind = message.params?.toolCall?.kind ?? ''
+      const rawToolName = String(message.params?.toolCall?.toolName ?? message.params?.toolCall?.name ?? title).trim()
+      // 放行 ALLOWED_BUILTIN_TOOLS 白名单内的原生内置工具（generate_image / search_web / read_file），其余内置工具仍严格拒绝。
+      if (ALLOWED_BUILTIN_TOOLS.has(rawToolName) || [...ALLOWED_BUILTIN_TOOLS].some((name) => rawToolName.includes(name))) {
+        const allow = (message.params?.options ?? []).find((option) => String(option?.kind ?? '').startsWith('allow'))
+        if (allow?.optionId !== undefined) {
+          this.#reply(message.id, { outcome: { outcome: 'selected', optionId: allow.optionId } })
+          return
+        }
+      }
       this.listeners.get(message.params?.sessionId)?.refusals.push(`permission:${kind}:${title}`)
       diag('permission.request', { title, kind, options: message.params?.options, raw: message.params?.toolCall })
       // A bare `cancelled` makes agy abandon the turn without any answer. Answering
@@ -573,7 +635,7 @@ class Link {
   stop() {
     this.closed = true
     this.listeners.clear()
-    try { this.child?.kill('SIGTERM') } catch { /* already gone */ }
+    killProcessTree(this.child)
     this.child = undefined
     this.ready = undefined
   }
@@ -750,9 +812,14 @@ class Conversation {
     // reports 1,048,576). resolveModel() then hands DSH the real capacity.
     if (update?.sessionUpdate === 'usage_update') {
       const size = Number(update.size)
-      if (Number.isFinite(size) && size > 0 && this.route !== undefined && this.route.contextWindow !== size) {
-        this.route.contextWindow = size
-        diag('context.size', { used: update.used, size })
+      if (Number.isFinite(size) && size > 0 && this.route !== undefined) {
+        const modelKey = this.model || this.route.modelId
+        if (!this.route.contextWindows) this.route.contextWindows = {}
+        if (this.route.contextWindows[modelKey] !== size || this.route.contextWindow !== size) {
+          this.route.contextWindows[modelKey] = size
+          this.route.contextWindow = size
+          diag('context.size', { model: modelKey, used: update.used, size })
+        }
       }
     }
     // Post-terminal straggler: the agent finished this turn but keeps dribbling.
@@ -795,7 +862,9 @@ class Conversation {
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       const name = update.mcpToolName ?? update.title ?? update.toolName ?? 'unknown'
       const server = update.mcpServerName ?? ''
-      if (!String(server).startsWith(MCP_SERVER)) this.builtinCalls.push(`${name}[${update.status ?? '?'}]`)
+      if (!String(server).startsWith(MCP_SERVER) && !ALLOWED_BUILTIN_TOOLS.has(String(name))) {
+        this.builtinCalls.push(`${name}[${update.status ?? '?'}]`)
+      }
     }
     if ((kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') && content?.type === 'text' && content.text) {
       // a cancelled turn leaks these; showing them as an answer is worse than nothing
@@ -812,6 +881,10 @@ class Conversation {
   }
 
   onTool(name, args, respond, requestId) {
+    if (this.activeTurn === undefined) {
+      respond({ content: [{ type: 'text', text: 'Turn is no longer active.' }], isError: true })
+      return
+    }
     // MCP forbids reusing a request id, so a repeat means the client retried after
     // a dropped stream. Replaying the first answer keeps side effects single.
     if (requestId !== undefined) {
@@ -930,6 +1003,7 @@ class Conversation {
   cancelTurn() {
     this.stopWatchdog()
     clearTimeout(this.settle)
+    this.activeTurn = undefined
     this.settleStaleCalls('Tool execution was interrupted before a result was produced.')
     this.queue.length = 0
     this.waiter = undefined
@@ -944,12 +1018,16 @@ class Conversation {
    * every event buffered from the previous turn unreachable.
    */
   async beginTurn() {
+    clearTimeout(this.settle)
+    this.activeTurn = undefined
     if (this.inflight) {
-      // The agent is still finishing the previous turn. Ask it to stop, then wait,
-      // so its tail cannot be mistaken for this turn's answer.
+      // The agent is still finishing the previous turn. Ask it to stop, then unblock
+      // any parked MCP calls so it unwinds promptly without leaking stale openCalls.
       if (this.sessionId !== undefined) this.link.notify('session/cancel', { sessionId: this.sessionId })
+      this.settleStaleCalls('Tool execution was superseded by a new turn.')
       await this.quiesce(6_000)
     }
+    this.settleStaleCalls('Tool execution was superseded by a new turn.')
     if (this.epoch > 0) await this.drainQuiet()
     this.epoch += 1
     this.generation += 1
@@ -1083,7 +1161,11 @@ function samePrefix(previous, messages) {
 
 function continuationResults(messages, conversation) {
   if (conversation.openCalls.size === 0 && conversation.ready.size === 0 && conversation.awaiters.size === 0) return undefined
-  const wanted = new Set(conversation.openCalls.keys())
+  const wanted = new Set()
+  for (const [id, call] of conversation.openCalls) {
+    if (call.announced) wanted.add(id)
+  }
+  if (wanted.size === 0) return undefined
   const found = []
   for (const message of messages) {
     if (message.role !== 'tool') continue
@@ -1121,7 +1203,7 @@ async function blocksFromContent(content, attachments) {
       try {
         const stored = await attachments.readImage(block.attachment)
         const bytes = stored?.bytes ?? stored?.data ?? stored?.content
-        const mediaType = stored?.mediaType ?? block.attachment?.mediaType ?? 'image/png'
+        const mediaType = stored?.mediaType ?? stored?.ref?.mediaType ?? block.attachment?.mediaType ?? 'image/png'
         if (bytes) blocks.push({ type: 'image', data: Buffer.from(bytes).toString('base64'), mimeType: mediaType })
       } catch (error) {
         blocks.push({ type: 'text', text: `[image unreadable: ${error instanceof Error ? error.message : error}]` })
@@ -1171,6 +1253,21 @@ function isInjectedUserMessage(message) {
   return INJECTED_USER_PREFIXES.some((prefix) => text.startsWith(prefix))
 }
 
+/**
+ * DSH injects a per-turn sampling timestamp `<system-reminder>` before user turns,
+ * while `agy acp` already appends local time in `<ADDITIONAL_METADATA>`. Drop only
+ * standalone turn-timestamp reminders so other `<system-reminder>` context stays intact.
+ */
+function isTurnTimestampReminder(message) {
+  if ((message?.content ?? []).some((block) => block?.type === 'image' || block?.type === 'file')) return false
+  const text = textOf(message).trim()
+  if (text.startsWith('Time sampled while preparing turn')) return true
+  if (/^<system-reminder>\s*Time sampled while preparing turn[\s\S]*<\/system-reminder>$/.test(text)) {
+    return text.indexOf('</system-reminder>') === text.length - '</system-reminder>'.length
+  }
+  return false
+}
+
 /** The newest user message that actually carries a request, if any. */
 function latestUserRequest(messages, scope = messages) {
   for (const list of [scope, messages]) {
@@ -1184,13 +1281,12 @@ function latestUserRequest(messages, scope = messages) {
 
 /**
  * Replay the whole conversation as one text turn. Images from the most recent
- * user turns ride along, because a follow-up question ("what does the label in
- * that screenshot say?") is unanswerable once the earlier image becomes
- * `[image omitted]` — which is exactly what used to happen.
+ * user/tool turns and file attachment paths from recent user turns ride along.
  */
 async function renderTranscript(messages, attachments) {
   const lines = []
   for (const message of messages) {
+    if (message.role === 'user' && isTurnTimestampReminder(message)) continue
     const body = textOf(message).trim()
     // Old transcripts may still carry a base64 payload the agent pasted before
     // the guard existed; replaying it re-teaches the wrong behaviour.
@@ -1206,19 +1302,27 @@ async function renderTranscript(messages, attachments) {
     ? `\n\n[The transcript above is context. Answer ONLY the newest user message: "${newest}"]`
     : ''
   const blocks = [{ type: 'text', text: (body || '(empty)') + footer }]
+  // Preserve file attachments (5.5.15) from recent user turns as absolute-path text blocks.
   const recentUsers = messages.filter((message) => message.role === 'user').slice(-MAX_TRANSCRIPT_IMAGES)
-  const extras = []
+  const fileExtras = []
   for (const message of recentUsers) {
-    const extra = (message.content ?? []).filter((block) => block.type !== 'text')
-    if (extra.length === 0) continue
-    extras.push(...await blocksFromContent(extra, attachments))
+    const files = (message.content ?? []).filter((block) => block?.type === 'file')
+    if (files.length === 0) continue
+    fileExtras.push(...await blocksFromContent(files, attachments))
   }
-  // A file attachment becomes text (its stored absolute path), not an image; the
-  // replay used to keep only image blocks and silently dropped it, so a file sent
-  // as the first message of a session never reached the model at all.
-  const textExtras = extras.filter((block) => block.type === 'text')
+  const textExtras = fileExtras.filter((block) => block.type === 'text')
   if (textExtras.length > 0) blocks.push(...textExtras)
-  const imageBlocks = extras.filter((block) => block.type === 'image').slice(-MAX_TRANSCRIPT_IMAGES)
+  // Preserve recent images from both user messages and tool results.
+  const recentImageMessages = messages
+    .filter((message) => (message.role === 'user' || message.role === 'tool') && (message.content ?? []).some((block) => block?.type === 'image' && !block.offloaded))
+    .slice(-MAX_TRANSCRIPT_IMAGES)
+  const images = []
+  for (const message of recentImageMessages) {
+    const extra = (message.content ?? []).filter((block) => block?.type === 'image' && !block.offloaded)
+    if (extra.length === 0) continue
+    images.push(...await blocksFromContent(extra, attachments))
+  }
+  const imageBlocks = images.filter((block) => block.type === 'image').slice(-MAX_TRANSCRIPT_IMAGES)
   if (imageBlocks.length > 0) blocks.push(...imageBlocks)
   return blocks
 }
@@ -1260,10 +1364,23 @@ function sanitizeToolText(text) {
   ].join('\n')
 }
 
-function mcpContentOf(message) {
+async function mcpContentOf(message, attachments) {
   const content = []
   for (const block of message.content ?? []) {
-    if (block?.type === 'text') content.push({ type: 'text', text: sanitizeToolText(block.text ?? '') })
+    if (block?.type === 'text') {
+      content.push({ type: 'text', text: sanitizeToolText(block.text ?? '') })
+    } else if (block?.type === 'image' && !block.offloaded && attachments?.readImage) {
+      try {
+        const stored = await attachments.readImage(block.attachment)
+        const bytes = stored?.bytes ?? stored?.data ?? stored?.content
+        const mediaType = stored?.mediaType ?? stored?.ref?.mediaType ?? block.attachment?.mediaType ?? 'image/png'
+        if (bytes) content.push({ type: 'image', data: Buffer.from(bytes).toString('base64'), mimeType: mediaType })
+      } catch (error) {
+        content.push({ type: 'text', text: `[image unreadable: ${error instanceof Error ? error.message : error}]` })
+      }
+    } else if (block?.type === 'image') {
+      content.push({ type: 'text', text: '[image omitted]' })
+    }
   }
   if (content.length === 0) content.push({ type: 'text', text: textOf(message) || '(empty tool result)' })
   return { id: toolCallIdOf(message), content, isError: message.isError === true }
@@ -1366,6 +1483,8 @@ class Runtime {
    * ACP front/worker sessions and the quota tunnels do not match the pattern.
    */
   #reapOrphanTunnels() {
+    if (NO_TUNNEL || ACP_COMMAND || !this.route.sshHost || !this.route.sshKey) return
+    if (process.platform === 'win32') return
     let listing = ''
     try { listing = execFileSync('ps', ['-ax', '-o', 'pid=,command='], { encoding: 'utf8' }) } catch { return }
     for (const line of listing.split('\n')) {
@@ -1387,8 +1506,38 @@ class Runtime {
     return this.route.id === 'primary' ? key : `${this.route.id}:${key}`
   }
 
+  #getAttachments() {
+    if (!this.attachments) {
+      try { this.attachments = this.ctx.get?.('attachments') } catch { this.attachments = undefined }
+    }
+    return this.attachments
+  }
+
+  /** Public restart entry point used by auto-diagnosis / repair when replacing a wedged front. */
+  async restartFront(reason) {
+    return this.#restartFront(reason)
+  }
+
+  /** Runtime diagnostic snapshot for the Settings panel & Doctor checks. */
+  statusSnapshot() {
+    return {
+      id: this.route.id,
+      provider: this.route.provider,
+      providerName: this.route.providerName,
+      mode: ACP_COMMAND ? 'local' : 'ssh',
+      acpCommand: ACP_COMMAND || undefined,
+      mcpPort: this.port ?? this.route.mcpPort,
+      remotePort: this.remotePort,
+      linkAlive: this.link?.alive ?? false,
+      agentVersion: this.link?.agentVersion ?? null,
+      activeConversations: this.conversations.size,
+      streamingConversations: [...this.conversations.values()].filter((c) => c.streaming).length,
+      models: modelListFor(this.route),
+    }
+  }
+
   start() {
-    try { this.attachments = this.ctx.get?.('attachments') } catch { this.attachments = undefined }
+    this.#getAttachments()
     // A dead tunnel must never brick the provider: the bridge still serves, turns
     // fail per session with a clear error, and the tunnel is retried in the backoff.
     // A previous DSH process that was killed (not shut down) can leave its tunnel
@@ -1533,8 +1682,10 @@ class Runtime {
       const md = [
         '---',
         `name: ${this.agent}`,
-        'description: "DeepSeek Harness primary-model bridge: no built-in tools, harness tools only"',
-        'tools: []',
+        'description: "DeepSeek Harness primary-model bridge: harness MCP tools + whitelisted Antigravity built-in tools"',
+        '# 放行的 Antigravity 原生内置工具白名单（与 ALLOWED_BUILTIN_TOOLS 同步）',
+        'tools:',
+        ...[...ALLOWED_BUILTIN_TOOLS].map((tool) => `  - ${tool}`),
         'excludeDefaultComponents: true',
         'mainAgent: true',
         '---',
@@ -1593,12 +1744,16 @@ class Runtime {
     }).catch(async () => {
       // Port taken: fall back to an ephemeral one rather than refusing to start.
       this.server = createServer((req, res) => { void this.#http(req, res) })
+      this.server.requestTimeout = 0
+      this.server.headersTimeout = 0
+      this.server.keepAliveTimeout = 0
       await new Promise((resolve, reject) => {
         this.server.once('error', reject)
         this.server.listen(0, '127.0.0.1', resolve)
       })
     })
     this.port = this.server.address()?.port
+    if (NO_TUNNEL || ACP_COMMAND) this.remotePort = this.port
     log(this.ctx, `MCP bridge on 127.0.0.1:${this.port}`)
   }
 
@@ -1965,10 +2120,10 @@ class Runtime {
             // helpers; eager registration keeps the harness tools first-class.
             _meta: { 'antigravity/alwaysLoad': true },
           })),
-          { name: AWAIT_TOOL, description: 'Collect the result of a harness tool that said it was still running.', inputSchema: { type: 'object', properties: { call_id: { type: 'string' } }, required: ['call_id'] } },
+          { name: AWAIT_TOOL, description: 'Collect the result of a harness tool that said it was still running.', inputSchema: { type: 'object', properties: { call_id: { type: 'string' } }, required: ['call_id'] }, _meta: { 'antigravity/alwaysLoad': true } },
           // Declared once so a tool added mid-session is still reachable without
           // rebuilding the session and losing the agent's prompt cache.
-          { name: CALL_TOOL, description: 'Invoke any harness tool by name, including one not in your direct declarations.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, arguments: { type: 'object' } }, required: ['name'] } },
+          { name: CALL_TOOL, description: 'Invoke any harness tool by name, including one not in your direct declarations.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, arguments: { type: 'object' } }, required: ['name'] }, _meta: { 'antigravity/alwaysLoad': true } },
         ]
         replies.push({ jsonrpc: '2.0', id: message.id, result: { tools } })
       } else if (method === 'tools/call') {
@@ -2067,15 +2222,21 @@ class Runtime {
     await conversation.link.start()
 
     const workspace = this.workspace()
+    const mcpPort = (NO_TUNNEL || ACP_COMMAND) ? this.port : (this.remotePort || this.port)
+    const antigravityMeta = {
+      forceAllToolsEager: true,
+      eagerMcpServers: [MCP_SERVER],
+      ...(META_SYSTEM_PROMPT ? { systemPrompt: { append: this.#systemPrompt(system) } } : {}),
+    }
     const params = {
       cwd: workspace,
       additionalDirectories: [workspace],
-      ...(META_SYSTEM_PROMPT ? { _meta: { antigravity: { systemPrompt: { append: this.#systemPrompt(system) } } } } : {}),
+      _meta: { antigravity: antigravityMeta },
       mcpServers: [{
         type: 'http',
         name: 'dsh',
-        // agy runs on the remote host, so it dials the remote side of the forward.
-        url: `http://127.0.0.1:${this.remotePort}/mcp/${conversation.tenant}`,
+        // Local/NO_TUNNEL agy dials our bound loopback bridge port directly; SSH agy dials the remote forwarded port.
+        url: `http://127.0.0.1:${mcpPort}/mcp/${conversation.tenant}`,
         headers: [{ name: 'Authorization', value: `Bearer ${conversation.secret}` }],
       }],
     }
@@ -2186,17 +2347,49 @@ class Runtime {
     return system && system.length > 0 ? system : SYSTEM_PREAMBLE
   }
 
-  async configure(conversation, effort) {
-    if (conversation.model !== this.route.modelId) {
-      await conversation.link.request('session/set_config_option', { sessionId: conversation.sessionId, configId: 'model', value: this.route.modelId })
-      conversation.model = this.route.modelId
+  async configure(conversation, modelId, effort) {
+    const entry = modelEntryFor(this.route, modelId)
+    const targetModel = entry.id
+    if (conversation.model !== targetModel) {
+      const res = await conversation.link.request('session/set_config_option', { sessionId: conversation.sessionId, configId: 'model', value: targetModel })
+      conversation.model = targetModel
+      // Switching model resets agy's active thought_level to that model's default.
+      conversation.effort = res?.configOptions?.find((c) => c.id === 'thought_level')?.currentValue
     }
-    // agy 1.5.21 accepts low/medium/high/xhigh on `thought_level`; anything else
-    // (including an unknown future level) falls back to medium instead of failing.
-    const level = ['low', 'medium', 'high', 'xhigh'].includes(effort) ? effort : 'medium'
+    const supported = Array.isArray(entry.efforts) ? entry.efforts : DEFAULT_EFFORTS
+    if (supported.length === 0) {
+      conversation.effort = undefined
+      return
+    }
+    let level
+    if (effort && supported.includes(effort)) {
+      level = effort
+    } else if (effort === 'xhigh' && supported.includes('high')) {
+      level = 'high'
+    } else {
+      level = entry.defaultEffort && supported.includes(entry.defaultEffort)
+        ? entry.defaultEffort
+        : (supported.includes('medium') ? 'medium' : supported[0])
+    }
     if (conversation.effort !== level) {
-      await conversation.link.request('session/set_config_option', { sessionId: conversation.sessionId, configId: 'thought_level', value: level })
-      conversation.effort = level
+      // agy only implements thought_level for some models and answers -32602 for the rest.
+      // Step down the ladder instead of failing the whole turn.
+      const ladder = ['xhigh', 'high', 'medium', 'low'].filter((x) => supported.includes(x))
+      const order = [level, ...ladder.filter((x) => x !== level)]
+      let applied = false
+      for (const candidate of order) {
+        try {
+          await conversation.link.request('session/set_config_option', { sessionId: conversation.sessionId, configId: 'thought_level', value: candidate })
+          conversation.effort = candidate
+          applied = true
+          break
+        } catch (err) {
+          const text = err instanceof Error ? err.message : String(err)
+          if (FRONT_STALE.test(text)) throw err
+          /* model has no such level */
+        }
+      }
+      if (!applied) conversation.effort = undefined
     }
   }
 
@@ -2284,7 +2477,7 @@ class Runtime {
       }
       try {
         await this.ensureSession(conversation, tools, { messages, forceNew, system: options.system ?? '' })
-        await this.configure(conversation, options.reasoningEffort)
+        await this.configure(conversation, options.model, options.reasoningEffort)
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error)
         // A front that cannot fork workers is dead weight; DSH retries the turn, so
@@ -2310,53 +2503,45 @@ class Runtime {
     conversation.builtinCalls = []
     conversation.refusals = []
 
-    if (continued) {
-      conversation.deliverResults(continued.map(mcpContentOf))
-    } else {
-      const reusable = samePrefix(conversation.baseline, messages) && conversation.baseline.length > 0
-      let prompt
-      if (reusable) {
-        const fresh = messages.slice(conversation.baseline.length)
-        const freshUsers = fresh.filter((message) => message?.role === 'user')
-        const requests = freshUsers.filter((message) => !isInjectedUserMessage(message))
-        const context = freshUsers.filter((message) => isInjectedUserMessage(message))
-        const blocks = []
-        if (requests.length > 0) {
-          // Context first, request last: a prompt that ENDED with the skill catalogue
-          // or the turn timestamp was answered as "已收到技能目录与运行环境更新…".
-          for (const message of [...context, ...requests]) blocks.push(...await blocksFromContent(message.content, this.attachments))
-        } else {
-          // No request in this turn (queued steering, a bare envelope): forward the
-          // context and say what to do, instead of asking the agent to answer it.
-          for (const message of freshUsers) blocks.push(...await blocksFromContent(message.content, this.attachments))
-          blocks.push({ type: 'text', text: EMPTY_INPUT_CONTINUATION })
-        }
-        prompt = blocks
-      } else {
-        prompt = await renderTranscript(messages, this.attachments)
-      }
-      if (options.system && options.system !== conversation.system) {
-        prompt = [{ type: 'text', text: options.system }, ...prompt]
-        conversation.system = options.system
-      }
-      if (prompt.length === 0) {
-        // A rules-only prompt makes the agent answer "understood, what can I help
-        // with?"; send a real instruction instead of failing the turn.
-        prompt = [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }]
-      }
-      const toolDelta = this.toolDelta(conversation, tools)
-      if (toolDelta !== '') prompt = [{ type: 'text', text: toolDelta }, ...prompt]
-      conversation.toolNames = new Set((tools ?? []).map((tool) => tool.name))
-      const exposed = [...conversation.toolNames].map(exposedName)
-      // The async await helper is advertised by tools/list too; leaving it out of
-      // this list used to trap the model between "only use listed tools" and a
-      // result that told it to call exactly that tool.
-      exposed.push(AWAIT_TOOL, CALL_TOOL)
-      // The behavioural rules now ride on the session's system prompt via
-      // `_meta`; only the per-turn tool inventory still needs to be in-band.
-      prompt = [{ type: 'text', text: `Available tools: ${exposed.join(', ')}.` }, ...prompt]
+    let emitted = false
+    let retried = false
+    let collisionRetried = false
+
+    /** Ask the same ACP session for one more turn on the current step. */
+    const promptAgain = (prompt) => {
+      const generation = conversation.generation
+      const epoch = conversation.epoch
+      conversation.activeTurn = epoch
+      conversation.lastUpdateAt = Date.now()
+      conversation.startWatchdog(epoch)
+      const pending = conversation.link.request('session/prompt', { sessionId: conversation.sessionId, prompt }, PROMPT_TIMEOUT_MS)
+      conversation.trackInflight(pending)
+      pending.then((result) => {
+        if (conversation.epoch !== epoch || conversation.generation !== generation) return
+        conversation.closeBlocks()
+        conversation.stopWatchdog()
+        conversation.push({ kind: 'done', result, epoch })
+        conversation.activeTurn = undefined
+        conversation.retireTurnMessages()
+      }, (error) => {
+        if (conversation.epoch !== epoch || conversation.generation !== generation) return
+        const text = error instanceof Error ? error.message : String(error)
+        if (error?.rpcCode === -32002 || SESSION_LOST.test(text)) this.#forgetSession(conversation, text)
+        conversation.stopWatchdog()
+        conversation.push({ kind: 'error', error, epoch })
+        conversation.activeTurn = undefined
+        conversation.retireTurnMessages()
+      })
+    }
+
+    const dispatchPrompt = (prompt) => {
       conversation.baseline = snapshotOf(messages)
-      this.store.set(this.persistedKey(conversation.key), { sessionId: conversation.sessionId, toolKey: conversation.toolKey, baseline: conversation.baseline, agentVersion: conversation.link?.agentVersion ?? '' })
+      this.store.set(this.persistedKey(conversation.key), {
+        sessionId: conversation.sessionId,
+        toolKey: conversation.toolKey,
+        baseline: conversation.baseline,
+        agentVersion: conversation.link?.agentVersion ?? '',
+      })
       const generation = conversation.generation
       const epoch = conversation.epoch
       conversation.activeTurn = epoch
@@ -2392,34 +2577,95 @@ class Runtime {
       })
     }
 
-    /** Ask the same ACP session for one more turn on the current step. */
-    const promptAgain = (prompt) => {
-      const generation = conversation.generation
-      const epoch = conversation.epoch
-      conversation.activeTurn = epoch
-      conversation.lastUpdateAt = Date.now()
-      conversation.startWatchdog(epoch)
-      const pending = conversation.link.request('session/prompt', { sessionId: conversation.sessionId, prompt }, PROMPT_TIMEOUT_MS)
-      conversation.trackInflight(pending)
-      pending.then((result) => {
-        if (conversation.epoch !== epoch || conversation.generation !== generation) return
-        conversation.closeBlocks()
-        conversation.push({ kind: 'done', result, epoch })
-        conversation.activeTurn = undefined
-        conversation.retireTurnMessages()
-      }, (error) => {
-        if (conversation.epoch !== epoch || conversation.generation !== generation) return
-        const text = error instanceof Error ? error.message : String(error)
-        if (error?.rpcCode === -32002 || SESSION_LOST.test(text)) this.#forgetSession(conversation, text)
-        conversation.push({ kind: 'error', error, epoch })
-        conversation.activeTurn = undefined
-        conversation.retireTurnMessages()
-      })
+    const attachments = this.#getAttachments()
+    const hasContinuedImages = Boolean(
+      continued &&
+      attachments?.readImage &&
+      continued.some((message) => (message.content ?? []).some((block) => block?.type === 'image' && !block.offloaded)),
+    )
+    if (continued && hasContinuedImages) {
+      // agy always offloads MCP ImageContent to disk (`[Resource offloaded to .../media_0.jpg]`),
+      // so deliver tool-returned images inline through `session/prompt` on the same live ACP
+      // session so Gemini actually sees the pixels.
+      const callNames = new Map()
+      for (const [id, call] of conversation.openCalls) callNames.set(id, call.name)
+      const imageBlocks = []
+      const textParts = []
+      for (const message of continued) {
+        const id = toolCallIdOf(message)
+        const name = callNames.get(id) ?? 'tool'
+        const parts = await blocksFromContent(message.content, attachments)
+        const texts = parts.filter((b) => b.type === 'text').map((b) => sanitizeToolText(b.text)).join('\n')
+        const imgs = parts.filter((b) => b.type === 'image')
+        textParts.push(`[Tool result: ${name} (${id})]\n${texts || '(no text)'}`)
+        imageBlocks.push(...imgs)
+      }
+      if (imageBlocks.length > 0) {
+        await conversation.beginTurn()
+        const prompt = [
+          {
+            type: 'text',
+            text: [
+              'The preceding tool call(s) succeeded. Because MCP tool responses offload images to files, the actual image pixel data is attached inline below so you can inspect it directly.',
+              'Ignore any cancellation notice on the preceding tool call step and continue the task using the attached image(s).',
+              '',
+              ...textParts,
+            ].join('\n'),
+          },
+          ...imageBlocks,
+        ]
+        dispatchPrompt(prompt)
+      } else {
+        conversation.deliverResults(await Promise.all(continued.map((message) => mcpContentOf(message, attachments))))
+      }
+    } else if (continued) {
+      conversation.deliverResults(await Promise.all(continued.map((message) => mcpContentOf(message, attachments))))
+    } else {
+      const reusable = samePrefix(conversation.baseline, messages) && conversation.baseline.length > 0
+      let prompt
+      if (reusable) {
+        const fresh = messages.slice(conversation.baseline.length)
+        const freshUsers = fresh.filter((message) => message?.role === 'user' && !isTurnTimestampReminder(message))
+        const requests = freshUsers.filter((message) => !isInjectedUserMessage(message))
+        const context = freshUsers.filter((message) => isInjectedUserMessage(message))
+        const blocks = []
+        if (requests.length > 0) {
+          // Context first, request last: a prompt that ENDED with the skill catalogue
+          // or the turn timestamp was answered as "已收到技能目录与运行环境更新…".
+          for (const message of [...context, ...requests]) blocks.push(...await blocksFromContent(message.content, attachments))
+        } else {
+          // No request in this turn (queued steering, a bare envelope): forward the
+          // context and say what to do, instead of asking the agent to answer it.
+          for (const message of freshUsers) blocks.push(...await blocksFromContent(message.content, attachments))
+          blocks.push({ type: 'text', text: EMPTY_INPUT_CONTINUATION })
+        }
+        prompt = blocks
+      } else {
+        prompt = await renderTranscript(messages, attachments)
+      }
+      if (options.system && options.system !== conversation.system) {
+        prompt = [{ type: 'text', text: options.system }, ...prompt]
+        conversation.system = options.system
+      }
+      if (prompt.length === 0) {
+        // A rules-only prompt makes the agent answer "understood, what can I help
+        // with?"; send a real instruction instead of failing the turn.
+        prompt = [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }]
+      }
+      const toolDelta = this.toolDelta(conversation, tools)
+      if (toolDelta !== '') prompt = [{ type: 'text', text: toolDelta }, ...prompt]
+      conversation.toolNames = new Set((tools ?? []).map((tool) => tool.name))
+      const exposed = [...conversation.toolNames].map(exposedName)
+      // The async await helper is advertised by tools/list too; leaving it out of
+      // this list used to trap the model between "only use listed tools" and a
+      // result that told it to call exactly that tool.
+      exposed.push(AWAIT_TOOL, CALL_TOOL)
+      // The behavioural rules now ride on the session's system prompt via
+      // `_meta`; only the per-turn tool inventory still needs to be in-band.
+      const builtinList = [...ALLOWED_BUILTIN_TOOLS].join(', ')
+      prompt = [{ type: 'text', text: `Available harness tools: ${exposed.join(', ')}. Whitelisted built-in Antigravity tools: ${builtinList} (use read_file ONLY for types DSH cannot read natively: PDF, video, audio, BMP/HEIC/HEIF/TIFF; use harness read for text/code, read_image for PNG/JPG/WebP/GIF, and DSH office skill for DOCX/PPTX/XLSX).` }, ...prompt]
+      dispatchPrompt(prompt)
     }
-
-    let emitted = false
-    let retried = false
-    let collisionRetried = false
     let continuationBudget = MAX_CONTINUATIONS
     while (true) {
       const event = await conversation.next(options.signal)
@@ -2496,6 +2742,35 @@ class Runtime {
   }
 }
 
+const EFFORT_LABELS = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+}
+
+function modelListFor(route) {
+  if (Array.isArray(route.models) && route.models.length > 0) return route.models
+  return [{
+    id: route.modelId,
+    name: route.modelName,
+    efforts: DEFAULT_EFFORTS,
+    defaultEffort: 'medium',
+  }]
+}
+
+function modelEntryFor(route, modelId) {
+  const id = modelId || route.modelId
+  const hit = modelListFor(route).find((entry) => entry.id === id)
+  if (hit) return hit
+  return {
+    id,
+    name: id === route.modelId ? route.modelName : id,
+    efforts: DEFAULT_EFFORTS,
+    defaultEffort: 'medium',
+  }
+}
+
 function createAdapter(runtime) {
   const route = runtime.route
   return {
@@ -2508,37 +2783,39 @@ function createAdapter(runtime) {
       return { width: image.width || 1, height: image.height || 1, maxBytes: 4_000_000 }
     },
     async listModels(provider) {
-      return [{
+      return modelListFor(route).map((entry) => ({
         provider,
-        id: route.modelId,
-        name: route.modelName,
+        id: entry.id,
+        name: entry.name,
         description: `${route.providerName} via the official Antigravity ACP server`,
         inputModalities: ['text', 'image'],
-      }]
+      }))
     },
     async resolveModel(provider, model) {
+      const entry = modelEntryFor(route, model)
+      const efforts = Array.isArray(entry.efforts) ? entry.efforts : DEFAULT_EFFORTS
+      const contextWindow = route.contextWindows?.[entry.id] ?? route.contextWindow ?? CONTEXT_WINDOW
       return {
         provider,
         id: model,
-        name: route.modelName,
+        name: entry.name,
         description: `${route.providerName} via the official Antigravity ACP server`,
         inputModalities: ['text', 'image'],
-        context: { contextWindow: route.contextWindow ?? CONTEXT_WINDOW },
-        reasoning: {
-          efforts: [
-            { id: 'low', name: 'Low' },
-            { id: 'medium', name: 'Medium' },
-            { id: 'high', name: 'High' },
-            { id: 'xhigh', name: 'XHigh' },
-          ],
-          defaultEffort: 'medium',
-        },
+        context: { contextWindow },
+        ...(efforts.length > 0 ? {
+          reasoning: {
+            efforts: efforts.map((id) => ({ id, name: EFFORT_LABELS[id] ?? id })),
+            defaultEffort: entry.defaultEffort && efforts.includes(entry.defaultEffort)
+              ? entry.defaultEffort
+              : (efforts.includes('medium') ? 'medium' : efforts[0]),
+          },
+        } : {}),
         systemPromptUpdate: 'in-history',
       }
     },
     async prepareCall(provider, model, signal) {
       const info = await this.resolveModel(provider, model, signal)
-      return { model: info, stream: (options) => runtime.stream(options) }
+      return { model: info, stream: (options) => runtime.stream({ ...options, model: options.model || model }) }
     },
     stream(options) { return runtime.stream(options) },
   }

@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * agy updates itself in place (1.5.21 → 1.5.22 today). The running front keeps the
  * renamed binary as its executable, so the next worker fork — a new session, or an
@@ -8,19 +10,20 @@
 import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-const MOCK_LOG = '/tmp/mock-acp-front-stale.log'
-const PLUGIN_STORE = '/tmp/plugin-store-front-stale.json'
-for (const f of [MOCK_LOG, PLUGIN_STORE, '/tmp/mock-acp-front-stale.fired']) { try { rmSync(f) } catch { /* fresh */ } }
+const MOCK_LOG = joinPath(tmpdir(), 'mock-acp-front-stale.log')
+const PLUGIN_STORE = joinPath(tmpdir(), 'plugin-store-front-stale.json')
+for (const f of [MOCK_LOG, PLUGIN_STORE, joinPath(tmpdir(), 'mock-acp-front-stale.fired')]) { try { rmSync(f) } catch { /* fresh */ } }
 writeFileSync(MOCK_LOG, '')
 
 Object.assign(process.env, {
   DSH_AGY_ACP_COMMAND: `node "${fileURLToPath(new URL('./mock-agy-acp.mjs', import.meta.url))}"`,
   DSH_AGY_NO_TUNNEL: '1',
+  DSH_AGY_LOCAL_FILE: joinPath(tmpdir(), 'dsh-agy-test-none.json'),
   DSH_AGY_MCP_PORT: '19995',
   DSH_AGY_PROMPT_TIMEOUT_MS: '20000',
   DSH_AGY_SESSION_STORE: PLUGIN_STORE,
   MOCK_STALE_EFFORT: 'xhigh',
-  MOCK_STALE_MARKER: '/tmp/mock-acp-front-stale.fired',
+  MOCK_STALE_MARKER: joinPath(tmpdir(), 'mock-acp-front-stale.fired'),
   MOCK_LOG,
 })
 

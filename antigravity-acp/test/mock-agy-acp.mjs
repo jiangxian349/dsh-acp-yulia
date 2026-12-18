@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * Mock Antigravity ACP server over stdio, for testing the DSH adapter without
  * touching the real host.
@@ -13,7 +15,7 @@
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
-const STATE = process.env.MOCK_STATE || '/tmp/mock-acp-state.json'
+const STATE = process.env.MOCK_STATE || joinPath(tmpdir(), 'mock-acp-state.json')
 function loadState() {
   try { return JSON.parse(readFileSync(STATE, 'utf8')) } catch { return { sessions: {} } }
 }
@@ -288,7 +290,7 @@ rl.on('line', (line) => {
     const values = params ?? {}
     // One-shot across processes: a front restart spawns a NEW mock, so the flag
     // cannot live in the process.
-    const marker = process.env.MOCK_STALE_MARKER ?? '/tmp/mock-stale-fired'
+    const marker = process.env.MOCK_STALE_MARKER ?? joinPath(tmpdir(), 'mock-stale-fired')
     if (staleEffort && values.configId === 'thought_level' && values.value === staleEffort && !existsSync(marker)) {
       try { writeFileSync(marker, '1') } catch { /* ignore */ }
       send({ jsonrpc: '2.0', id, error: {

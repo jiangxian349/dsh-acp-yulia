@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * End-to-end tests for the rewritten antigravity-acp adapter, run against the
  * local mock ACP server. Covers every fix in the concurrency/robustness pass.
@@ -5,15 +7,16 @@
 import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 
 import { fileURLToPath } from 'node:url'
-const MOCK_LOG = '/tmp/mock-acp-test.log'
+const MOCK_LOG = joinPath(tmpdir(), 'mock-acp-test.log')
 const MOCK_PORT = 19991
 try { rmSync(MOCK_LOG) } catch { /* fresh */ }
 writeFileSync(MOCK_LOG, '')
-try { rmSync('/tmp/mock-state-adapter.json') } catch { /* fresh */ }
-try { rmSync('/tmp/plugin-store-adapter.json') } catch { /* fresh */ }
+try { rmSync(joinPath(tmpdir(), 'mock-state-adapter.json')) } catch { /* fresh */ }
+try { rmSync(joinPath(tmpdir(), 'plugin-store-adapter.json')) } catch { /* fresh */ }
 
 process.env.DSH_AGY_ACP_COMMAND = `node "${fileURLToPath(new URL('./mock-agy-acp.mjs', import.meta.url))}"`
 process.env.DSH_AGY_NO_TUNNEL = '1'
+process.env.DSH_AGY_LOCAL_FILE = joinPath(tmpdir(), 'dsh-agy-test-none.json')
 process.env.DSH_AGY_MCP_PORT = String(MOCK_PORT)
 process.env.DSH_AGY_IDLE_TIMEOUT_MS = '3000'
 process.env.DSH_AGY_WATCHDOG_TICK_MS = '250'
@@ -21,8 +24,8 @@ process.env.DSH_AGY_MAX_SESSIONS = '64'
 process.env.DSH_AGY_MAX_SESSIONS_HARD = '128'
 process.env.DSH_AGY_IDLE_MS = '600000'
 process.env.MOCK_LOG = MOCK_LOG
-process.env.MOCK_STATE = '/tmp/mock-state-adapter.json'
-process.env.DSH_AGY_SESSION_STORE = '/tmp/plugin-store-adapter.json'
+process.env.MOCK_STATE = joinPath(tmpdir(), 'mock-state-adapter.json')
+process.env.DSH_AGY_SESSION_STORE = joinPath(tmpdir(), 'plugin-store-adapter.json')
 
 const { apply } = await import('../index.js')
 

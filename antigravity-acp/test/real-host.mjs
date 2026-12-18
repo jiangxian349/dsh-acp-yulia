@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * Real-host check of the v3 lifecycle:
  *   1. two DSH sessions run concurrently (separate agy processes)
@@ -7,7 +9,7 @@
  */
 import { readFileSync, rmSync } from 'node:fs'
 
-const STORE = '/tmp/real-v3-store.json'
+const STORE = joinPath(tmpdir(), 'real-v3-store.json')
 try { rmSync(STORE) } catch { /* fresh */ }
 
 Object.assign(process.env, {

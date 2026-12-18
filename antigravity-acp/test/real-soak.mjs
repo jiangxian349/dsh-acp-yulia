@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * Real-route soak + chaos test. Opt-in: it talks to the configured VPS, spends
  * Gemini quota, and takes minutes. `npm run test:real:soak`.
@@ -23,8 +25,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const HOSTS_FILE = join(homedir(), '.dsh', 'antigravity-acp.local.json')
-const STORE = '/tmp/real-soak-store.json'
-const WORKDIR = '/tmp/soak-workspace'
+const STORE = joinPath(tmpdir(), 'real-soak-store.json')
+const WORKDIR = joinPath(tmpdir(), 'soak-workspace')
 try { rmSync(STORE) } catch { /* fresh */ }
 try { rmSync(WORKDIR, { recursive: true, force: true }) } catch { /* fresh */ }
 // The tools run with this as cwd; without it every call fails ENOENT and the model

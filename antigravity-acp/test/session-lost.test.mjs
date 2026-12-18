@@ -1,3 +1,5 @@
+import { tmpdir } from 'node:os'
+import { join as joinPath } from 'node:path'
 /**
  * A host can lose the ACP session under a live conversation: the host guard or the
  * OOM killer ends its worker, the front restarts, an idle sweep closes it. `agy`
@@ -15,23 +17,24 @@
 import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-const MOCK_LOG = '/tmp/mock-acp-lost.log'
+const MOCK_LOG = joinPath(tmpdir(), 'mock-acp-lost.log')
 try { rmSync(MOCK_LOG) } catch { /* fresh */ }
 writeFileSync(MOCK_LOG, '')
-try { rmSync('/tmp/mock-state-lost.json') } catch { /* fresh */ }
-try { rmSync('/tmp/plugin-store-lost.json') } catch { /* fresh */ }
+try { rmSync(joinPath(tmpdir(), 'mock-state-lost.json')) } catch { /* fresh */ }
+try { rmSync(joinPath(tmpdir(), 'plugin-store-lost.json')) } catch { /* fresh */ }
 
 Object.assign(process.env, {
   DSH_AGY_ACP_COMMAND: `node "${fileURLToPath(new URL('./mock-agy-acp.mjs', import.meta.url))}"`,
   DSH_AGY_NO_TUNNEL: '1',
+  DSH_AGY_LOCAL_FILE: joinPath(tmpdir(), 'dsh-agy-test-none.json'),
   DSH_AGY_MCP_PORT: '19995',
   DSH_AGY_PROMPT_TIMEOUT_MS: '15000',
   DSH_AGY_MAX_SESSIONS: '16',
   DSH_AGY_MAX_SESSIONS_HARD: '32',
   DSH_AGY_IDLE_MS: '600000',
-  DSH_AGY_SESSION_STORE: '/tmp/plugin-store-lost.json',
+  DSH_AGY_SESSION_STORE: joinPath(tmpdir(), 'plugin-store-lost.json'),
   MOCK_LOG,
-  MOCK_STATE: '/tmp/mock-state-lost.json',
+  MOCK_STATE: joinPath(tmpdir(), 'mock-state-lost.json'),
   // The 2nd and the 4th prompt in the run are the ones the host "loses", so the
   // test covers a loss followed by another loss on the rebuilt session.
   MOCK_PROMPT_LOST_AT: '2,4',
