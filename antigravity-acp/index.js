@@ -23,6 +23,7 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_EFFORTS, deployment, requireSsh, routes } from './deployment.js'
+import { applyDoctor, Doctor } from './doctor/index.js'
 import { applyQuota } from './quota.js'
 
 export const inject = ['llm', 'credentials', 'connection', 'tools']
@@ -1611,9 +1612,11 @@ class Runtime {
     this.link = undefined
     try { old?.stop() } catch { /* already gone */ }
     for (const conversation of this.conversations.values()) {
+      conversation.settleStaleCalls('ACP front was restarted.')
       conversation.sessionId = undefined
       conversation.toolKey = ''
       conversation.baseline = []
+      conversation.recent.clear()
       conversation.linkEpoch = undefined
       conversation.model = undefined
       conversation.effort = undefined
@@ -2400,17 +2403,48 @@ class Runtime {
     conversation.lastUsed = Date.now()
     conversation.streaming = true
     try {
-      yield* this.#streamLocked(conversation, options)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (options.signal?.aborted || message === 'aborted') {
-        conversation.cancelTurn()
-        yield { type: 'finish', reason: { kind: 'aborted', failure: { message, code: 'ABORTED' } } }
-      } else {
-        conversation.lastUsed = Date.now()
-        const failure = mapFailure(error)
-        diag('turn.failed', { code: failure.code })
-        yield { type: 'finish', reason: { kind: 'error', failure } }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        let emittedAny = false
+        try {
+          for await (const chunk of this.#streamLocked(conversation, options)) {
+            if (chunk.type === 'block-start' || chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta' || chunk.type === 'block-end') {
+              emittedAny = true
+            }
+            yield chunk
+          }
+          return
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          if (options.signal?.aborted || message === 'aborted') {
+            conversation.cancelTurn()
+            yield { type: 'finish', reason: { kind: 'aborted', failure: { message, code: 'ABORTED' } } }
+            return
+          }
+          conversation.lastUsed = Date.now()
+          // Run auto-diagnosis & repair ONLY after an actual turn error occurs.
+          let diagnosis = null
+          if (attempt === 0 && this.doctor) {
+            try {
+              diagnosis = await this.doctor.onTurnFailure(error, this)
+            } catch (diagError) {
+              log(this.ctx, `doctor failure ignored: ${diagError instanceof Error ? diagError.message : diagError}`)
+            }
+          }
+          // If nothing has been streamed yet and doctor repaired the broken node/process, transparently retry once.
+          if (attempt === 0 && !emittedAny && diagnosis?.retryRecommended) {
+            log(this.ctx, `${this.route.provider}: auto-repaired (${diagnosis.rootCause}); retrying turn transparently`)
+            diag('doctor.transparent-retry', { rootCause: diagnosis.rootCause })
+            continue
+          }
+          const failure = mapFailure(error)
+          if (diagnosis?.userHint) {
+            failure.message = `${failure.message}\n\n${diagnosis.userHint}`
+            if (diagnosis.rootCause === 'auth_required') failure.code = 'AUTH'
+          }
+          diag('turn.failed', { code: failure.code, doctorCause: diagnosis?.rootCause })
+          yield { type: 'finish', reason: { kind: 'error', failure } }
+          return
+        }
       }
     } finally {
       conversation.streaming = false
@@ -2823,8 +2857,13 @@ function createAdapter(runtime) {
 
 export function apply(ctx) {
   applyQuota(ctx)
+  const runtimes = []
+  const doctor = new Doctor(ctx, runtimes)
+  applyDoctor(ctx, doctor)
   for (const route of routes()) {
     const runtime = new Runtime(ctx, route)
+    runtime.doctor = doctor
+    runtimes.push(runtime)
     ctx.effect(() => {
       runtime.start().catch((error) => log(ctx, `${route.id} startup failed: ${error instanceof Error ? error.message : error}`))
       const handle = ctx.llm.registerAdapter([route.provider], createAdapter(runtime))

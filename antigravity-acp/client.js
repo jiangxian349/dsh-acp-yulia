@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const FRESH_MS = 60_000
     const POLL_MS = 300_000
 
-    /* ---------------- shared snapshot store ---------------- */
+    /* ---------------- shared subscription store ---------------- */
     let snapshot = readCache()
     let lastError = null
     let inFlight = null
@@ -38,10 +38,8 @@ window.__ModuleLoader__.load({
       return () => { listeners.delete(listener) }
     }
 
-    const getSnapshot = () => snapshot
-
-    function refresh() {
-      if (inFlight !== null) return inFlight
+    async function refresh() {
+      if (inFlight) return inFlight
       inFlight = (async () => {
         try {
           const response = await fetch('/api/agy-subscription/status', {
@@ -50,17 +48,13 @@ window.__ModuleLoader__.load({
             body: '{}',
           })
           const data = await response.json()
-          if (data && data.ok) {
-            lastError = null
-            publish({ at: Date.now(), data })
-          } else {
-            lastError = data?.error ?? '未知错误'
-            if (snapshot === null) publish({ at: Date.now(), data: { ok: false, error: lastError } })
-            else for (const listener of listeners) { try { listener() } catch {} }
-          }
+          lastError = data.ok ? null : (data.error ?? `HTTP ${response.status}`)
+          publish({ data, at: Date.now() })
         } catch (error) {
-          lastError = String(error)
-          if (snapshot === null) publish({ at: Date.now(), data: { ok: false, error: lastError } })
+          lastError = error instanceof Error ? error.message : String(error)
+          for (const listener of listeners) {
+            try { listener() } catch {}
+          }
         } finally {
           inFlight = null
         }
@@ -68,35 +62,46 @@ window.__ModuleLoader__.load({
       return inFlight
     }
 
+    function ensureFresh() {
+      if (snapshot === null || Date.now() - snapshot.at > FRESH_MS) void refresh()
+    }
+
     function useSubscription() {
-      const state = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
-      const [, bump] = React.useReducer((n) => n + 1, 0)
+      const [, bump] = React.useReducer((x) => x + 1, 0)
       React.useEffect(() => {
-        const age = snapshot === null ? Infinity : Date.now() - snapshot.at
-        if (age > FRESH_MS) void refresh()
-        const timer = window.setInterval(() => void refresh(), POLL_MS)
-        return () => window.clearInterval(timer)
+        const off = subscribe(bump)
+        ensureFresh()
+        const timer = window.setInterval(() => {
+          if (document.visibilityState === 'visible') ensureFresh()
+        }, POLL_MS)
+        return () => { off(); window.clearInterval(timer) }
       }, [])
-      React.useEffect(() => {
-        const listener = () => bump()
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      }, [])
-      return { state, error: lastError }
+      return { state: snapshot, error: lastError }
+    }
+
+    /* ---------------- doctor & clash API helper ---------------- */
+    async function doctorPost(apiPath, payload = {}) {
+      const response = await fetch(apiPath, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const data = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
+      if (!response.ok && data.ok !== false) {
+        return { ok: false, error: data.error ?? `HTTP ${response.status}` }
+      }
+      return data
     }
 
     /* ---------------- formatting ---------------- */
     function percent(value) {
-      if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
-      const pct = value * 100
-      return `${pct >= 99.95 ? '100' : pct.toFixed(1)}%`
+      return typeof value === 'number' ? `${Math.round(value * 100)}%` : '—'
     }
 
-    function remainingText(stamp) {
-      if (!stamp) return ''
-      const target = new Date(stamp)
-      if (Number.isNaN(target.getTime())) return ''
-      const diff = target.getTime() - Date.now()
+    function remainingText(iso) {
+      if (!iso) return '重置时间未知'
+      const diff = Date.parse(iso) - Date.now()
+      if (!Number.isFinite(diff)) return iso
       if (diff <= 0) return '即将重置'
       const minutes = Math.round(diff / 60_000)
       const hours = Math.floor(minutes / 60)
@@ -114,6 +119,16 @@ window.__ModuleLoader__.load({
       return `${Math.floor(seconds / 3600)} 小时前更新`
     }
 
+    function shortTime(iso) {
+      if (!iso) return ''
+      try {
+        const d = new Date(iso)
+        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      } catch {
+        return ''
+      }
+    }
+
     function accent(value) {
       if (typeof value !== 'number') return '#8b8b8b'
       if (value > 0.5) return '#3fb950'
@@ -121,42 +136,107 @@ window.__ModuleLoader__.load({
       return '#f85149'
     }
 
-    /* ---------------- atoms ---------------- */
+    function statusColor(status) {
+      if (status === 'ok') return '#3fb950'
+      if (status === 'warn') return '#d29922'
+      if (status === 'error') return '#f85149'
+      return '#8b8b8b'
+    }
+
+    function delayColor(ms, ok) {
+      if (ok === false) return '#f85149'
+      if (typeof ms !== 'number' || ms <= 0) return 'rgba(128,128,128,0.65)'
+      if (ms < 220) return '#3fb950'
+      if (ms < 600) return '#d29922'
+      return '#f85149'
+    }
+
+    function mergeOrderedNodes(rawNodes, savedPriority) {
+      const names = (rawNodes ?? []).map((n) => n.name)
+      const available = new Set(names)
+      const result = []
+      const seen = new Set()
+      for (const name of savedPriority ?? []) {
+        if (!available.has(name) || seen.has(name)) continue
+        seen.add(name)
+        result.push(name)
+      }
+      for (const name of names) {
+        if (seen.has(name)) continue
+        seen.add(name)
+        result.push(name)
+      }
+      return result
+    }
+
+    /* ---------------- UI primitives ---------------- */
     const card = {
-      border: '1px solid rgba(128,128,128,0.22)',
       borderRadius: '10px',
+      border: '1px solid rgba(128,128,128,0.22)',
+      background: 'rgba(128,128,128,0.06)',
       padding: '14px 16px',
-      background: 'rgba(128,128,128,0.05)',
+    }
+
+    const btnStyle = (disabled = false) => ({
+      fontSize: '12px',
+      padding: '4px 10px',
+      borderRadius: '7px',
+      border: '1px solid rgba(128,128,128,0.3)',
+      background: 'transparent',
+      color: 'inherit',
+      cursor: disabled ? 'default' : 'pointer',
+      opacity: disabled ? 0.45 : 0.9,
+      whiteSpace: 'nowrap',
+    })
+
+    const miniBtnStyle = (disabled = false) => ({
+      fontSize: '11px',
+      padding: '2px 7px',
+      borderRadius: '5px',
+      border: '1px solid rgba(128,128,128,0.26)',
+      background: 'transparent',
+      color: 'inherit',
+      cursor: disabled ? 'default' : 'pointer',
+      opacity: disabled ? 0.3 : 0.85,
+      lineHeight: 1.4,
+    })
+
+    function StatusDot({ color, size = 8 }) {
+      return h('span', {
+        style: {
+          display: 'inline-block',
+          width: `${size}px`,
+          height: `${size}px`,
+          borderRadius: '999px',
+          background: color,
+          flexShrink: 0,
+        },
+      })
     }
 
     function Meter({ fraction }) {
-      const pct = typeof fraction === 'number' ? Math.max(0, Math.min(1, fraction)) : 0
+      const width = typeof fraction === 'number' ? `${Math.max(0, Math.min(100, fraction * 100))}%` : '0%'
       return h('div', {
         style: {
-          height: '8px', borderRadius: '999px',
-          background: 'rgba(128,128,128,0.22)', overflow: 'hidden',
+          height: '6px', borderRadius: '999px',
+          background: 'rgba(128,128,128,0.18)', overflow: 'hidden',
         },
       }, h('div', {
         style: {
-          width: `${pct * 100}%`, height: '100%', borderRadius: '999px',
-          background: accent(fraction), transition: 'width .35s ease',
+          width, height: '100%', borderRadius: '999px',
+          background: accent(fraction), transition: 'width 240ms ease',
         },
       }))
     }
 
-    function QuotaCard({ title, window: bucket }) {
+    function WindowCard({ title, bucket }) {
       if (!bucket) return null
       return h('div', { style: card },
+        h('div', { style: { fontSize: '12px', opacity: 0.65, marginBottom: '6px' } }, title),
         h('div', {
           style: {
-            display: 'flex', justifyContent: 'space-between', alignItems: 'baseline',
-            marginBottom: '10px', fontSize: '13px', opacity: 0.75,
-          },
-        }, h('span', null, title), h('span', { style: { fontSize: '11px', opacity: 0.7 } }, bucket.label ?? '')),
-        h('div', {
-          style: {
-            fontSize: '28px', fontWeight: 600, letterSpacing: '-0.5px',
-            fontVariantNumeric: 'tabular-nums', marginBottom: '8px',
+            fontSize: '28px', fontWeight: 600, letterSpacing: '-0.02em',
+            fontVariantNumeric: 'tabular-nums', marginBottom: '10px',
             color: accent(bucket.remaining),
           },
         }, percent(bucket.remaining)),
@@ -180,7 +260,7 @@ window.__ModuleLoader__.load({
       return h('div', {
         style: {
           display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-          margin: '22px 0 10px',
+          gap: '12px', flexWrap: 'wrap', margin: '22px 0 10px',
         },
       },
         h('h3', { style: { margin: 0, fontSize: '13px', fontWeight: 600, letterSpacing: '0.02em', opacity: 0.85 } }, children),
@@ -196,17 +276,484 @@ window.__ModuleLoader__.load({
         h('div', { style: { fontSize: '12px', opacity: 0.5 } }, '第一次读取订阅信息…'))
     }
 
+    /* ---------------- Clash Priority & Doctor Section ---------------- */
+    function DoctorSection({ doctorState, onReloadDoctor }) {
+      const [doctorEnabled, setDoctorEnabled] = React.useState(true)
+      const [clashEnabled, setClashEnabled] = React.useState(true)
+      const [selectedGroup, setSelectedGroup] = React.useState('PROXY')
+      const [nodeOrder, setNodeOrder] = React.useState([])
+      const [disabledSet, setDisabledSet] = React.useState(() => new Set(['DIRECT', 'REJECT']))
+      const [saveState, setSaveState] = React.useState('idle') // idle | saving | saved | error
+      const [saveError, setSaveError] = React.useState('')
+      const [dragIndex, setDragIndex] = React.useState(null)
+      const [dragOverIndex, setDragOverIndex] = React.useState(null)
+      const [testingNodes, setTestingNodes] = React.useState(false)
+      const [delayMap, setDelayMap] = React.useState({})
+      const [switchingNode, setSwitchingNode] = React.useState('')
+      const [runningAction, setRunningAction] = React.useState('') // '' | 'check' | 'repair'
+      const [liveReport, setLiveReport] = React.useState(null)
+      const [copiedCmd, setCopiedCmd] = React.useState(false)
+      const [notice, setNotice] = React.useState('')
+
+      React.useEffect(() => {
+        if (!doctorState) return
+        const cfg = doctorState.config ?? {}
+        const clashCfg = cfg.clash ?? {}
+        const clash = doctorState.clash ?? {}
+        setDoctorEnabled(cfg.enabled !== false)
+        setClashEnabled(clashCfg.enabled !== false)
+        const grp = clash.group || clashCfg.group || 'PROXY'
+        setSelectedGroup(grp)
+        const disabled = new Set(Array.isArray(clashCfg.disabledNodes) ? clashCfg.disabledNodes : ['DIRECT', 'REJECT'])
+        setDisabledSet(disabled)
+        setNodeOrder(mergeOrderedNodes(clash.nodes, clashCfg.nodePriority))
+        if (doctorState.lastReport) setLiveReport(doctorState.lastReport)
+      }, [doctorState])
+
+      const clash = doctorState?.clash ?? { available: false, groups: [], nodes: [] }
+      const nodeMetaByName = React.useMemo(() => {
+        const map = new Map()
+        for (const n of clash.nodes ?? []) map.set(n.name, n)
+        return map
+      }, [clash.nodes])
+
+      const persistConfig = async (next) => {
+        setSaveState('saving')
+        setSaveError('')
+        const res = await doctorPost('/api/agy-doctor/config', {
+          enabled: next.doctorEnabled,
+          clash: {
+            enabled: next.clashEnabled,
+            group: next.selectedGroup,
+            nodePriority: next.nodeOrder,
+            disabledNodes: [...next.disabledSet],
+          },
+        })
+        if (res.ok) {
+          setSaveState('saved')
+          window.setTimeout(() => setSaveState((cur) => (cur === 'saved' ? 'idle' : cur)), 1800)
+        } else {
+          setSaveState('error')
+          setSaveError(res.error || '保存失败')
+        }
+      }
+
+      const handleToggleDoctor = (checked) => {
+        setDoctorEnabled(checked)
+        void persistConfig({ doctorEnabled: checked, clashEnabled, selectedGroup, nodeOrder, disabledSet })
+      }
+
+      const handleToggleClash = (checked) => {
+        setClashEnabled(checked)
+        void persistConfig({ doctorEnabled, clashEnabled: checked, selectedGroup, nodeOrder, disabledSet })
+      }
+
+      const handleGroupChange = async (nextGroup) => {
+        setSelectedGroup(nextGroup)
+        const grpObj = (clash.groups ?? []).find((g) => g.name === nextGroup)
+        const nextOrder = grpObj ? mergeOrderedNodes(grpObj.all.map((name) => ({ name })), nodeOrder) : []
+        setNodeOrder(nextOrder)
+        await persistConfig({ doctorEnabled, clashEnabled, selectedGroup: nextGroup, nodeOrder: nextOrder, disabledSet })
+        await onReloadDoctor()
+      }
+
+      const applyOrder = (nextOrder) => {
+        setNodeOrder(nextOrder)
+        void persistConfig({ doctorEnabled, clashEnabled, selectedGroup, nodeOrder: nextOrder, disabledSet })
+      }
+
+      const moveItem = (from, to) => {
+        if (from === to || from < 0 || to < 0 || from >= nodeOrder.length || to >= nodeOrder.length) return
+        const next = [...nodeOrder]
+        const [moved] = next.splice(from, 1)
+        next.splice(to, 0, moved)
+        applyOrder(next)
+      }
+
+      const toggleNodeEnabled = (name) => {
+        const nextDisabled = new Set(disabledSet)
+        if (nextDisabled.has(name)) nextDisabled.delete(name)
+        else nextDisabled.add(name)
+        setDisabledSet(nextDisabled)
+        void persistConfig({ doctorEnabled, clashEnabled, selectedGroup, nodeOrder, disabledSet: nextDisabled })
+      }
+
+      const resetDefaultOrder = () => {
+        const original = (clash.nodes ?? []).map((n) => n.name)
+        applyOrder(original)
+      }
+
+      const handleTestAllNodes = async () => {
+        setTestingNodes(true)
+        setNotice('')
+        try {
+          const res = await doctorPost('/api/agy-doctor/clash/test', { group: selectedGroup })
+          if (res.ok && Array.isArray(res.results)) {
+            const next = { ...delayMap }
+            for (const item of res.results) next[item.node] = item
+            setDelayMap(next)
+          } else {
+            setNotice(res.error || '节点测速失败')
+          }
+        } finally {
+          setTestingNodes(false)
+        }
+      }
+
+      const handleSelectNode = async (nodeName) => {
+        setSwitchingNode(nodeName)
+        setNotice('')
+        try {
+          const res = await doctorPost('/api/agy-doctor/clash/select', { group: selectedGroup, node: nodeName })
+          if (res.ok) {
+            setNotice(`已切换至「${nodeName}」（清理 ${res.closedConnections ?? 0} 条旧 Google 连接）`)
+            await onReloadDoctor()
+          } else {
+            setNotice(res.error || '切换失败')
+          }
+        } finally {
+          setSwitchingNode('')
+        }
+      }
+
+      const handleRunDoctor = async (mode) => {
+        setRunningAction(mode)
+        setNotice('')
+        try {
+          const res = await doctorPost(mode === 'repair' ? '/api/agy-doctor/repair' : '/api/agy-doctor/check', {})
+          if (res && res.layers) {
+            setLiveReport(res)
+            await onReloadDoctor()
+          } else {
+            setNotice(res?.error || '诊断执行失败')
+          }
+        } finally {
+          setRunningAction('')
+        }
+      }
+
+      const copyLoginCmd = async (cmd) => {
+        try {
+          await navigator.clipboard.writeText(cmd)
+          setCopiedCmd(true)
+          window.setTimeout(() => setCopiedCmd(false), 1800)
+        } catch {}
+      }
+
+      let rankCounter = 0
+      const report = liveReport ?? doctorState?.lastReport ?? null
+      const history = Array.isArray(doctorState?.history) ? doctorState.history.slice(0, 5) : []
+
+      return h('div', null,
+        h(SectionTitle, {
+          action: h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            saveState === 'saving' && h('span', { style: { fontSize: '11px', opacity: 0.6 } }, '保存中…'),
+            saveState === 'saved' && h('span', { style: { fontSize: '11px', color: '#3fb950' } }, '已保存'),
+            saveState === 'error' && h('span', { style: { fontSize: '11px', color: '#f85149' } }, saveError || '保存失败'),
+            h('button', {
+              type: 'button',
+              disabled: runningAction !== '',
+              onClick: () => handleRunDoctor('check'),
+              style: btnStyle(runningAction !== ''),
+            }, runningAction === 'check' ? '诊断中…' : '立即诊断'),
+            h('button', {
+              type: 'button',
+              disabled: runningAction !== '',
+              onClick: () => handleRunDoctor('repair'),
+              style: btnStyle(runningAction !== ''),
+            }, runningAction === 'repair' ? '修复中…' : '诊断并修复')),
+        }, '自动查错与 Clash 节点优先级'),
+
+        /* Policy toggles */
+        h('div', { style: { ...card, display: 'grid', gap: '10px', marginBottom: '12px' } },
+          h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer', fontSize: '13px' } },
+            h('div', null,
+              h('div', { style: { fontWeight: 500 } }, '对话报错时自动排查与修复'),
+              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
+                '仅在实际对话发生连接/超时/认证异常后触发，不做后台定时轮询；登录失效时仅提示，不自动弹窗。')),
+            h('input', {
+              type: 'checkbox',
+              checked: doctorEnabled,
+              onChange: (e) => handleToggleDoctor(e.target.checked),
+              style: { width: '16px', height: '16px', cursor: 'pointer', flexShrink: 0 },
+            })),
+
+          h('div', { style: { height: '1px', background: 'rgba(128,128,128,0.14)' } }),
+
+          h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer', fontSize: '13px' } },
+            h('div', null,
+              h('div', { style: { fontWeight: 500 } }, '节点异常时按下方优先级依次切换 Clash 节点'),
+              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
+                '逐个验证 Google AI（cloudcode + oauth2）连通性，切换后自动清理旧连接并重试。')),
+            h('input', {
+              type: 'checkbox',
+              checked: clashEnabled,
+              disabled: !doctorEnabled,
+              onChange: (e) => handleToggleClash(e.target.checked),
+              style: { width: '16px', height: '16px', cursor: doctorEnabled ? 'pointer' : 'default', flexShrink: 0 },
+            }))),
+
+        /* Clash priority card */
+        h('div', { style: { ...card, marginBottom: '12px' } },
+          h('div', {
+            style: {
+              display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+              gap: '10px', flexWrap: 'wrap', marginBottom: '12px',
+            },
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+              h(StatusDot, { color: clash.available ? '#3fb950' : '#f85149' }),
+              h('span', { style: { fontSize: '13px', fontWeight: 600 } },
+                clash.available
+                  ? `Clash 节点优先级（mihomo ${clash.version || ''} · :${clash.mixedPort || '?'}）`
+                  : 'Clash 控制器未连接'),
+              clash.available && Array.isArray(clash.groups) && clash.groups.length > 0 && h('select', {
+                value: selectedGroup,
+                onChange: (e) => { void handleGroupChange(e.target.value) },
+                style: {
+                  fontSize: '12px', padding: '3px 8px', borderRadius: '6px',
+                  border: '1px solid rgba(128,128,128,0.3)', background: 'rgba(128,128,128,0.1)',
+                  color: 'inherit', cursor: 'pointer',
+                },
+              }, clash.groups.map((g) => h('option', { key: g.name, value: g.name, style: { color: '#111' } }, `${g.name} (${g.type})`)))),
+
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+              clash.available && h('button', {
+                type: 'button',
+                disabled: testingNodes,
+                onClick: handleTestAllNodes,
+                style: miniBtnStyle(testingNodes),
+              }, testingNodes ? '测速中…' : 'Google 测速'),
+              clash.available && h('button', {
+                type: 'button',
+                onClick: resetDefaultOrder,
+                style: miniBtnStyle(false),
+              }, '默认排序'),
+              h('button', {
+                type: 'button',
+                onClick: () => { void onReloadDoctor() },
+                style: miniBtnStyle(false),
+              }, '刷新节点'))),
+
+          !clash.available
+            ? h('div', { style: { fontSize: '12px', opacity: 0.65 } },
+              clash.error || '请确认 Clash Verge 正在运行（自动探测本机 Mihomo 管道或 HTTP 控制器）。')
+            : h('div', { style: { display: 'grid', gap: '6px' } },
+              nodeOrder.map((name, idx) => {
+                const meta = nodeMetaByName.get(name) ?? {}
+                const enabled = !disabledSet.has(name)
+                if (enabled) rankCounter += 1
+                const rank = enabled ? rankCounter : null
+                const isActive = clash.activeNode === name
+                const tested = delayMap[name]
+                const delayVal = tested ? tested.delayMs : (meta.delay || 0)
+                const delayOk = tested ? tested.ok : (meta.delay > 0 ? true : undefined)
+                const delayText = tested
+                  ? (tested.ok ? `${tested.delayMs}ms` : '不可达')
+                  : (meta.delay > 0 ? `${meta.delay}ms` : '—')
+                const delayTooltip = tested
+                  ? `cloudcode: ${tested.cloudcode?.ok ? tested.cloudcode.delayMs + 'ms' : tested.cloudcode?.error || '失败'} | oauth2: ${tested.oauth2?.ok ? tested.oauth2.delayMs + 'ms' : tested.oauth2?.error || '失败'}`
+                  : '点击上方「Google 测速」检测该节点对 Google AI 接口的延迟'
+
+                return h('div', {
+                  key: name,
+                  draggable: true,
+                  onDragStart: () => setDragIndex(idx),
+                  onDragOver: (e) => { e.preventDefault(); if (dragOverIndex !== idx) setDragOverIndex(idx) },
+                  onDragLeave: () => { if (dragOverIndex === idx) setDragOverIndex(null) },
+                  onDrop: (e) => {
+                    e.preventDefault()
+                    if (dragIndex !== null && dragIndex !== idx) moveItem(dragIndex, idx)
+                    setDragIndex(null)
+                    setDragOverIndex(null)
+                  },
+                  onDragEnd: () => { setDragIndex(null); setDragOverIndex(null) },
+                  style: {
+                    display: 'grid',
+                    gridTemplateColumns: '16px 28px 18px 1fr auto auto',
+                    alignItems: 'center',
+                    gap: '8px',
+                    padding: '7px 10px',
+                    borderRadius: '8px',
+                    border: dragOverIndex === idx
+                      ? '1px solid #3fb950'
+                      : isActive
+                        ? '1px solid rgba(63,185,80,0.45)'
+                        : '1px solid rgba(128,128,128,0.16)',
+                    background: isActive ? 'rgba(63,185,80,0.08)' : 'rgba(128,128,128,0.04)',
+                    opacity: enabled ? 1 : 0.48,
+                    cursor: 'grab',
+                    transition: 'border-color 120ms ease',
+                  },
+                },
+                  h('span', { title: '拖动调整优先级', style: { fontSize: '12px', opacity: 0.45, userSelect: 'none' } }, '⋮⋮'),
+                  h('span', {
+                    style: {
+                      fontSize: '11px', fontWeight: 600, fontVariantNumeric: 'tabular-nums',
+                      opacity: enabled ? 0.8 : 0.5, textAlign: 'center',
+                    },
+                  }, enabled ? `#${rank}` : '跳过'),
+                  h('input', {
+                    type: 'checkbox',
+                    checked: enabled,
+                    title: enabled ? '参与自动故障切换' : '已排除（不参与自动切换）',
+                    onChange: () => toggleNodeEnabled(name),
+                    style: { cursor: 'pointer', margin: 0 },
+                  }),
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' } },
+                    h('span', { style: { fontSize: '13px', fontWeight: isActive ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, name),
+                    isActive && h('span', {
+                      style: {
+                        fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
+                        background: 'rgba(63,185,80,0.2)', color: '#3fb950', fontWeight: 600,
+                      },
+                    }, '当前'),
+                    meta.type && h('span', {
+                      style: {
+                        fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
+                        background: 'rgba(128,128,128,0.16)', opacity: 0.72,
+                      },
+                    }, meta.type)),
+                  h('span', {
+                    title: delayTooltip,
+                    style: {
+                      fontSize: '11px', fontVariantNumeric: 'tabular-nums',
+                      color: delayColor(delayVal, delayOk), minWidth: '46px', textAlign: 'right',
+                    },
+                  }, delayText),
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
+                    h('button', { type: 'button', title: '上移', disabled: idx === 0, onClick: () => moveItem(idx, idx - 1), style: miniBtnStyle(idx === 0) }, '↑'),
+                    h('button', { type: 'button', title: '下移', disabled: idx === nodeOrder.length - 1, onClick: () => moveItem(idx, idx + 1), style: miniBtnStyle(idx === nodeOrder.length - 1) }, '↓'),
+                    h('button', { type: 'button', title: '置顶', disabled: idx === 0, onClick: () => moveItem(idx, 0), style: miniBtnStyle(idx === 0) }, '顶'),
+                    h('button', {
+                      type: 'button',
+                      disabled: isActive || switchingNode !== '',
+                      onClick: () => handleSelectNode(name),
+                      style: miniBtnStyle(isActive || switchingNode !== ''),
+                    }, switchingNode === name ? '…' : '切换')))
+              }),
+              h('div', { style: { fontSize: '11px', opacity: 0.52, marginTop: '4px' } },
+                '可拖动条目或点 ↑/↓/顶 调整重试顺序，取消勾选则跳过该节点（默认跳过 DIRECT）。')),
+
+          notice && h('div', { style: { fontSize: '12px', opacity: 0.8, marginTop: '10px' } }, notice)),
+
+        /* Layered diagnostic result card */
+        report && h('div', { style: { ...card, marginBottom: '12px' } },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', gap: '8px' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 600 } },
+              h(StatusDot, { color: report.ok ? '#3fb950' : '#f85149' }),
+              h('span', null, report.mode === 'repair' ? '最近一次自动修复结果' : '最近一次诊断结果')),
+            h('span', { style: { fontSize: '11px', opacity: 0.55 } }, shortTime(report.at))),
+
+          h('div', { style: { display: 'grid', gap: '6px' } },
+            ['l1_infra', 'l2_network', 'l3_auth', 'l4_process'].map((key) => {
+              const layer = report.layers?.[key]
+              if (!layer) return null
+              return h('div', {
+                key,
+                style: {
+                  display: 'grid', gridTemplateColumns: '10px 128px 1fr',
+                  gap: '10px', alignItems: 'baseline', fontSize: '12px',
+                },
+              },
+                h(StatusDot, { color: statusColor(layer.status), size: 7 }),
+                h('span', { style: { opacity: 0.72 } }, layer.label),
+                h('span', { style: { opacity: 0.9 } }, layer.detail || '—'))
+            })),
+
+          Array.isArray(report.warnings) && report.warnings.length > 0 && h('div', {
+            style: {
+              marginTop: '10px', padding: '8px 10px', borderRadius: '7px',
+              border: '1px solid rgba(210,153,34,0.4)', background: 'rgba(210,153,34,0.08)',
+              fontSize: '12px',
+            },
+          }, report.warnings.map((w, i) => h('div', { key: i }, `提示：${w}`))),
+
+          report.rootCause === 'auth_required' && h('div', {
+            style: {
+              marginTop: '10px', padding: '10px 12px', borderRadius: '8px',
+              border: '1px solid rgba(248,81,73,0.45)', background: 'rgba(248,81,73,0.08)',
+              fontSize: '12px', display: 'grid', gap: '8px',
+            },
+          },
+            h('div', { style: { fontWeight: 600, color: '#f85149' } }, 'agy 命令行登录状态已失效（需手动登录）'),
+            h('div', { style: { opacity: 0.85 } }, '当前代理与 Google 接口已确认连通。请在终端运行以下命令完成 Google 登录，登录后直接重试对话即可：'),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+              h('code', {
+                style: {
+                  padding: '4px 8px', borderRadius: '6px',
+                  background: 'rgba(128,128,128,0.18)', fontSize: '12px',
+                },
+              }, report.layers?.l3_auth?.loginCommand || 'agy login'),
+              h('button', {
+                type: 'button',
+                onClick: () => copyLoginCmd(report.layers?.l3_auth?.loginCommand || 'agy login'),
+                style: miniBtnStyle(false),
+              }, copiedCmd ? '已复制' : '复制命令')))),
+
+        /* Recent repair log */
+        history.length > 0 && h('div', { style: { ...card, marginBottom: '4px' } },
+          h('div', { style: { fontSize: '12px', fontWeight: 600, opacity: 0.78, marginBottom: '8px' } }, '最近排查记录'),
+          h('div', { style: { display: 'grid', gap: '6px' } },
+            history.map((item, i) => h('div', {
+              key: `${item.at}-${i}`,
+              style: {
+                display: 'grid', gridTemplateColumns: '64px 10px 1fr',
+                gap: '8px', alignItems: 'baseline', fontSize: '12px',
+                paddingTop: i === 0 ? 0 : '6px',
+                borderTop: i === 0 ? 'none' : '1px solid rgba(128,128,128,0.12)',
+              },
+            },
+              h('span', { style: { fontSize: '11px', opacity: 0.55, fontVariantNumeric: 'tabular-nums' } }, shortTime(item.at)),
+              h(StatusDot, { color: item.ok ? '#3fb950' : '#f85149', size: 7 }),
+              h('span', { style: { opacity: 0.88 } }, item.summary || item.rootCause))))))
+    }
+
     /* ---------------- settings panel ---------------- */
     function Panel() {
       const { state, error } = useSubscription()
       const [busy, setBusy] = React.useState(false)
+      const [doctorState, setDoctorState] = React.useState(null)
+
+      const loadDoctor = React.useCallback(async () => {
+        try {
+          const res = await doctorPost('/api/agy-doctor/status', {})
+          if (res?.ok) setDoctorState(res)
+        } catch {}
+      }, [])
+
+      React.useEffect(() => { void loadDoctor() }, [loadDoctor])
 
       if (state === null) return Skeleton()
       const data = state.data
 
       const manualRefresh = async () => {
         setBusy(true)
-        try { await refresh() } finally { setBusy(false) }
+        try {
+          await Promise.all([refresh(), loadDoctor()])
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const authInfo = doctorState?.lastReport?.auth
+      const runtime = doctorState?.runtime
+      const clash = doctorState?.clash
+      const isLocal = runtime?.mode === 'local'
+
+      let subtitle
+      if (!data.ok) {
+        subtitle = error ?? data.error ?? '读取失败'
+      } else if (data.account?.email) {
+        subtitle = data.account.email
+      } else if (authInfo?.status === 'signed_in') {
+        subtitle = authInfo.email ? `已登录（${authInfo.email}）` : '已登录'
+      } else if (authInfo?.status === 'logged_out') {
+        subtitle = 'agy 登录已失效，需重新授权'
+      } else if (isLocal) {
+        subtitle = `本机 agy 通道${runtime?.agentVersion ? ` (v${runtime.agentVersion})` : ''}`
+      } else {
+        subtitle = '通道已注册'
       }
 
       const header = h('div', {
@@ -217,75 +764,109 @@ window.__ModuleLoader__.load({
       },
         h('div', null,
           h('div', { style: { fontSize: '15px', fontWeight: 600 } }, data.ok ? 'Antigravity' : 'Antigravity（离线）'),
-          h('div', { style: { fontSize: '12px', opacity: 0.65, marginTop: '2px' } },
-            data.ok ? (data.account?.email ?? '已登录') : (error ?? data.error ?? '读取失败'))),
+          h('div', {
+            style: {
+              fontSize: '12px',
+              opacity: authInfo?.status === 'logged_out' ? 1 : 0.65,
+              color: authInfo?.status === 'logged_out' ? '#f85149' : 'inherit',
+              marginTop: '2px',
+            },
+          }, subtitle)),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '12px' } },
           h('span', { style: { fontSize: '11px', opacity: 0.55 } }, ago(state.at)),
           h('button', {
             type: 'button',
             onClick: manualRefresh,
             disabled: busy,
-            style: {
-              fontSize: '12px', padding: '5px 12px', borderRadius: '7px',
-              border: '1px solid rgba(128,128,128,0.3)', background: 'transparent',
-              color: 'inherit', cursor: busy ? 'default' : 'pointer', opacity: busy ? 0.5 : 0.85,
-            },
+            style: btnStyle(busy),
           }, busy ? '刷新中…' : '刷新')))
 
       if (!data.ok) {
         return h('div', { style: { maxWidth: '720px' } }, header,
           h('p', { style: { fontSize: '13px', opacity: 0.7, marginTop: '16px' } },
-            '暂时读不到订阅。桥接或隧道可能没起来，点刷新重试。'))
+            '暂时读不到订阅。桥接或隧道可能没起来，点刷新重试。'),
+          h(DoctorSection, { doctorState, onReloadDoctor: loadDoctor }))
       }
 
       const accounts = Array.isArray(data.accounts) && data.accounts.length > 0
         ? data.accounts
         : [{ name: 'Antigravity', ok: data.ok, error: data.error, gemini: data.gemini, account: data.account }]
 
-      return h('div', { style: { maxWidth: '720px', color: 'inherit' } },
+      const displayModels = Array.isArray(data.models) && data.models.length > 0
+        ? data.models
+        : (Array.isArray(doctorState?.models) ? doctorState.models : [])
+
+      return h('div', { style: { maxWidth: '720px' } },
         header,
 
+        h(DoctorSection, { doctorState, onReloadDoctor: loadDoctor }),
+
         h(SectionTitle, null, '额度'),
-        ...accounts.map((account) => h('div', { key: account.id ?? account.name, style: { marginBottom: '14px' } },
-          h('div', { style: { fontSize: '13px', fontWeight: 500, marginBottom: '8px' } },
-            account.name ?? 'Antigravity',
-            account.account?.email ? h('span', { style: { fontWeight: 400, opacity: 0.6, marginLeft: '8px' } }, account.account.email) : null),
-          account.ok === false
-            ? h('div', { style: { ...card, fontSize: '12px', opacity: 0.7 } }, account.error ?? '读取失败')
-            : h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' } },
-              h(QuotaCard, { title: '5 小时窗口', window: account.gemini?.fiveHour ?? null }),
-              h(QuotaCard, { title: '每周窗口', window: account.gemini?.weekly ?? null })))),
+        h('div', { style: { display: 'grid', gap: '16px' } },
+          accounts.map((account) => h('div', { key: account.id ?? account.provider ?? account.name },
+            h('div', {
+              style: {
+                display: 'flex', justifyContent: 'space-between', alignItems: 'baseline',
+                gap: '12px', marginBottom: '8px',
+              },
+            },
+              h('span', { style: { fontSize: '13px', fontWeight: 600 } }, account.name ?? 'Antigravity'),
+              h('span', { style: { fontSize: '11px', opacity: 0.55 } },
+                account.ok ? (account.account?.email ?? '') : (account.error ?? '读取失败'))),
+            account.ok
+              ? h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' } },
+                h(WindowCard, { title: '5 小时窗口', bucket: account.gemini?.fiveHour }),
+                h(WindowCard, { title: '每周窗口', bucket: account.gemini?.weekly }))
+              : h('div', { style: { ...card, fontSize: '12px', opacity: 0.65 } },
+                account.error ?? '这条线路还没有额度数据')))),
 
         h(SectionTitle, null, '模型'),
-        h('div', { style: { display: 'grid', gap: '8px' } },
-          (data.models ?? []).map((model) => h('div', {
-            key: model.id,
-            style: { ...card, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' },
-          },
-            h('div', null,
-              h('div', { style: { fontSize: '13px', fontWeight: 500 } }, model.name ?? model.id),
-              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } }, model.id)),
-            h('div', { style: { display: 'flex', gap: '4px' } },
-              (model.efforts ?? []).length > 0
-                ? model.efforts.map((effort) => h('span', {
+        displayModels.length > 0
+          ? h('div', { style: { display: 'grid', gap: '8px' } },
+            displayModels.map((model) => h('div', {
+              key: `${model.provider ?? ''}-${model.id}`,
+              style: {
+                ...card,
+                display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                gap: '12px', flexWrap: 'wrap', padding: '10px 14px',
+              },
+            },
+              h('div', null,
+                h('div', { style: { fontSize: '13px', fontWeight: 500 } }, model.name),
+                h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } }, model.id)),
+              h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                (model.efforts ?? []).length > 0
+                  ? model.efforts.map((effort) => h('span', {
                     key: effort,
                     style: {
                       fontSize: '11px', padding: '2px 8px', borderRadius: '999px',
                       background: 'rgba(128,128,128,0.16)', opacity: 0.8,
                     },
                   }, effort))
-                : h('span', { style: { fontSize: '11px', opacity: 0.4 } }, '无档位'))))),
+                  : h('span', { style: { fontSize: '11px', opacity: 0.4 } }, '无档位')))))
+          : h('div', { style: { ...card, fontSize: '12px', opacity: 0.6 } }, '未配置模型列表'),
 
         h(SectionTitle, null, '连接'),
-        h('div', { style: card },
-          h(Line, { label: '通路' }, 'SSH 上的官方 agy acp'),
-          h(Line, { label: '工具' }, '经反向隧道回到运行 DSH 的这台机器上执行'),
-          h(Line, { label: '凭证' }, '登录态只留在远端的官方进程里'),
-          h(Line, { label: '认证' }, '由本机 SSH 配置决定，不写进插件'),
-          h(Line, { label: '数据' }, '提示词不记录；每个会话使用独立 bearer')),
+        isLocal
+          ? h('div', { style: card },
+            h(Line, { label: '通路' }, `本机官方 agy acp${runtime?.agentVersion ? ` (v${runtime.agentVersion})` : ''}`),
+            h(Line, { label: '工具' }, `本机回环 MCP 桥（127.0.0.1:${runtime?.mcpPort || '-'}）`),
+            h(Line, { label: '代理' }, clash?.available
+              ? `Clash Verge · 组 ${clash.group} · 当前 ${clash.activeNode || '-'}（端口 ${clash.mixedPort || '-'}）`
+              : '未检测到 Clash 控制器（使用环境变量代理）'),
+            h(Line, { label: '凭证' }, '登录态保留在本机官方 agy CLI 中，不写进插件'),
+            h(Line, { label: '数据' }, '提示词不记录；每个会话使用独立 bearer'))
+          : h('div', { style: card },
+            h(Line, { label: '通路' }, 'SSH 上的官方 agy acp'),
+            h(Line, { label: '工具' }, '经反向隧道回到运行 DSH 的这台机器上执行'),
+            h(Line, { label: '凭证' }, '登录态只留在远端的官方进程里'),
+            h(Line, { label: '认证' }, '由本机 SSH 配置决定，不写进插件'),
+            h(Line, { label: '数据' }, '提示词不记录；每个会话使用独立 bearer')),
 
         h('div', { style: { fontSize: '11px', opacity: 0.45, marginTop: '14px' } },
-          '数据来自服务器上 Antigravity CLI 自己的 /usage 与 models 命令。'),
+          isLocal
+            ? '节点优先级保存在 ~/.dsh/antigravity-acp.local.json；故障诊断仅在对话报错或手动点击时执行。'
+            : '数据来自服务器上 Antigravity CLI 自己的 /usage 与 models 命令。'),
       )
     }
 

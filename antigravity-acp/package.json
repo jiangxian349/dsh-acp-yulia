@@ -23,6 +23,9 @@
     "quota.js",
     "deployment.js",
     "client.js",
+    "doctor/index.js",
+    "doctor/clash.js",
+    "doctor/auth.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -42,7 +45,7 @@
     }
   },
   "scripts": {
-    "test": "node test/adapter.test.mjs && node test/capacity.test.mjs && node test/recovery.test.mjs && node test/model-switch.test.mjs && node test/turn-fence.test.mjs && node test/features.test.mjs && node test/file-attachment.test.mjs && node test/context-window.test.mjs && node test/front-stale.test.mjs && node test/session-lost-wording.test.mjs && node test/session-lost.test.mjs && node test/session-lost-budget.test.mjs && node test/prompt-shape.test.mjs",
+    "test": "node test/adapter.test.mjs && node test/capacity.test.mjs && node test/recovery.test.mjs && node test/model-switch.test.mjs && node test/turn-fence.test.mjs && node test/features.test.mjs && node test/file-attachment.test.mjs && node test/context-window.test.mjs && node test/front-stale.test.mjs && node test/session-lost-wording.test.mjs && node test/session-lost.test.mjs && node test/session-lost-budget.test.mjs && node test/prompt-shape.test.mjs && node test/doctor.test.mjs",
     "test:real": "node test/real-host.mjs",
     "test:real:soak": "node test/real-soak.mjs"
   }
