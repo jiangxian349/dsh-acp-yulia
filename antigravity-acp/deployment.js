@@ -188,12 +188,25 @@ function normalizeStringList(list) {
   return out
 }
 
+export const DEFAULT_STALL_TIMEOUT_SEC = 45
+export const MIN_STALL_TIMEOUT_SEC = 10
+export const MAX_STALL_TIMEOUT_SEC = 600
+
+export function normalizeStallTimeoutSec(raw) {
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_STALL_TIMEOUT_SEC
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return DEFAULT_STALL_TIMEOUT_SEC
+  if (n <= 0) return 0
+  return Math.max(MIN_STALL_TIMEOUT_SEC, Math.min(MAX_STALL_TIMEOUT_SEC, Math.round(n)))
+}
+
 export function normalizeDoctorConfig(raw) {
   const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const rawClash = source.clash !== null && typeof source.clash === 'object' && !Array.isArray(source.clash) ? source.clash : {}
   const disabledRaw = rawClash.disabledNodes !== undefined ? rawClash.disabledNodes : ['DIRECT', 'REJECT']
   return {
     enabled: source.enabled !== false,
+    stallTimeoutSec: normalizeStallTimeoutSec(source.stallTimeoutSec),
     proxyUrl: String(source.proxyUrl || '').trim(),
     clash: {
       enabled: rawClash.enabled !== false,
@@ -286,6 +299,7 @@ export function saveDoctorConfig(patch) {
   const current = doctorConfig()
   const nextRaw = {
     enabled: patch?.enabled !== undefined ? Boolean(patch.enabled) : current.enabled,
+    stallTimeoutSec: patch?.stallTimeoutSec !== undefined ? patch.stallTimeoutSec : current.stallTimeoutSec,
     proxyUrl: patch?.proxyUrl !== undefined ? String(patch.proxyUrl || '').trim() : current.proxyUrl,
     clash: {
       ...current.clash,

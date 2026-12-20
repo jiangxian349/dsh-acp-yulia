@@ -33,6 +33,8 @@ const QUARANTINE_TTL_MS = 5 * 60_000
 const SWITCH_WINDOW_MS = 2 * 60_000
 const MAX_SWITCHES_PER_WINDOW = 3
 const UNRECOVERABLE_COOLDOWN_MS = 10_000
+const STALL_NODE_MEMORY_MS = 3 * 60_000
+const SLOW_STALL_PROBE_MS = 3_000
 const MAX_HISTORY = 20
 
 /** Decide whether a turn error warrants running the auto-diagnosis/repair pipeline. */
@@ -51,24 +53,45 @@ export function classifyRepairableError(error) {
   if (FRONT_STALE_PATTERN.test(message)) {
     return { repairable: false, category: 'front_stale', message }
   }
-  if (rpcCode === -32602 || text.includes('invalid params')) {
+  if (rpcCode === -32602 || /invalid params|invalid_argument|\b400\b|bad request/i.test(message)) {
     return { repairable: false, category: 'invalid_params', message }
   }
-  if (text.includes('resource_exhausted') || text.includes('quota') || text.includes('too many concurrent antigravity sessions')) {
+  if (/resource_exhausted|quota|rate[\s_-]?limit|too many requests|\b429\b|model_capacity_exhausted|too many concurrent antigravity sessions/i.test(message)) {
     return { repairable: false, category: 'quota', message }
+  }
+  if (/context[_\s-]?length|context[_\s-]?window|maximum context|too many tokens|prompt is too long|payload too large|\b413\b/i.test(message)) {
+    return { repairable: false, category: 'context_window', message }
+  }
+  if (/content_filter|prohibited_content|safety\s*(?:filter|block|policy)|policy violation/i.test(message)) {
+    return { repairable: false, category: 'content_refused', message }
+  }
+  if (/unknown model|model not found|not found for api version/i.test(message)) {
+    return { repairable: false, category: 'unknown_model', message }
   }
 
   // Repairable / diagnosable failure buckets:
-  if (rpcCode === -32000 || /authentication required|unauthorized|\b401\b|invalid_grant|not signed in/i.test(message)) {
+  if (rpcCode === -32000 || /authentication required|unauthenticated|unauthorized|\b401\b|invalid_grant|not signed in|not logged in|token expired/i.test(message)) {
     return { repairable: true, category: 'auth', message }
   }
-  if (/timed? ?out|timeout|no activity for|context deadline/i.test(message)) {
-    return { repairable: true, category: 'timeout', message }
+  if (/\b403\b|permission_denied|forbidden|unsupported region|location is not supported|not available in your country/i.test(message)) {
+    return { repairable: true, category: 'region_blocked', message }
   }
-  if (/exited|epipe|econnreset|econnrefused|ehostunreach|enetunreach|socket|ssh|eof|fetch failed|proxyconnect|tls|handshake|\b502\b|\b503\b|\b504\b|acp process|reverse tunnel|cannot reach/i.test(message)) {
+  if (Boolean(error?.stall) || /timed? ?out|timeout|no activity for|first-response stall|context deadline|deadline[_\s-]?exceeded|\b408\b|\b504\b/i.test(message)) {
+    return {
+      repairable: true,
+      category: 'timeout',
+      stall: Boolean(error?.stall || /first-response stall|no activity for/i.test(message)),
+      message,
+    }
+  }
+  if (/exited|epipe|broken pipe|econnreset|econnrefused|ehostunreach|enetunreach|enotfound|eai_again|no such host|socket|ssh|eof|fetch failed|proxyconnect|socks|proxy|tls|handshake|cert_|certificate|err_ssl|eproto|connection closed|connection reset|stream closed|stream terminated|unexpected end|write after end|\b502\b|\b503\b|bad gateway|service unavailable|acp process|reverse tunnel|cannot reach|network/i.test(message)) {
     return { repairable: true, category: 'transport', message }
   }
-  return { repairable: false, category: 'other', message }
+  if (rpcCode === -32603 || /\b500\b|\binternal\b|\bunavailable\b|internal error|internal server error|upstream|rpc error/i.test(message)) {
+    return { repairable: true, category: 'upstream', message }
+  }
+  // Any remaining unexpected turn failure still gets one diagnostic pass so hidden proxy/auth/process issues are caught immediately.
+  return { repairable: true, category: 'unknown', message }
 }
 
 function log(ctx, message) {
@@ -105,6 +128,8 @@ export class Doctor {
     /** timestamps of recent automatic Clash node switches */
     this.switchTimestamps = []
     this.lastUnrecoverable = null
+    /** tracks recent stall repair on the same Clash node to trigger proactive failover on repeat stalls */
+    this.lastStallOnNode = null
   }
 
   getConfig() {
@@ -392,6 +417,23 @@ export class Doctor {
   }
 
   /**
+   * Fast synchronous pre-check used by Runtime.stream() to decide whether to display
+   * a live auto-diagnosis status notice before invoking onTurnFailure().
+   */
+  willHandleTurnFailure(error, runtime = null) {
+    if (process.env.DSH_AGY_DOCTOR === '0') return false
+    const cfg = this.getConfig()
+    if (!cfg.enabled) return false
+    const rt = this.primaryRuntime(runtime)
+    const snap = rt?.statusSnapshot?.() ?? {}
+    const hasInjectedDeps = Object.keys(this.deps).some((k) => k !== 'proxyManager')
+    if (!hasInjectedDeps && process.env.DSH_AGY_DOCTOR !== '1' && isMockAcpCommand(snap.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND)) {
+      return false
+    }
+    return classifyRepairableError(error).repairable
+  }
+
+  /**
    * Called automatically ONLY when a real chat turn fails in Runtime.stream().
    * Deduplicates concurrent failures via single-flight and respects cooldowns.
    */
@@ -411,7 +453,7 @@ export class Doctor {
     if (!classified.repairable) return null
 
     const now = Date.now()
-    if (this.lastUnrecoverable && now - this.lastUnrecoverable.at < UNRECOVERABLE_COOLDOWN_MS) {
+    if (this.lastUnrecoverable && this.lastUnrecoverable.category === classified.category && now - this.lastUnrecoverable.at < UNRECOVERABLE_COOLDOWN_MS) {
       return { ...this.lastUnrecoverable.report, cached: true }
     }
 
@@ -474,9 +516,69 @@ export class Doctor {
     }
 
     // ==================== L1: Local Infra (MCP Bridge + Clash / Proxy Port) ====================
-    const clash = await this.#readActiveClash(cfg)
+    let clash = await this.#readActiveClash(cfg)
     const pCfg = this.getProxyConfig()
-    const resolvedPm = this.proxyManager ? await this.proxyManager.resolveUpstream({ bypassCache: true }) : null
+    let resolvedPm = this.proxyManager ? await this.proxyManager.resolveUpstream({ bypassCache: true }) : null
+    const buildProxyFromResolved = (pm) => ({
+      url: pm.upstreamUrl || '',
+      maskedUrl: pm.maskedUrl || '',
+      host: pm.host || '127.0.0.1',
+      port: pm.port || 0,
+      protocol: pm.mode === 'socks5' ? 'socks5' : (pm.mode === 'https' ? 'https' : 'http'),
+      source: pm.source || pCfg.mode,
+      tunDirect: Boolean(pm.tunDirect) || pm.mode === 'direct',
+      directMode: pCfg.mode === 'direct',
+      error: pm.error || '',
+      warnings: [
+        ...(Array.isArray(pm.warnings) ? pm.warnings : []),
+        ...(pm.warning ? [pm.warning] : []),
+      ],
+    })
+    let proxy = resolvedPm
+      ? buildProxyFromResolved(resolvedPm)
+      : await findProxy({
+        clashState: clash,
+        route: rt?.route ?? fallbackRoute,
+        doctorCfg: cfg,
+        acpCommand,
+        probeFallbackPorts: !Object.keys(this.deps).some((k) => k !== 'proxyManager') && !isMockAcpCommand(acpCommand),
+      })
+    let proxyUrl = proxy.url
+    let proxyHost = proxy.host || '127.0.0.1'
+    let proxyPort = proxy.port
+
+    const checkL1Port = async () => {
+      if (proxy.error) return { ok: false, error: proxy.error }
+      if (proxy.tunDirect) return { ok: true, tunDirect: true }
+      if (pCfg.mode === 'custom' && proxyUrl) {
+        const proto = await probeProxyProtocol(proxyUrl, { timeoutMs: 3000 })
+        return proto.ok ? { ok: true, protocol: proto.protocol } : { ok: false, error: proto.error, mismatch: proto.mismatch }
+      }
+      if (proxyPort > 0) return checkPort(proxyPort, proxyHost)
+      return { ok: false, error: '未检测到本地代理端口' }
+    }
+
+    let portStatus = await checkL1Port()
+    // If the isolated Mihomo sidecar died or stopped listening, attempt one clean rebuild during repair.
+    if (repair && isLocalMode && pCfg.mode === 'clash_isolated' && !portStatus.ok && this.proxyManager && typeof this.proxyManager.syncIsolatedNodes === 'function') {
+      const synced = await this.proxyManager.syncIsolatedNodes({ force: true }).catch(() => ({ ok: false }))
+      if (synced?.ok) {
+        clash = await this.#readActiveClash(cfg)
+        resolvedPm = await this.proxyManager.resolveUpstream({ bypassCache: true })
+        if (resolvedPm) {
+          proxy = buildProxyFromResolved(resolvedPm)
+          proxyUrl = proxy.url
+          proxyHost = proxy.host || '127.0.0.1'
+          proxyPort = proxy.port
+        }
+        portStatus = await checkL1Port()
+        if (portStatus.ok) {
+          report.repaired = true
+          report.actions.push('已自动重启并恢复插件独享代理内核')
+        }
+      }
+    }
+
     report.clash = {
       available: clash.available,
       isolated: Boolean(clash.isolated),
@@ -487,47 +589,9 @@ export class Doctor {
       error: clash.error,
     }
 
-    const proxy = resolvedPm
-      ? {
-        url: resolvedPm.upstreamUrl || '',
-        maskedUrl: resolvedPm.maskedUrl || '',
-        host: resolvedPm.host || '127.0.0.1',
-        port: resolvedPm.port || 0,
-        protocol: resolvedPm.mode === 'socks5' ? 'socks5' : (resolvedPm.mode === 'https' ? 'https' : 'http'),
-        source: resolvedPm.source || pCfg.mode,
-        tunDirect: Boolean(resolvedPm.tunDirect) || resolvedPm.mode === 'direct',
-        directMode: pCfg.mode === 'direct',
-        error: resolvedPm.error || '',
-        warnings: [
-          ...(Array.isArray(resolvedPm.warnings) ? resolvedPm.warnings : []),
-          ...(resolvedPm.warning ? [resolvedPm.warning] : []),
-        ],
-      }
-      : await findProxy({
-        clashState: clash,
-        route: rt?.route ?? fallbackRoute,
-        doctorCfg: cfg,
-        acpCommand,
-        probeFallbackPorts: !Object.keys(this.deps).some((k) => k !== 'proxyManager') && !isMockAcpCommand(acpCommand),
-      })
-    const proxyUrl = proxy.url
-    const proxyHost = proxy.host || '127.0.0.1'
-    const proxyPort = proxy.port
     const proxySourceLabel = PROXY_SOURCE_LABELS[proxy.source] ?? proxy.source
     for (const w of proxy.warnings ?? []) report.warnings.push(w)
     report.proxy = { url: proxy.maskedUrl ?? maskProxyUrl(proxyUrl), host: proxyHost, port: proxyPort, source: proxy.source, tunDirect: proxy.tunDirect }
-
-    let portStatus = { ok: false, error: '未检测到本地代理端口' }
-    if (proxy.error) {
-      portStatus = { ok: false, error: proxy.error }
-    } else if (proxy.tunDirect) {
-      portStatus = { ok: true, tunDirect: true }
-    } else if (pCfg.mode === 'custom' && proxyUrl) {
-      const proto = await probeProxyProtocol(proxyUrl, { timeoutMs: 3000 })
-      portStatus = proto.ok ? { ok: true, protocol: proto.protocol } : { ok: false, error: proto.error, mismatch: proto.mismatch }
-    } else if (proxyPort > 0) {
-      portStatus = await checkPort(proxyPort, proxyHost)
-    }
 
     const mcpOk = !rt || (typeof snap.mcpPort === 'number' && snap.mcpPort > 0)
     if (isLocalMode) {
@@ -577,6 +641,7 @@ export class Doctor {
     let networkOk = !isLocalMode
     let switchedNode = null
     let failoverTried = false
+    let pendingRepeatStallNode = ''
 
     const attemptClashFailover = async (reasonLabel) => {
       if (failoverTried) return null
@@ -642,6 +707,18 @@ export class Doctor {
           }
         }
       }
+      if (!networkOk && triggerCategory === 'region_blocked' && repair && pCfg.mode !== 'custom' && pCfg.mode !== 'direct' && clash.available && cfg.clash.enabled) {
+        const failover = await attemptClashFailover(`当前节点「${clash.activeNode || '未知'}」触发 403/地区受限`)
+        if (failover?.switched) {
+          networkOk = true
+          this.lastStallOnNode = null
+          report.layers.l2_network = {
+            status: 'ok',
+            label: 'Google AI 接口连通性',
+            detail: `因 403/地区受限已从「${failover.from}」切换至「${failover.to}」（${failover.delayMs}ms），Google 接口已连通`,
+          }
+        }
+      }
       if (!networkOk) {
         const probe = proxy.tunDirect
           ? await probeDirect()
@@ -653,11 +730,36 @@ export class Doctor {
           if (activeIsDisabled && !repair) {
             report.warnings.push(`当前 Clash 节点「${clash.activeNode}」位于已屏蔽列表，建议点击「诊断并修复」切回优先级节点`)
           }
-          report.layers.l2_network = {
-            status: 'ok',
-            label: 'Google AI 接口连通性',
-            detail: `cloudcode ${probe.cloudcode.elapsedMs}ms / oauth2 ${probe.oauth2.elapsedMs}ms（当前节点：${clash.activeNode || '代理直连'}）`,
+          const maxProbeMs = Math.max(Number(probe.cloudcode?.elapsedMs ?? 0), Number(probe.oauth2?.elapsedMs ?? 0))
+          const repeatStall = Boolean(
+            triggerCategory === 'timeout'
+            && clash.activeNode
+            && this.lastStallOnNode?.node === clash.activeNode
+            && (Date.now() - this.lastStallOnNode.at) < STALL_NODE_MEMORY_MS,
+          )
+          let stallFailover = null
+          if (repair && triggerCategory === 'timeout' && pCfg.mode !== 'custom' && pCfg.mode !== 'direct' && clash.available && cfg.clash.enabled && clash.activeNode) {
+            if (maxProbeMs >= SLOW_STALL_PROBE_MS) {
+              stallFailover = await attemptClashFailover(`当前节点延迟过高（${maxProbeMs}ms）`)
+              if (stallFailover?.switched) this.lastStallOnNode = null
+            } else if (repeatStall) {
+              // Defer repeat-stall failover until after L3 confirms agy login is valid, so real logouts never trigger pointless node switches.
+              pendingRepeatStallNode = clash.activeNode
+            } else {
+              this.lastStallOnNode = { node: clash.activeNode, at: Date.now() }
+            }
           }
+          report.layers.l2_network = stallFailover?.switched
+            ? {
+              status: 'ok',
+              label: 'Google AI 接口连通性',
+              detail: `检测到持续卡死/高延迟，已从「${stallFailover.from}」切换至「${stallFailover.to}」（${stallFailover.delayMs}ms）`,
+            }
+            : {
+              status: 'ok',
+              label: 'Google AI 接口连通性',
+              detail: `cloudcode ${probe.cloudcode.elapsedMs}ms / oauth2 ${probe.oauth2.elapsedMs}ms（当前节点：${clash.activeNode || '代理直连'}）`,
+            }
         } else {
           const failover = await attemptClashFailover(probe.error || 'Google 接口不可达')
         if (failover?.switched) {
@@ -682,7 +784,7 @@ export class Doctor {
           report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || '版本未知'})` : '未启动或已退出' }
           report.summary = report.layers.l2_network.detail
           report.userHint = `【自动诊断】${report.layers.l2_network.detail}。请检查本机网络或在「设置 → Antigravity 订阅」中调整 Clash 节点优先级。`
-          this.lastUnrecoverable = { at: Date.now(), report }
+          this.lastUnrecoverable = { at: Date.now(), category: triggerCategory, report }
           this.#finalize(report)
           return report
         }
@@ -727,6 +829,17 @@ export class Doctor {
         if (triggerCategory === 'auth') {
           report.actions.push('agy 登录态实际有效，本次认证报错属于网络/进程波动导致的假掉线')
         }
+        if (pendingRepeatStallNode && repair && !failoverTried) {
+          const stallFailover = await attemptClashFailover(`节点「${pendingRepeatStallNode}」连续无响应卡死`)
+          if (stallFailover?.switched) {
+            this.lastStallOnNode = null
+            report.layers.l2_network = {
+              status: 'ok',
+              label: 'Google AI 接口连通性',
+              detail: `检测到节点连续无响应卡死，已从「${stallFailover.from}」切换至「${stallFailover.to}」（${stallFailover.delayMs}ms）`,
+            }
+          }
+        }
       } else if (auth.status === 'logged_out') {
         authOk = false
         const baseLoginCmd = auth.loginCommand || 'agy login'
@@ -743,7 +856,7 @@ export class Doctor {
         report.summary = 'agy 命令行登录状态已失效'
         report.userHint = `【自动诊断】当前代理与 Google 接口正常，但检测到 agy 命令行登录状态已失效。请在终端运行 \`${loginCmd}\` 完成重新登录后再重试对话。`
         report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || '版本未知'})` : '未启动或已退出' }
-        this.lastUnrecoverable = { at: Date.now(), report }
+        this.lastUnrecoverable = { at: Date.now(), category: triggerCategory, report }
         this.#finalize(report)
         return report
       } else if (auth.status === 'network_error') {
@@ -779,9 +892,25 @@ export class Doctor {
         || triggerCategory === 'transport'
         || triggerCategory === 'timeout'
         || triggerCategory === 'auth'
+        || triggerCategory === 'region_blocked'
+        || triggerCategory === 'upstream'
+        || (triggerCategory === 'unknown' && (snap.streamingConversations ?? 0) <= 1)
         || (switchedNode !== null && (snap.streamingConversations ?? 0) <= 1)
       ),
     )
+
+    // Flush any half-open local gateway tunnels and stale Google sockets in Clash before restarting ACP.
+    if (repair && (shouldRestartFront || triggerCategory === 'timeout' || triggerCategory === 'transport' || triggerCategory === 'upstream')) {
+      this.proxyManager?.gateway?.resetActiveTunnels?.(`doctor-repair:${triggerCategory || 'manual'}`)
+      if (!switchedNode && isLocalMode && clash.available && clash.controller && (clash.controller.transport || this.deps.closeGoogleConnections)) {
+        const runClose = this.deps.closeGoogleConnections ?? closeGoogleConnections
+        const closed = await runClose(clash.controller, { oldNode: clash.activeNode || '' }).catch(() => ({ closedCount: 0 }))
+        if ((closed?.closedCount ?? 0) > 0) {
+          report.repaired = true
+          report.actions.push(`已清理 ${closed.closedCount} 条卡死的旧 Google 连接`)
+        }
+      }
+    }
 
     if (shouldRestartFront) {
       try {

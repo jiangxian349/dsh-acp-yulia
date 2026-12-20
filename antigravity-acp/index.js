@@ -22,7 +22,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { deployment, doctorConfig, proxyConfig, requireSsh, routes, toolsConfig } from './deployment.js'
+import { DEFAULT_STALL_TIMEOUT_SEC, deployment, doctorConfig, proxyConfig, requireSsh, routes, toolsConfig } from './deployment.js'
 import { getClashState } from './doctor/clash.js'
 import { buildLocalAgySpawnSpec, discoverActiveProxy, isLocalRoute, isMockAcpCommand, resolveAgyBinary } from './doctor/env.js'
 import { applyDoctor, Doctor } from './doctor/index.js'
@@ -102,6 +102,19 @@ const EMPTY_INPUT_CONTINUATION = 'Continue the task from the latest tool results
 const CALL_TOOL = 'dsh_call_tool'
 /** Set to 0 to simulate an upstream that stopped honouring the undocumented `_meta`. */
 const META_SYSTEM_PROMPT = process.env.DSH_AGY_META_SYSTEM_PROMPT !== '0'
+/**
+ * Experimental rollback (2026-12-21): deliver the main DSH system prompt through
+ * the legacy `_meta.antigravity.systemPrompt.append` path again, as v5.5.18 did.
+ * Create `<cache>/main-prompt-meta` or set DSH_AGY_MAIN_PROMPT_DELIVERY=meta to
+ * enable; remove the marker or set the env to `inband` to return to the v5.9.0
+ * in-band path. Kept opt-in so the default stays unchanged during the experiment.
+ */
+const MAIN_PROMPT_META_MARKER = join(homedir(), '.dsh', 'cache', 'antigravity-acp', 'main-prompt-meta')
+/** Evaluated per handshake so toggling the marker takes effect without another module reload. */
+function mainPromptViaMeta() {
+  const delivery = String(process.env.DSH_AGY_MAIN_PROMPT_DELIVERY || (existsSync(MAIN_PROMPT_META_MARKER) ? 'meta' : 'inband')).trim().toLowerCase()
+  return META_SYSTEM_PROMPT && delivery === 'meta'
+}
 /** Warm the ACP front at load so the first real turn does not pay process startup. */
 const WARMUP = process.env.DSH_AGY_WARMUP !== '0'
 /** Dynamically discover upstream models & per-model thinking efforts from agy (0 = pin static config). */
@@ -132,9 +145,13 @@ const PROMPT_TIMEOUT_MS = Number(process.env.DSH_AGY_PROMPT_TIMEOUT_MS ?? 0)
  * The watchdog resets on every inbound update instead, with a much longer budget
  * while a parked tool call is outstanding (the agent is waiting on us, not lost).
  */
-const IDLE_TIMEOUT_MS = Number(process.env.DSH_AGY_IDLE_TIMEOUT_MS ?? 600_000)
+const IDLE_TIMEOUT_MS = Number(process.env.DSH_AGY_IDLE_TIMEOUT_MS ?? 180_000)
 const WORK_IDLE_TIMEOUT_MS = Number(process.env.DSH_AGY_WORK_IDLE_TIMEOUT_MS ?? 3_600_000)
 const WATCHDOG_TICK_MS = Number(process.env.DSH_AGY_WATCHDOG_TICK_MS ?? 2_000)
+const INIT_TIMEOUT_MS = Number(process.env.DSH_AGY_INIT_TIMEOUT_MS ?? 25_000)
+const SESSION_NEW_TIMEOUT_MS = Number(process.env.DSH_AGY_SESSION_NEW_TIMEOUT_MS ?? 30_000)
+const SESSION_RESUME_TIMEOUT_MS = Number(process.env.DSH_AGY_SESSION_RESUME_TIMEOUT_MS ?? 30_000)
+const CONFIG_TIMEOUT_MS = Number(process.env.DSH_AGY_CONFIG_TIMEOUT_MS ?? 25_000)
 /** Close an ACP session that has been idle this long, freeing the remote process. */
 const IDLE_MS = Number(process.env.DSH_AGY_IDLE_MS ?? 120_000)
 /**
@@ -582,7 +599,7 @@ class Link {
       protocolVersion: 1,
       clientCapabilities: {},
       clientInfo: { name: CLIENT_NAME, version: '4.0.0' },
-    }, 30_000)
+    }, INIT_TIMEOUT_MS)
     const info = init?.agentInfo
     this.agentVersion = info?.version
     log(this.ctx, `ACP ready: ${info?.name ?? 'unknown'} ${info?.version ?? ''} (sessions: ${this.listeners.size})`)
@@ -764,6 +781,10 @@ class Conversation {
     /** messageIds of finished turns: a chunk still carrying one is a straggler. */
     this.retiredMessageIds = new Set()
     this.watchdog = undefined
+    /** True once the model emits actual turn activity (thought/text/tool) for the active prompt/step. */
+    this.receivedActivity = false
+    /** First-response silence budget (ms) before automatically triggering diagnosis & repair; 0 disables. */
+    this.stallTimeoutMs = DEFAULT_STALL_TIMEOUT_SEC * 1000
     /** Epoch of the front process this session is bound to. */
     this.linkEpoch = undefined
     this.openCalls = new Map()
@@ -937,7 +958,10 @@ class Conversation {
   }
 
   onUpdate(update) {
-    this.lastUpdateAt = Date.now()
+    const kind0 = update?.sessionUpdate
+    if (kind0 !== 'config_option_update') {
+      this.lastUpdateAt = Date.now()
+    }
     // agy reports live context occupancy as `usage_update {used, size, _meta.antigravity.turnUsage}`.
     // Track single-step `used` and cumulative `turnUsage` so multi-step tool turns emit
     // per-step deltas instead of feeding the cumulative multi-call total into DSH's context meter.
@@ -1008,6 +1032,7 @@ class Conversation {
     const kind = update.sessionUpdate
     const content = update.content
     if (kind === 'tool_call' || kind === 'tool_call_update') {
+      this.receivedActivity = true
       const info = classifyToolUpdate(update, { mcpServer: MCP_SERVER, allowedTools: ALLOWED_BUILTIN_TOOLS })
       if (!info.isMcp && !info.isAllowedBuiltin) {
         this.builtinCalls.push(`${info.displayName}[${update.status ?? '?'}]`)
@@ -1037,6 +1062,7 @@ class Conversation {
         diag('update.cancel-leak')
         return
       }
+      this.receivedActivity = true
       const target = kind === 'agent_thought_chunk' ? 'reasoning' : 'text'
       if (target === 'reasoning') this.#close(this.text, 'text')
       else this.#close(this.reasoning, 'reasoning')
@@ -1049,6 +1075,8 @@ class Conversation {
       respond({ content: [{ type: 'text', text: 'Turn is no longer active.' }], isError: true })
       return
     }
+    this.lastUpdateAt = Date.now()
+    this.receivedActivity = true
     // MCP forbids reusing a request id, so a repeat means the client retried after
     // a dropped stream. Replaying the first answer keeps side effects single.
     if (requestId !== undefined) {
@@ -1131,6 +1159,12 @@ class Conversation {
         if (this.recent.size > 256) this.recent.delete(this.recent.keys().next().value)
       }
       this.openCalls.delete(result.id)
+    }
+    // Tool results are now back with agy: reset the silence clock so a long local tool
+    // never causes an immediate false timeout, while a post-tool hang still triggers auto-diagnosis.
+    this.lastUpdateAt = Date.now()
+    if (this.openCalls.size === 0 && this.awaiters.size === 0) {
+      this.receivedActivity = false
     }
   }
 
@@ -1225,13 +1259,14 @@ class Conversation {
     }
   }
 
-  /**
+  /** 
    * Fail a turn that has gone silent, without a blanket deadline: every inbound
    * update pushes the deadline out, and while a parked call is outstanding the
    * agent is waiting on the harness, so the long budget applies.
    */
-  startWatchdog(epoch) {
+  startWatchdog(epoch, { stallTimeoutMs = undefined } = {}) {
     this.stopWatchdog()
+    if (stallTimeoutMs !== undefined) this.stallTimeoutMs = stallTimeoutMs
     const tick = () => {
       if (this.epoch !== epoch || this.activeTurn !== epoch) { this.stopWatchdog(); return }
       // No point waiting out the silence budget on a process that is already gone.
@@ -1241,14 +1276,35 @@ class Conversation {
         this.push({ kind: 'error', error: new Error('ACP process exited while the turn was running'), epoch })
         return
       }
-      const limit = this.openCalls.size > 0 || this.awaiters.size > 0 ? WORK_IDLE_TIMEOUT_MS : IDLE_TIMEOUT_MS
+      const hasParkedWork = this.openCalls.size > 0 || this.awaiters.size > 0
+      const hasActiveNativeTool = this.nativeToolStates && [...this.nativeToolStates.values()].includes('start')
+      let limit
+      let isFirstResponseStall = false
+      if (hasParkedWork) {
+        limit = WORK_IDLE_TIMEOUT_MS
+      } else if (!this.receivedActivity && this.stallTimeoutMs > 0) {
+        limit = IDLE_TIMEOUT_MS > 0 ? Math.min(this.stallTimeoutMs, IDLE_TIMEOUT_MS) : this.stallTimeoutMs
+        isFirstResponseStall = limit === this.stallTimeoutMs
+      } else if (hasActiveNativeTool) {
+        limit = Math.max(IDLE_TIMEOUT_MS, 180_000)
+      } else {
+        limit = IDLE_TIMEOUT_MS
+      }
       const silentFor = Date.now() - (this.lastUpdateAt ?? Date.now())
       if (silentFor < limit) return
       this.stopWatchdog()
-      const seconds = Math.round(limit / 1000)
-      diag('turn.silent', { seconds, parked: this.openCalls.size })
+      const seconds = Math.max(1, Math.round(limit / 1000))
+      diag('turn.silent', { seconds, parked: this.openCalls.size, firstResponse: isFirstResponseStall })
       if (this.sessionId !== undefined) this.link.notify('session/cancel', { sessionId: this.sessionId })
-      this.push({ kind: 'error', error: new Error(`ACP turn produced no activity for ${seconds}s`), epoch })
+      const err = new Error(
+        isFirstResponseStall
+          ? `ACP turn produced no activity for ${seconds}s (first-response stall)`
+          : `ACP turn produced no activity for ${seconds}s`,
+      )
+      err.stall = true
+      err.firstResponse = isFirstResponseStall
+      err.silentSeconds = seconds
+      this.push({ kind: 'error', error: err, epoch })
     }
     this.watchdog = setInterval(tick, WATCHDOG_TICK_MS)
     this.watchdog.unref?.()
@@ -2215,6 +2271,11 @@ class Runtime {
     this.link = undefined
     try { old?.stop() } catch { /* already gone */ }
     for (const conversation of this.conversations.values()) {
+      conversation.stopWatchdog()
+      conversation.activeTurn = undefined
+      conversation.failed = undefined
+      conversation.queue.length = 0
+      conversation.waiter = undefined
       conversation.settleStaleCalls('ACP front was restarted.')
       conversation.sessionId = undefined
       conversation.toolKey = ''
@@ -2858,6 +2919,11 @@ class Runtime {
       /--agent\b/.test(ACP_COMMAND)
     )
     const appendSystem = this.#systemPrompt(system, { hasBridgeAgent })
+    diag('session.handshake', {
+      key: conversation.key,
+      promptDelivery: mainPromptViaMeta() ? 'meta' : 'inband',
+      appendBytes: Buffer.byteLength(appendSystem),
+    })
     const antigravityMeta = {
       forceAllToolsEager: true,
       eagerMcpServers: [MCP_SERVER],
@@ -2902,13 +2968,14 @@ class Runtime {
       this.store.delete(this.persistedKey(conversation.key))
     } else if (!upgraded && saved?.sessionId) {
       try {
-        const resumed = await conversation.link.request('session/resume', { sessionId: saved.sessionId, ...params }, 45_000)
+        const resumed = await conversation.link.request('session/resume', { sessionId: saved.sessionId, ...params }, SESSION_RESUME_TIMEOUT_MS)
         this.catalog.ingestAcpSession(resumed, { agentVersion: conversation.link?.agentVersion, isResume: true })
         const stored = Array.isArray(saved.baseline) ? saved.baseline : []
         // Only trust the resumed context when our history is still an extension of
         // what that session already saw; otherwise the transcript must be replayed
         // into a NEW session rather than stacked on top of the old one.
         if (stored.length === 0 || samePrefix(stored, messages)) {
+          conversation.failed = undefined
           conversation.sessionId = saved.sessionId
           conversation.link.register(saved.sessionId, conversation)
           conversation.linkEpoch = conversation.link.epoch
@@ -2948,8 +3015,9 @@ class Runtime {
     conversation.toolKey = toolKey
     conversation.mcpToolsSyncedKey = ''
     conversation.mcpToolsNotifiedKey = ''
-    const created = await conversation.link.request('session/new', params, 40_000)
+    const created = await conversation.link.request('session/new', params, SESSION_NEW_TIMEOUT_MS)
     this.catalog.ingestAcpSession(created, { agentVersion: conversation.link?.agentVersion, isResume: false })
+    conversation.failed = undefined
     conversation.sessionId = created.sessionId
     conversation.link.register(created.sessionId, conversation)
     conversation.linkEpoch = conversation.link.epoch
@@ -3046,7 +3114,7 @@ class Runtime {
         sessionId: conversation.sessionId,
         configId: 'model',
         value: targetModel,
-      })
+      }, CONFIG_TIMEOUT_MS)
       const matchedInitial = !conversation.initialServerModel || conversation.initialServerModel === targetModel
       conversation.model = targetModel
       if (matchedInitial && conversation.pendingReportedWindow !== undefined) {
@@ -3108,7 +3176,7 @@ class Runtime {
           sessionId: conversation.sessionId,
           configId: 'thought_level',
           value: candidate,
-        })
+        }, CONFIG_TIMEOUT_MS)
         if (Array.isArray(tlRes?.configOptions)) {
           this.catalog.ingestConfigOptions(tlRes.configOptions, { modelId: targetModel, updateDefaultEffort: false })
         }
@@ -3124,50 +3192,178 @@ class Runtime {
     if (!applied) conversation.effort = undefined
   }
 
+  #stallTimeoutMs() {
+    const envRaw = process.env.DSH_AGY_STALL_TIMEOUT_MS
+    if (envRaw !== undefined && envRaw !== '') {
+      const n = Number(envRaw)
+      if (Number.isFinite(n)) return n <= 0 ? 0 : Math.max(250, Math.round(n))
+    }
+    const cfg = this.doctor?.getConfig?.() ?? doctorConfig()
+    const sec = Number(cfg?.stallTimeoutSec ?? DEFAULT_STALL_TIMEOUT_SEC)
+    if (!Number.isFinite(sec) || sec <= 0) return 0
+    return Math.round(sec * 1000)
+  }
+
   async *stream(options) {
     let conversation
     let release
+    let priorDiagnosis = null
+    let nextBlockIndex = 0
     try {
-      if (this.ready) await this.ready
+      if (this.ready) {
+        try {
+          await this.ready
+        } catch (bootErr) {
+          const bootMsg = bootErr instanceof Error ? bootErr.message : String(bootErr)
+          if (options.signal?.aborted || bootMsg === 'aborted') {
+            yield { type: 'finish', reason: { kind: 'aborted', failure: formatChatFailure(new Error('aborted')) } }
+            return
+          }
+          const canDiagnoseBoot = Boolean(this.doctor && (typeof this.doctor.willHandleTurnFailure !== 'function' || this.doctor.willHandleTurnFailure(bootErr, this)))
+          if (canDiagnoseBoot) {
+            const diagIdx = nextBlockIndex++
+            const startLine = '🔧 通道初始化异常，正在自动运行一次诊断与修复…\n'
+            yield { type: 'block-start', index: diagIdx, blockType: 'reasoning' }
+            yield { type: 'reasoning-delta', index: diagIdx, text: startLine }
+            let bootDiag = null
+            try {
+              bootDiag = await this.doctor.onTurnFailure(bootErr, this)
+            } catch (diagError) {
+              log(this.ctx, `doctor failure ignored: ${diagError instanceof Error ? diagError.message : diagError}`)
+            }
+            priorDiagnosis = bootDiag
+            const willRetryBoot = !options.signal?.aborted && Boolean(bootDiag?.retryRecommended)
+            const endLine = options.signal?.aborted
+              ? '⏹️ 已取消自动诊断与重试。\n'
+              : willRetryBoot
+                ? `✅ 自动修复完成（${bootDiag.summary || '通道已恢复'}），正在重新建立通道…\n`
+                : `⚠️ 自动诊断完成：${bootDiag?.summary || '未能自动恢复，请查看下方错误说明'}\n`
+            yield { type: 'reasoning-delta', index: diagIdx, text: endLine }
+            yield { type: 'block-end', index: diagIdx, block: { type: 'reasoning', text: startLine + endLine } }
+            if (options.signal?.aborted) {
+              yield { type: 'finish', reason: { kind: 'aborted', failure: formatChatFailure(new Error('aborted')) } }
+              return
+            }
+            if (willRetryBoot) {
+              this.ready = this.#bootstrap()
+              await this.ready
+            } else {
+              throw bootErr
+            }
+          } else {
+            throw bootErr
+          }
+        }
+      }
       conversation = this.conversationFor(options)
       release = await this.lock(conversation.key)
       conversation.lastUsed = Date.now()
       conversation.streaming = true
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        let emittedAny = false
+        let emittedRealOutput = false
+        let openBlock = null
+        const baselineBeforeAttempt = conversation.baseline
+        const storedBeforeAttempt = this.store.get(this.persistedKey(conversation.key))
         try {
-          for await (const chunk of this.#streamLocked(conversation, options)) {
-            if (chunk.type === 'block-start' || chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta' || chunk.type === 'block-end') {
-              emittedAny = true
+          for await (const chunk of this.#streamLocked(conversation, options, { startBlockIndex: nextBlockIndex, forceNewSession: attempt > 0 })) {
+            if (chunk.type === 'block-start') {
+              emittedRealOutput = true
+              openBlock = { index: chunk.index, blockType: chunk.blockType, text: '' }
+              nextBlockIndex = Math.max(nextBlockIndex, chunk.index + 1)
+            } else if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+              emittedRealOutput = true
+              if (openBlock && openBlock.index === chunk.index) openBlock.text += chunk.text ?? ''
+            } else if (chunk.type === 'tool-call-delta') {
+              emittedRealOutput = true
+            } else if (chunk.type === 'block-end') {
+              emittedRealOutput = true
+              if (openBlock && openBlock.index === chunk.index) openBlock = null
+              nextBlockIndex = Math.max(nextBlockIndex, chunk.index + 1)
             }
             yield chunk
           }
           return
         } catch (error) {
+          if (openBlock) {
+            const kind = openBlock.blockType === 'text' ? 'text' : 'reasoning'
+            yield { type: 'block-end', index: openBlock.index, block: { type: kind, text: openBlock.text } }
+            openBlock = null
+          }
           const message = error instanceof Error ? error.message : String(error)
           if (options.signal?.aborted || message === 'aborted') {
             conversation.cancelTurn()
+            if (!emittedRealOutput) {
+              conversation.baseline = baselineBeforeAttempt
+              if (storedBeforeAttempt) this.store.set(this.persistedKey(conversation.key), storedBeforeAttempt)
+              else this.store.delete(this.persistedKey(conversation.key))
+            }
             yield { type: 'finish', reason: { kind: 'aborted', failure: formatChatFailure(new Error('aborted')) } }
             return
           }
           conversation.lastUsed = Date.now()
-          // Run auto-diagnosis & repair ONLY after an actual turn error occurs.
-          let diagnosis = null
+          // Never leave a failed turn's unsent/unanswered message recorded as the persisted baseline,
+          // otherwise either an automatic retry or the user's manual retry would see an empty delta.
+          if (!emittedRealOutput) {
+            conversation.baseline = baselineBeforeAttempt
+            if (storedBeforeAttempt) this.store.set(this.persistedKey(conversation.key), storedBeforeAttempt)
+            else this.store.delete(this.persistedKey(conversation.key))
+          }
+          // Run auto-diagnosis & repair ONCE after an actual stall or turn error occurs.
+          let diagnosis = priorDiagnosis
           if (attempt === 0 && this.doctor) {
-            try {
-              diagnosis = await this.doctor.onTurnFailure(error, this)
-            } catch (diagError) {
-              log(this.ctx, `doctor failure ignored: ${diagError instanceof Error ? diagError.message : diagError}`)
+            const willHandle = typeof this.doctor.willHandleTurnFailure === 'function'
+              ? this.doctor.willHandleTurnFailure(error, this)
+              : true
+            if (willHandle) {
+              const diagIdx = nextBlockIndex++
+              const isStall = Boolean(error?.stall || /no activity for|first-response stall/i.test(message))
+              const silentSecs = Number(error?.silentSeconds) || Number(/no activity for\s*(\d+)s/i.exec(message)?.[1] || 0)
+              const startLine = isStall && silentSecs > 0
+                ? `⏳ 超过 ${silentSecs} 秒未收到模型响应，正在自动运行一次诊断与修复…\n`
+                : (emittedRealOutput
+                  ? '🔧 生成中途出现异常，正在自动运行一次诊断与修复…\n'
+                  : '🔧 请求出现异常，正在自动运行一次诊断与修复…\n')
+              yield { type: 'block-start', index: diagIdx, blockType: 'reasoning' }
+              yield { type: 'reasoning-delta', index: diagIdx, text: startLine }
+              try {
+                diagnosis = await this.doctor.onTurnFailure(error, this)
+              } catch (diagError) {
+                log(this.ctx, `doctor failure ignored: ${diagError instanceof Error ? diagError.message : diagError}`)
+              }
+              priorDiagnosis = diagnosis
+              const willRetry = !options.signal?.aborted && !emittedRealOutput && Boolean(diagnosis?.retryRecommended)
+              const endLine = options.signal?.aborted
+                ? '⏹️ 已取消本次自动诊断与重试。\n'
+                : willRetry
+                  ? `✅ 自动修复完成（${diagnosis.summary || '链路已恢复'}），正在自动重试本次请求…\n`
+                  : diagnosis?.repaired
+                    ? `✅ 自动修复完成（${diagnosis.summary || '链路已恢复'}），请重新发送消息继续。\n`
+                    : diagnosis
+                      ? `⚠️ 自动诊断完成：${diagnosis.summary || '未能自动恢复，请查看下方错误说明'}\n`
+                      : '⚠️ 未检测到可自动修复项，请查看下方错误说明。\n'
+              yield { type: 'reasoning-delta', index: diagIdx, text: endLine }
+              yield { type: 'block-end', index: diagIdx, block: { type: 'reasoning', text: startLine + endLine } }
+              if (options.signal?.aborted) {
+                conversation.cancelTurn()
+                yield { type: 'finish', reason: { kind: 'aborted', failure: formatChatFailure(new Error('aborted')) } }
+                return
+              }
             }
           }
-          // If nothing has been streamed yet and doctor repaired the broken node/process, transparently retry once.
-          if (attempt === 0 && !emittedAny && diagnosis?.retryRecommended) {
+          // If no real model output has been streamed yet and doctor repaired the broken node/process, transparently retry once.
+          if (attempt === 0 && !emittedRealOutput && diagnosis?.retryRecommended) {
             log(this.ctx, `${this.route.provider}: auto-repaired (${diagnosis.rootCause}); retrying turn transparently`)
             diag('doctor.transparent-retry', { rootCause: diagnosis.rootCause })
+            conversation.stopWatchdog()
+            conversation.failed = undefined
+            this.store.delete(this.persistedKey(conversation.key))
+            conversation.sessionId = undefined
+            conversation.baseline = []
             continue
           }
           const failure = mapFailure(error, {
             diagnosis,
+            retriedAfterRepair: attempt > 0 && Boolean(priorDiagnosis),
             isLocal: this.isLocal,
             model: options.model || this.route.modelId || '',
           })
@@ -3183,6 +3379,8 @@ class Runtime {
         return
       }
       const failure = mapFailure(outerError, {
+        diagnosis: priorDiagnosis,
+        retriedAfterRepair: Boolean(priorDiagnosis?.retryRecommended),
         isLocal: this.isLocal,
         model: options.model || this.route.modelId || '',
       })
@@ -3199,9 +3397,11 @@ class Runtime {
     }
   }
 
-  async *#streamLocked(conversation, options) {
+  async *#streamLocked(conversation, options, { startBlockIndex = 0, forceNewSession = false } = {}) {
     const tools = options.tools ?? []
     const messages = options.messages ?? []
+    const stallTimeoutMs = this.#stallTimeoutMs()
+    conversation.stallTimeoutMs = stallTimeoutMs
     const continued = continuationResults(messages, conversation)
     // A new user turn re-probes the tunnel; a tool-result continuation only needs
     // the ssh process to be alive. A 70-step turn must not pay 70 probes.
@@ -3210,6 +3410,7 @@ class Runtime {
       // Fence the turn first: cancel anything still in flight and make every
       // buffered event from the previous turn unreachable.
       await conversation.beginTurn()
+      conversation.index = startBlockIndex
       const toolKey = fingerprint(tools)
       const live = conversation.sessionId !== undefined
       // A changed tool set no longer costs a session rebuild: the declaration list
@@ -3222,7 +3423,7 @@ class Runtime {
       // competing histories; Codex and OpenCode both restart the provider session
       // and resend the full input instead.
       const foreignFresh = REPLAY_FOREIGN_TURNS && freshSlice.some((message) => message?.role === 'assistant' && message.source?.provider !== undefined && message.source.provider !== this.route.provider)
-      let forceNew = false
+      let forceNew = Boolean(forceNewSession)
       if (live && (!prefixOk || foreignFresh)) {
         await this.#closeSession(conversation)
         conversation.sessionId = undefined
@@ -3254,11 +3455,16 @@ class Runtime {
           log(this.ctx, `not re-handshaking ${conversation.key}: ${SESSION_REPAIRS} repairs already spent`)
         }
       }
-      // Only a one-shot caller's `options.system` belongs in `_meta.systemPrompt.append`.
-      // DSH Agent Loop's main prompt (leading role:system messages) is delivered in-band below.
+      // Normal mode sends only a one-shot caller's `options.system` through `_meta`.
+      // The opt-in legacy experiment below also sends DSH Agent Loop's main prompt
+      // (leading role:system messages) there instead of in-band.
       const optionsSystem = String(options.system ?? '').trim()
+      const { system: mainSessionSystem } = extractSessionSystemPrompt('', messages)
+      const sessionSystemForMeta = mainPromptViaMeta()
+        ? [optionsSystem, mainSessionSystem].filter(Boolean).join('\n\n')
+        : optionsSystem
       try {
-        await this.ensureSession(conversation, tools, { messages, forceNew, system: optionsSystem })
+        await this.ensureSession(conversation, tools, { messages, forceNew, system: sessionSystemForMeta })
         await this.configure(conversation, options.model, options.reasoningEffort)
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error)
@@ -3275,11 +3481,12 @@ class Runtime {
       throw new Error('tool results arrived without an Antigravity session')
     } else {
       // Same prompt, new assistant message: keep the epoch, restart the block index.
-      conversation.index = 0
+      conversation.index = startBlockIndex
       // The agent is still working this prompt; keep a supervisor on it across the
       // tool hop, otherwise a dead front goes unnoticed until something else looks.
       conversation.lastUpdateAt = Date.now()
-      conversation.startWatchdog(conversation.epoch)
+      conversation.receivedActivity = false
+      conversation.startWatchdog(conversation.epoch, { stallTimeoutMs })
     }
     conversation.resetBlocks()
     conversation.builtinCalls = []
@@ -3296,7 +3503,8 @@ class Runtime {
       const epoch = conversation.epoch
       conversation.activeTurn = epoch
       conversation.lastUpdateAt = Date.now()
-      conversation.startWatchdog(epoch)
+      conversation.receivedActivity = false
+      conversation.startWatchdog(epoch, { stallTimeoutMs })
       const pending = conversation.link.request('session/prompt', { sessionId: conversation.sessionId, prompt }, PROMPT_TIMEOUT_MS)
       conversation.trackInflight(pending)
       pending.then((result) => {
@@ -3332,7 +3540,8 @@ class Runtime {
       const epoch = conversation.epoch
       conversation.activeTurn = epoch
       conversation.lastUpdateAt = Date.now()
-      conversation.startWatchdog(epoch)
+      conversation.receivedActivity = false
+      conversation.startWatchdog(epoch, { stallTimeoutMs })
       const pending = conversation.link.request('session/prompt', { sessionId: conversation.sessionId, prompt }, PROMPT_TIMEOUT_MS)
       conversation.trackInflight(pending)
       pending.then((result) => {
@@ -3388,6 +3597,7 @@ class Runtime {
       }
       if (imageBlocks.length > 0) {
         await conversation.beginTurn()
+        conversation.index = Math.max(conversation.index, startBlockIndex)
         const prompt = [
           {
             type: 'text',
@@ -3442,12 +3652,12 @@ class Runtime {
         }
         prompt = blocks
       } else {
-        // The main DSH system prompt stays in the ordinary user-content envelope. Sending
-        // its full 114–210 KB through `_meta.antigravity.systemPrompt.append` makes agy
-        // large-input calls end in EOF/HTTP 429 even with subscription quota remaining.
-        // Bound the total and keep the leading Timeline/memory rules + ending intact.
-        const inlineOptions = optionsSystem && optionsSystem !== conversation.system ? optionsSystem : ''
-        const inlineSystem = fitInbandSystemPrompt([inlineOptions, sessionSystem].filter(Boolean).join('\n\n'))
+        // Default: the main DSH system prompt stays in the ordinary user-content envelope.
+        // Experimental meta mode already sent it through `_meta` during ensureSession,
+        // so omit it from the in-band replay while keeping history budgeted as before.
+        const inlineOptions = !mainPromptViaMeta() && optionsSystem && optionsSystem !== conversation.system ? optionsSystem : ''
+        const inbandSessionSystem = mainPromptViaMeta() ? '' : sessionSystem
+        const inlineSystem = fitInbandSystemPrompt([inlineOptions, inbandSessionSystem].filter(Boolean).join('\n\n'))
         const reservedBytes = Buffer.byteLength(inlineSystem) + 256
         const historyBudget = Math.max(MIN_HISTORY_PROMPT_BYTES, REPLAY_BUDGET_BYTES - reservedBytes)
         prompt = await renderTranscript(restMessages, attachments, {
@@ -3462,7 +3672,7 @@ class Runtime {
       }
       // One-shot helper system updates when `_meta` is disabled or the changed value
       // belongs to an already-live/reusable session. Session prompts are handled above.
-      if (optionsSystem && optionsSystem !== conversation.system) {
+      if (!mainPromptViaMeta() && optionsSystem && optionsSystem !== conversation.system) {
         prompt = [{ type: 'text', text: `${optionsSystem}\n\n` }, ...prompt]
         conversation.system = optionsSystem
       }
@@ -3531,7 +3741,7 @@ class Runtime {
           conversation.builtinCalls = []
           conversation.refusals = []
           conversation.resetBlocks()
-          conversation.index = 0
+          conversation.index = Math.max(conversation.index, startBlockIndex)
           promptAgain([{ type: 'text', text: `${TOOL_RULES}\n\n你刚才调用了被禁用的内置工具，那一轮没有任何回答。请改用上面的工具重做这一步；不需要工具就直接用文字回答。` }])
           continue
         }
@@ -3541,7 +3751,7 @@ class Runtime {
         if ((stopNow === 'max_tokens' || stopNow === 'max_token') && continuationBudget > 0) {
           continuationBudget -= 1
           conversation.resetBlocks()
-          conversation.index = 0
+          conversation.index = Math.max(conversation.index, startBlockIndex)
           diag('turn.continue', { remaining: continuationBudget })
           promptAgain([{ type: 'text', text: CONTINUE_PROMPT }])
           continue
@@ -3644,7 +3854,7 @@ export function apply(ctx) {
     void proxyManager.close()
   })
   applyQuota(ctx, runtimes)
-  const doctor = new Doctor(ctx, runtimes, { proxyManager })
+  const doctor = new Doctor(ctx, runtimes, { proxyManager, ...(ctx?.__doctorDeps ?? {}) })
   applyDoctor(ctx, doctor)
   for (const route of routes()) {
     const runtime = new Runtime(ctx, route)

@@ -159,6 +159,64 @@ async function handlePrompt(id, params) {
     config.__quiet = true
   }
 
+  const silentStallOnce = /KW_SILENT_STALL_ONCE:(\d+)/.exec(text)
+  if (silentStallOnce) {
+    const marker = process.env.MOCK_STALL_MARKER
+    if (marker && !existsSync(marker)) {
+      writeFileSync(marker, 'stalled')
+      log(`silent-stalling once for ${silentStallOnce[1]}ms, session=${sessionId}`)
+      const deadline = Date.now() + Number(silentStallOnce[1])
+      while (Date.now() < deadline) {
+        if (cancelled.has(sessionId)) {
+          log(`cancelled during silent stall, session=${sessionId}`)
+          send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } })
+          return
+        }
+        await sleep(30)
+      }
+    }
+    chunkText(sessionId, 'agent_message_chunk', `RECOVERED_AFTER_STALL:${text.slice(0, 60)}`)
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 8, outputTokens: 8 } } })
+    return
+  }
+
+  const silentStall = /KW_SILENT_STALL:(\d+)/.exec(text)
+  if (silentStall) {
+    log(`silent-stalling always for ${silentStall[1]}ms, session=${sessionId}`)
+    const deadline = Date.now() + Number(silentStall[1])
+    while (Date.now() < deadline) {
+      if (cancelled.has(sessionId)) {
+        log(`cancelled during silent stall, session=${sessionId}`)
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } })
+        return
+      }
+      await sleep(30)
+    }
+  }
+
+  const errOnce = /KW_ERR_ONCE:([^\n]+)/.exec(text)
+  if (errOnce) {
+    const marker = process.env.MOCK_ERR_MARKER
+    if (marker && !existsSync(marker)) {
+      writeFileSync(marker, 'errored')
+      const msg = errOnce[1].trim()
+      log(`failing once with error: ${msg}`)
+      send({ jsonrpc: '2.0', id, error: { code: -32603, message: msg } })
+      return
+    }
+    chunkText(sessionId, 'agent_message_chunk', `RECOVERED_AFTER_ERR:${text.slice(0, 60)}`)
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 8, outputTokens: 8 } } })
+    return
+  }
+
+  const midErr = /KW_MID_ERR:([^\n]+)/.exec(text)
+  if (midErr) {
+    chunkText(sessionId, 'agent_message_chunk', 'PARTIAL_STREAM_TEXT')
+    await sleep(60)
+    send({ jsonrpc: '2.0', id, error: { code: -32603, message: midErr[1].trim() } })
+    return
+  }
+
   const slow = /KW_SLOW:(\d+)/.exec(text)
   if (slow) {
     notify(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'working on the slow task' } })

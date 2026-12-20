@@ -52,6 +52,7 @@ function hasStructuredZh(msg) {
     { name: 'Concurrency cap', err: new Error('too many concurrent Antigravity sessions (12)'), code: 'SERVER', must: ['并发会话数量达到上限', '12', 'DSH_AGY_MAX_SESSIONS_HARD'] },
     { name: 'Tool continuation conflict', err: new Error('tool results arrived without an Antigravity session'), code: 'INVALID_REQUEST', must: ['对话状态同步冲突'] },
     { name: 'Inactivity watchdog timeout', err: new Error('ACP turn produced no activity for 180s'), code: 'TIMEOUT', must: ['对话响应超时', '180 秒'] },
+    { name: 'First-response stall after failed retry', err: Object.assign(new Error('ACP turn produced no activity for 45s (first-response stall)'), { stall: true, firstResponse: true }), ctx: { diagnosis: { repaired: true, summary: '已重启本地 ACP 通道进程' }, retriedAfterRepair: true }, code: 'TIMEOUT', must: ['模型长时间无响应', '45 秒', '已自动执行一次诊断修复', '并重试一次，但仍未成功'] },
     { name: 'RPC request timeout', err: new Error('ACP session/prompt timed out after 300000ms'), code: 'TIMEOUT', must: ['请求超时', '300 秒'] },
     { name: 'SSH tunnel missing config', err: new Error('antigravity-acp: SSH mode requires sshHost and sshKey'), code: 'TRANSPORT', must: ['SSH 远端通道连接失败', 'sshHost'] },
     { name: 'agy binary missing', err: new Error('agy acp failed to start: spawn agy ENOENT'), code: 'TRANSPORT', must: ['无法启动本机 agy 通道程序', 'agy --version'] },
@@ -478,8 +479,10 @@ function loadClient({ cachedSnapshot, fetchImpl }) {
   // 9) Standalone proxy mode UI inside 代理与节点优先级: renders 4 modes, system proxy badge, and hot-switches via /api/agy-doctor/proxy
   {
     const proxyPosts = []
+    const configPosts = []
     const proxyDoctor = {
       ...mockDoctorStatus,
+      config: { ...mockDoctorStatus.config, stallTimeoutSec: 45 },
       proxyConfig: { mode: 'clash_isolated', customUrl: '', isolated: { node: 'US-01', nodePriority: ['US-01'], disabledNodes: ['DIRECT', 'REJECT'] } },
       proxySettings: {
         mode: 'clash_isolated',
@@ -499,6 +502,10 @@ function loadClient({ cachedSnapshot, fetchImpl }) {
         if (url === '/api/agy-doctor/proxy') {
           proxyPosts.push(JSON.parse(init?.body || '{}'))
           return { ok: true, status: 200, json: async () => ({ ok: true, applied: { label: '直连（不走代理）' } }) }
+        }
+        if (url === '/api/agy-doctor/config') {
+          configPosts.push(JSON.parse(init?.body || '{}'))
+          return { ok: true, status: 200, json: async () => ({ ok: true }) }
         }
         return { ok: true, status: 200, json: async () => legacyCache.data }
       },
@@ -529,6 +536,14 @@ function loadClient({ cachedSnapshot, fetchImpl }) {
     record(
       'clicking 直连 mode hot-switches via POST /api/agy-doctor/proxy',
       proxyPosts.length === 1 && proxyPosts[0].mode === 'direct',
+    )
+    const stallSelect = findNode(p3.tree, (n) => n.type === 'select' && n.props?.value === '45')
+    if (stallSelect) stallSelect.props.onChange({ target: { value: '30' } })
+    await new Promise((r) => setTimeout(r, 10))
+    record(
+      'expanded clash section shows stall auto-diagnosis timeout selector and persists stallTimeoutSec via /api/agy-doctor/config',
+      openText.includes('无响应自动触发诊断时长') && Boolean(stallSelect) && configPosts.some((b) => b.stallTimeoutSec === 30),
+      `posts=${JSON.stringify(configPosts)}`,
     )
     env3.cleanup()
   }

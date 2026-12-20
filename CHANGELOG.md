@@ -10,7 +10,7 @@
 
 | 版本 | 日期 | Git 标记 / 提交 | 核心摘要 |
 | --- | --- | --- | --- |
-| `[Unreleased]` | 2026-12-21 | 工作区 | 新增插件独立代理（免开系统代理、独享隔离 Mihomo 节点内核、本地动态中转热切换、HTTP/SOCKS5 协议探测与 4 档模式 UI）；精简设置页、全量中文报错与纯中文「五小时额度 / 周额度」；25 组测试全通过 |
+| `[Unreleased]` | 2026-12-21 | 工作区 | 新增消息长时间无响应与报错自动诊断修复（默认 45 秒首响应卡死看门狗、推理流实时反馈、单次自动修复与无感重试、设置页可调时长）；新增插件独立代理与精简中文设置页；26 组测试全通过 |
 | `5.9.0` | 2026-12-20 | `e4a54b6` | 动态模型与思考强度发现；主系统提示词带内 160KB/120KB 安全预算与冷启动竞态修复 |
 | `5.8.1` | 2026-12-18 | `v5.8.1` (`2965f95`) | 输入框额度角标单击强刷与单飞状态反馈 |
 | `5.8.0` | 2026-12-18 | `v5.8.0` (`43dcf07`) | 原生工具进度可见、`<system-reminder>` 上下文快照去重、MCP `tools/list_changed` 热更新 |
@@ -27,6 +27,10 @@
 ## [Unreleased]
 
 ### 优化与新增
+- **消息长时间无响应或报错时自动运行一次诊断修复（`index.js`、`doctor/index.js`、`deployment.js`、`errors.js`、`client.js`、`test/auto-repair-stall.test.mjs`）**：
+  - **首响应卡死看门狗 & 收敛 RPC 超时**：不再默认盲等 10 分钟（`IDLE_TIMEOUT_MS` 600s→180s）或 3 分钟配置卡死（`session/set_config_option` 180s→25s）；发出消息后默认 **45 秒**（`doctor.stallTimeoutSec` / `DSH_AGY_STALL_TIMEOUT_MS`，设置页下拉实时生效且无需重启）未收到任何模型输出时自动中断盲等并触发一次诊断修复；本地 MCP 工具运行期间仍受 `WORK_IDLE_TIMEOUT_MS` 保护，且 `deliverResults()` 会重置静音计时避免长工具误报。
+  - **全面覆盖运行期报错与分层修复**：`classifyRepairableError` 新增覆盖 403/地区受限（主动切换优先节点）、`DEADLINE_EXCEEDED`/408/504、500/`INTERNAL`/`UNAVAILABLE`/`-32603`、`ENOTFOUND`/管道断开以及兜底未知通道错误（仍跳过用户中止、配额/429、上下文超限、安全拦截、未知模型、参数错误、丢会话与旧二进制）；L1 修复支持自动重建异常退出的独享 Mihomo 侧车，L2/L3 保持先校验登录态再对同一节点连续卡死或高延迟（≥3s）执行切节点，L4 重启前主动清理本地中转隧道与 Clash 卡死旧连接。
+  - **实时对话反馈 & 单次无感重试修复**：触发自动诊断时会在推理流即时显示 `⏳ 超过 XX 秒未收到模型响应 / 🔧 请求出现异常，正在自动运行一次诊断与修复…` 与修复结果；修复前无真实输出时自动回滚失败 baseline、重建干净会话并以不冲突的 block index 无感重试一次，且修复了 `#restartFront()` 未清理 `conversation.failed` 导致重试误抛旧错的缺陷；重试仍失败或生成中途异常时，错误卡片完整保留已执行的诊断修复摘要且绝不重复触发。
 - **插件独立代理（免开系统代理 + 独享 Clash 节点 + 零重启热切换）（`proxy/gateway.js`、`proxy/mihomo-sidecar.js`、`proxy/manager.js`、`deployment.js`、`doctor/`、`index.js`、`quota.js`、`client.js`）**：
   - 新增零依赖本地动态代理中转网关 `proxy/gateway.js`（借鉴 `apify/proxy-chain` Apache-2.0 与 `oyyd/http-proxy-to-socks` MIT）：`agy.exe`、额度与模型刷新全生命周期固定指向 `127.0.0.1` 随机端口网关（附随机本地鉴权防蹭用、回环强制直连保护 MCP 桥、半关闭隧道超时回收），切换代理模式或节点时无需重启对话；支持将 HTTP CONNECT 透明桥接至 HTTP/HTTPS/SOCKS5（远程域名解析 `ATYP=0x03`）或直连。
   - 新增极简隔离 Mihomo 内核编排 `proxy/mihomo-sidecar.js`（借鉴 `Rain-kl/PoolX` MIT 思路，不复制任何 GPL 代码）：复用本机已安装的 `verge-mihomo` 与 Clash 节点配置，剥离冲突端口/TUN/GeoIP/规则并以 `mode: global` + 独立命名管道启动（实测 17ms 校验通过），只读拷贝 `proxy-providers` 防锁冲突、懒启动与命令行校验防孤儿回收；**不依赖系统代理、不改动主 Clash 全局分组，甚至退出主 Clash 仍可独立对话与故障转移**。

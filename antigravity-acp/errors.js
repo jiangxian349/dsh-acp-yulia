@@ -108,8 +108,14 @@ function buildMessage(title, summary, cause, fix) {
   return `【${title}】${summary}\n原因：${cause}\n修复方法：${fix}`
 }
 
-function diagnosisNote(diagnosis) {
+function diagnosisNote(diagnosis, { retriedAfterRepair = false } = {}) {
   if (!diagnosis) return ''
+  if (retriedAfterRepair && diagnosis.repaired) {
+    return `已自动执行一次诊断修复（${diagnosis.summary || '链路修复'}）并重试一次，但仍未成功。`
+  }
+  if (diagnosis.repaired) {
+    return `已自动执行一次诊断修复（${diagnosis.summary || '链路修复'}），直接重发即可继续。`
+  }
   if (diagnosis.rootCause === 'healthy') {
     return '自动诊断已确认本机代理、Google 接口、agy 登录态与 ACP 进程均正常，属于上游临时异常。'
   }
@@ -163,12 +169,12 @@ export function formatQuotaError(rawError) {
  * Translate any chat-turn failure into a DSH-compatible `{ code, message }`
  * object with detailed Chinese summary, cause, and actionable fix steps.
  */
-export function formatChatFailure(error, { diagnosis = null, isLocal = true, model = '' } = {}) {
+export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair = false, isLocal = true, model = '' } = {}) {
   const raw = error instanceof Error ? error.message : String(error ?? '')
   const trimmed = raw.trim()
   const rpcCode = error?.rpcCode
   const diagRoot = diagnosis?.rootCause ?? ''
-  const diagExtra = diagnosisNote(diagnosis)
+  const diagExtra = diagnosisNote(diagnosis, { retriedAfterRepair })
   const loginCmd = diagnosis?.layers?.l3_auth?.loginCommand || 'agy login'
 
   // 1. User or runtime abort / cancellation
@@ -365,13 +371,18 @@ export function formatChatFailure(error, { diagnosis = null, isLocal = true, mod
   // 12. Timeout / watchdog inactivity
   const idleMatch = /no activity for\s*(\d+)s/i.exec(trimmed)
   if (idleMatch) {
+    const isFirstStall = Boolean(error?.firstResponse || /first-response stall/i.test(trimmed))
     return {
       code: 'TIMEOUT',
       message: buildMessage(
-        '对话响应超时',
-        `连续 ${idleMatch[1]} 秒未收到模型任何输出，已自动终止等待。`,
+        isFirstStall ? '模型长时间无响应' : '对话响应超时',
+        isFirstStall
+          ? `发出请求后连续 ${idleMatch[1]} 秒未收到模型任何输出，已自动终止盲等。`
+          : `连续 ${idleMatch[1]} 秒未收到模型任何输出，已自动终止等待。`,
         '代理节点可能中途卡死断流、模型深度思考耗时过长，或上游服务端无响应。' + (diagExtra ? ` ${diagExtra}` : ''),
-        '1. 直接重试一次；2. 若再次超时，打开「设置 → Antigravity 订阅」点击「诊断并修复」切换更稳定的 Clash 节点；3. 若会话很长，可先执行 /compact 压缩上下文。',
+        retriedAfterRepair
+          ? '1. 自动诊断与重试均未恢复，请打开「设置 → Antigravity 订阅」测速并手动切换稳定节点；2. 若正在使用超大上下文或深度思考，可先执行 /compact 或在设置中适当调大无响应自动诊断时长。'
+          : '1. 直接重试一次；2. 若再次超时，打开「设置 → Antigravity 订阅」点击「诊断并修复」切换更稳定的 Clash 节点；3. 若会话很长，可先执行 /compact 压缩上下文。',
       ),
     }
   }

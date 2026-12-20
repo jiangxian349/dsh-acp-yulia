@@ -425,6 +425,7 @@ window.__ModuleLoader__.load({
     function useDoctorController(doctorState, onReloadDoctor, onRefreshQuota) {
       const [doctorEnabled, setDoctorEnabled] = React.useState(true)
       const [clashEnabled, setClashEnabled] = React.useState(true)
+      const [stallTimeoutSec, setStallTimeoutSec] = React.useState(45)
       const [selectedGroup, setSelectedGroup] = React.useState('PROXY')
       const [nodeOrder, setNodeOrder] = React.useState([])
       const [disabledSet, setDisabledSet] = React.useState(() => new Set(['DIRECT', 'REJECT']))
@@ -457,6 +458,9 @@ window.__ModuleLoader__.load({
         const pCfg = doctorState.proxyConfig ?? doctorState.proxySettings ?? {}
         setDoctorEnabled(cfg.enabled !== false)
         setClashEnabled(clashCfg.enabled !== false)
+        if (cfg.stallTimeoutSec !== undefined && Number.isFinite(Number(cfg.stallTimeoutSec))) {
+          setStallTimeoutSec(Number(cfg.stallTimeoutSec))
+        }
         const grp = clash.group || clashCfg.group || 'PROXY'
         setSelectedGroup(grp)
         const rawDisabled = Array.isArray(clash.disabledNodes)
@@ -485,6 +489,7 @@ window.__ModuleLoader__.load({
         setSaveError('')
         const res = await doctorPost('/api/agy-doctor/config', {
           enabled: next.doctorEnabled,
+          stallTimeoutSec: next.stallTimeoutSec !== undefined ? next.stallTimeoutSec : stallTimeoutSec,
           clash: {
             enabled: next.clashEnabled,
             group: next.selectedGroup,
@@ -503,12 +508,19 @@ window.__ModuleLoader__.load({
 
       const handleToggleDoctor = (checked) => {
         setDoctorEnabled(checked)
-        void persistConfig({ doctorEnabled: checked, clashEnabled, selectedGroup, nodeOrder, disabledSet })
+        void persistConfig({ doctorEnabled: checked, clashEnabled, stallTimeoutSec, selectedGroup, nodeOrder, disabledSet })
       }
 
       const handleToggleClash = (checked) => {
         setClashEnabled(checked)
-        void persistConfig({ doctorEnabled, clashEnabled: checked, selectedGroup, nodeOrder, disabledSet })
+        void persistConfig({ doctorEnabled, clashEnabled: checked, stallTimeoutSec, selectedGroup, nodeOrder, disabledSet })
+      }
+
+      const handleStallTimeoutChange = (rawSec) => {
+        const sec = Number(rawSec)
+        const safeSec = Number.isFinite(sec) && sec >= 0 ? Math.round(sec) : 45
+        setStallTimeoutSec(safeSec)
+        void persistConfig({ doctorEnabled, clashEnabled, stallTimeoutSec: safeSec, selectedGroup, nodeOrder, disabledSet })
       }
 
       const handleGroupChange = async (nextGroup) => {
@@ -693,7 +705,7 @@ window.__ModuleLoader__.load({
       }
 
       return {
-        doctorEnabled, clashEnabled, selectedGroup, nodeOrder, disabledSet,
+        doctorEnabled, clashEnabled, stallTimeoutSec, selectedGroup, nodeOrder, disabledSet,
         saveState, saveError, dragIndex, setDragIndex, dragOverIndex, setDragOverIndex,
         testingNodes, delayMap, switchingNode, runningAction, copiedCmd, doctorNotice, clashNotice,
         proxyMode, customProxyUrl, setCustomProxyUrl, proxyBusy, proxyNotice, proxyTestBusy, proxyTestResult, syncBusy,
@@ -703,7 +715,7 @@ window.__ModuleLoader__.load({
         clash, nodeMetaByName,
         report: liveReport ?? doctorState?.lastReport ?? null,
         history: Array.isArray(doctorState?.history) ? doctorState.history.slice(0, 10) : [],
-        handleToggleDoctor, handleToggleClash, handleGroupChange, moveItem,
+        handleToggleDoctor, handleToggleClash, handleStallTimeoutChange, handleGroupChange, moveItem,
         toggleNodeEnabled, resetDefaultOrder, handleTestAllNodes, handleSelectNode,
         handleProxyModeChange, handleSaveCustomProxy, handleTestCustomProxy, handleSyncIsolatedNodes,
         handleRunDoctor, copyLoginCmd,
@@ -951,15 +963,38 @@ window.__ModuleLoader__.load({
               doc.saveState === 'error' && h('span', { style: { color: '#f85149' } }, doc.saveError || '保存失败'))),
           h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer', fontSize: '12px' } },
             h('div', null,
-              h('div', { style: { fontWeight: 500 } }, '对话报错时自动排查与修复'),
+              h('div', { style: { fontWeight: 500 } }, '消息无响应或报错时自动诊断修复'),
               h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
-                '仅在实际对话发生连接/超时/认证异常后触发，不做后台定时轮询。')),
+                '消息长时间无响应或出现连接/超时/认证/上游报错时，自动运行一次诊断修复并尝试无感重试（不做后台轮询）。')),
             h('input', {
               type: 'checkbox',
               checked: doc.doctorEnabled,
               onChange: (e) => doc.handleToggleDoctor(e.target.checked),
               style: { width: '15px', height: '15px', cursor: 'pointer', flexShrink: 0 },
             })),
+          h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', fontSize: '12px' } },
+            h('div', null,
+              h('div', { style: { fontWeight: 500 } }, '无响应自动触发诊断时长'),
+              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
+                '发出消息后超过此时长未收到任何模型输出时，自动中断盲等并触发诊断修复（立即生效，无需重启）。')),
+            h('select', {
+              value: String(doc.stallTimeoutSec),
+              disabled: !doc.doctorEnabled,
+              onChange: (e) => doc.handleStallTimeoutChange(e.target.value),
+              style: {
+                fontSize: '11px', padding: '4px 8px', borderRadius: '6px',
+                border: '1px solid rgba(128,128,128,0.3)', background: 'rgba(128,128,128,0.1)',
+                color: 'inherit', cursor: doc.doctorEnabled ? 'pointer' : 'default', flexShrink: 0,
+              },
+            }, [
+              { v: '20', label: '20 秒（快速）' },
+              { v: '30', label: '30 秒' },
+              { v: '45', label: '45 秒（推荐）' },
+              { v: '60', label: '60 秒' },
+              { v: '90', label: '90 秒' },
+              { v: '120', label: '120 秒' },
+              { v: '0', label: '关闭（仅报错触发）' },
+            ].map((opt) => h('option', { key: opt.v, value: opt.v, style: { color: '#111' } }, opt.label)))),
           h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer', fontSize: '12px' } },
             h('div', null,
               h('div', { style: { fontWeight: 500 } }, '节点异常时按下方优先级自动切换 Clash 节点'),
