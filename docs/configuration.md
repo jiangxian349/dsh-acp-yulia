@@ -1,5 +1,7 @@
 # 配置
 
+> **版本说明（v5.9.0，2026-12-20）**：下面是早期 SSH 阶段字段说明。新增的 `models` / `staticModels` / 动态模型刷新、`DSH_AGY_DYNAMIC_MODELS`、`DSH_AGY_MODELS_TTL_MS`、`DSH_AGY_MODELS_TIMEOUT_MS` 与主系统提示词带内预算，以 [project-guide.md](project-guide.md) 和当前示例文件为准。
+
 仓库里没有某台机器的默认值。连接信息放在本机文件 `~/.dsh/antigravity-acp.local.json`，不要提交。同名环境变量优先于这个文件。示例见仓库根目录的 `antigravity-acp.local.example.json`。
 
 一条路线用下面的平铺字段。多条路线时改用 `routes` 数组，每一项都是同样的字段（`sshHost`、`sshKey`、`mcpPort`、`quotaUrl`、`quotaCredential`，以及可选的 `home` 和 `agent`）。插件不会为某一条路线另写一套行为。

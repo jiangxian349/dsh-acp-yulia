@@ -22,10 +22,11 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_EFFORTS, defaultEffortsFor, deployment, doctorConfig, requireSsh, routes, toolsConfig } from './deployment.js'
+import { deployment, doctorConfig, requireSsh, routes, toolsConfig } from './deployment.js'
 import { getClashState } from './doctor/clash.js'
-import { buildLocalAgySpawnSpec, discoverActiveProxy, isLocalRoute, isMockAcpCommand } from './doctor/env.js'
+import { buildLocalAgySpawnSpec, discoverActiveProxy, isLocalRoute, isMockAcpCommand, resolveAgyBinary } from './doctor/env.js'
 import { applyDoctor, Doctor } from './doctor/index.js'
+import { discoverModelsViaAcp, discoverModelsViaCli, formatEffortLabel, ModelCatalog, parseAcpConfigOptions } from './models-catalog.js'
 import { applyQuota } from './quota.js'
 import {
   buildBridgeAgentMarkdown,
@@ -92,6 +93,14 @@ const CALL_TOOL = 'dsh_call_tool'
 const META_SYSTEM_PROMPT = process.env.DSH_AGY_META_SYSTEM_PROMPT !== '0'
 /** Warm the ACP front at load so the first real turn does not pay process startup. */
 const WARMUP = process.env.DSH_AGY_WARMUP !== '0'
+/** Dynamically discover upstream models & per-model thinking efforts from agy (0 = pin static config). */
+const DYNAMIC_MODELS = process.env.DSH_AGY_DYNAMIC_MODELS !== '0'
+/** Revalidate cached upstream models in the background once older than this TTL. */
+const MODELS_TTL_MS = Number(process.env.DSH_AGY_MODELS_TTL_MS ?? 300_000)
+/** Timeout for one live ACP model discovery probe. */
+const MODELS_DISCOVERY_TIMEOUT_MS = Number(process.env.DSH_AGY_MODELS_TIMEOUT_MS ?? 15_000)
+/** Opt-in flag allowing mock ACP test runners to exercise live startup/read catalog probes. */
+const MOCK_CATALOG_PROBE = process.env.DSH_AGY_MOCK_CATALOG === '1'
 const PARK_SETTLE_MS = 300
 /**
  * agy caps a single MCP call at 180s and Gemini's implicit cache has an idle TTL,
@@ -215,6 +224,10 @@ let sharedStore
  * 360KB of UTF-8 for Chinese text and get silently tail-truncated.
  */
 const REPLAY_BUDGET_BYTES = Number(process.env.DSH_AGY_REPLAY_BYTES ?? 160_000)
+/** Reserve room for the newest request while keeping system instructions in the same safe in-band envelope. */
+const MIN_HISTORY_PROMPT_BYTES = Math.min(16_000, Math.max(1_000, Math.floor(REPLAY_BUDGET_BYTES / 4)))
+/** Never send an unlimited system prompt through `_meta`; large upstream system blobs trigger EOF/429. */
+const INBAND_SYSTEM_BUDGET_BYTES = Math.max(1_000, Math.min(120_000, REPLAY_BUDGET_BYTES - MIN_HISTORY_PROMPT_BYTES))
 /** How many past user messages may re-supply image blocks when replaying a transcript. */
 const MAX_TRANSCRIPT_IMAGES = 3
 /** ACP client identity sent in `initialize`. */
@@ -317,6 +330,45 @@ class SessionStore {
 function textOf(message) {
   const blocks = Array.isArray(message?.content) ? message.content : []
   return blocks.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('')
+}
+
+/** Join multi-block system messages with paragraph breaks (matching DSH's own serializer). */
+function systemTextOf(message) {
+  const blocks = Array.isArray(message?.content) ? message.content : []
+  return blocks
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0)
+    .map((block) => block.text)
+    .join('\n\n')
+    .trim()
+}
+
+/**
+ * Extract the canonical session system prompt from both `options.system` (one-shot
+ * callers) and leading `role: 'system'` messages (DSH Agent Loop).
+ *
+ * DSH's Agent Loop puts the main system prompt in leading `role: 'system'` messages,
+ * while one-shot helpers pass `options.system`. Extract the leading blocks so the
+ * replay renderer can keep their beginning (Timeline/memory/tool rules) in-band
+ * instead of letting `tailByBytes` discard the head of an oversized transcript.
+ * They deliberately do NOT go into `_meta.antigravity.systemPrompt.append`: agy
+ * 1.6.1 accepts tiny append values but fails large ones with EOF/HTTP 429.
+ */
+export function extractSessionSystemPrompt(optionsSystem = '', messages = []) {
+  const parts = []
+  const opt = String(optionsSystem ?? '').trim()
+  if (opt) parts.push(opt)
+  const list = Array.isArray(messages) ? messages : []
+  let leadingCount = 0
+  while (leadingCount < list.length && list[leadingCount]?.role === 'system') {
+    const body = systemTextOf(list[leadingCount])
+    if (body) parts.push(body)
+    leadingCount += 1
+  }
+  return {
+    system: parts.join('\n\n'),
+    leadingCount,
+    restMessages: list.slice(leadingCount),
+  }
 }
 
 function toolCallIdOf(message) {
@@ -835,6 +887,9 @@ class Conversation {
     // is authoritative for the agent build, so adopt it as the route's window
     // instead of trusting the build-time default (256k used to be right; 1.5.21
     // reports 1,048,576). resolveModel() then hands DSH the real capacity.
+    if (update?.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
+      try { this.onConfigOptions?.(update.configOptions) } catch { /* ignore */ }
+    }
     if (update?.sessionUpdate === 'usage_update') {
       const size = Number(update.size)
       if (Number.isFinite(size) && size > 0 && this.route !== undefined) {
@@ -1201,6 +1256,7 @@ function snapshotOf(messages) {
     call: toolCallIdOf(message),
     text: textOf(message).slice(0, 160),
     n: Array.isArray(message.content) ? message.content.length : 0,
+    ...(message.role === 'system' ? { hash: hashText(systemTextOf(message)) } : {}),
   }))
 }
 
@@ -1248,6 +1304,35 @@ function tailByBytes(text, maxBytes) {
     start -= step
   }
   return text.slice(start)
+}
+
+/** Keep the oldest bytes of `text`, never splitting a UTF-8 sequence or surrogate pair. */
+function headByBytes(text, maxBytes) {
+  if (Buffer.byteLength(text) <= maxBytes) return text
+  let end = 0
+  let bytes = 0
+  for (const char of text) {
+    const size = Buffer.byteLength(char)
+    if (bytes + size > maxBytes) break
+    bytes += size
+    end += char.length
+  }
+  return text.slice(0, end)
+}
+
+/**
+ * Fit a system prompt inside the safe in-band request budget without losing the
+ * leading planning/memory rules. Oversized SDK dumps keep their beginning and
+ * ending with an explicit omission marker instead of being sent whole.
+ */
+export function fitInbandSystemPrompt(text, maxBytes = INBAND_SYSTEM_BUDGET_BYTES) {
+  const value = String(text ?? '')
+  if (Buffer.byteLength(value) <= maxBytes) return value
+  const marker = '\n\n[DSH system instructions trimmed for upstream size limits: middle section omitted; beginning and ending preserved.]\n\n'
+  if (maxBytes <= Buffer.byteLength(marker) + 100) return headByBytes(value, maxBytes)
+  const room = maxBytes - Buffer.byteLength(marker)
+  const head = Math.floor(room * 0.8)
+  return headByBytes(value, head) + marker + tailByBytes(value, room - head)
 }
 
 async function blocksFromContent(content, attachments) {
@@ -1341,7 +1426,7 @@ function hasMediaContent(message) {
   return (message?.content ?? []).some((block) => block?.type === 'image' || block?.type === 'file')
 }
 
-async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT, snapshotOut = null } = {}) {
+async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT, snapshotOut = null, maxBytes = REPLAY_BUDGET_BYTES } = {}) {
   let source = messages
   if (dedupe) {
     const compacted = compactTranscriptMessages(messages, {
@@ -1361,7 +1446,7 @@ async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT
   const lines = []
   for (const message of source) {
     if (message.role === 'user' && isTurnTimestampReminder(message)) continue
-    const body = textOf(message).trim()
+    const body = message.role === 'system' ? systemTextOf(message) : textOf(message).trim()
     // Old transcripts may still carry a base64 payload the agent pasted before
     // the guard existed; replaying it re-teaches the wrong behaviour.
     if (message.role === 'tool') lines.push(`[tool ${toolCallIdOf(message)}]\n${sanitizeToolText(body)}`)
@@ -1369,7 +1454,7 @@ async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT
   }
   const lastUser = latestUserRequest(messages) ?? [...messages].reverse().find((message) => message.role === 'user')
   const newest = textOf(lastUser).trim().slice(0, 120)
-  const body = tailByBytes(lines.join('\n\n'), REPLAY_BUDGET_BYTES)
+  const body = tailByBytes(lines.join('\n\n'), maxBytes)
   // After a replay the model sees many turns at once and happily answers the most
   // interesting one. State which message is the actual request.
   const footer = newest
@@ -1560,6 +1645,105 @@ class Runtime {
     this.home = route.home
     this.agent = route.agent || AGENT_NAME
     this.prepared = undefined
+    const seedModels = Array.isArray(route.configuredModels) && route.configuredModels.length > 0
+      ? route.configuredModels
+      : (route.modelId ? [{ id: route.modelId, name: route.modelName || route.modelId }] : [])
+    this.catalog = new ModelCatalog({
+      routeKey: `${route.id}:${route.provider}`,
+      staticModels: Boolean(route.staticModels || !DYNAMIC_MODELS),
+      seedModels,
+      persist: !isMockAcpCommand() || Boolean(process.env.DSH_AGY_MODELS_CACHE_FILE),
+      onChanged: (diff) => this.#onModelsChanged(diff),
+    })
+    this.modelsRefreshInFlight = undefined
+  }
+
+  #onModelsChanged(diff) {
+    const parts = []
+    if (diff.added.length > 0) parts.push(`+${diff.added.join(',')}`)
+    if (diff.removed.length > 0) parts.push(`-${diff.removed.join(',')}`)
+    if (diff.updated.length > 0) parts.push(`~${diff.updated.join(',')}`)
+    log(this.ctx, `${this.route.provider}: model catalog updated (${this.catalog.list().length} models${parts.length ? `; ${parts.join(' ')}` : ''})`)
+    diag('models.updated', { provider: this.route.provider, count: this.catalog.list().length, ...diff })
+    try { this.ctx?.emit?.('llm/models-updated', this.route.provider) } catch { /* ignore */ }
+  }
+
+  #probeWorkspace() {
+    if (this.isLocal) {
+      const candidate = this.link?.agyHome || homedir()
+      return existsSync(candidate) ? candidate : homedir()
+    }
+    return this.workspace()
+  }
+
+  /** Discover latest upstream models & per-model thinking efforts (single-flight). */
+  async refreshModels({ force = false, reason = 'manual', timeoutMs = MODELS_DISCOVERY_TIMEOUT_MS } = {}) {
+    if (this.catalog.staticModels) {
+      return { ok: true, models: this.catalog.list(), meta: this.catalog.summary(), changed: false }
+    }
+    if (this.modelsRefreshInFlight) {
+      if (!force) return this.modelsRefreshInFlight
+      // Wait for the in-flight probe rather than stacking concurrent probe sessions.
+      return this.modelsRefreshInFlight
+    }
+    const run = (async () => {
+      try {
+        if (this.ready) {
+          try { await this.ready } catch { /* link/local CLI may still work */ }
+        }
+        if (!this.link) this.link = new Link(this.ctx, this)
+        await this.#prepareRemoteHome()
+        await this.link.start()
+        const acpResult = await discoverModelsViaAcp(this.link, {
+          cwd: this.#probeWorkspace(),
+          probeEfforts: true,
+          timeoutMs,
+        })
+        if (acpResult && acpResult.models.length > 0) {
+          const diff = this.catalog.applySnapshot(acpResult.models, {
+            source: acpResult.source,
+            fetchedAt: acpResult.fetchedAt,
+            agentVersion: acpResult.agentVersion,
+            modes: acpResult.modes,
+            tier: acpResult.tier,
+          })
+          return { ok: true, models: this.catalog.list(), meta: this.catalog.summary(), changed: diff.changed, diff }
+        }
+        // Fallback for older local agy builds whose ACP session/new omits model listing.
+        if (this.isLocal && !isMockAcpCommand()) {
+          const agyBinary = this.link?.agyBinary || resolveAgyBinary({ configured: this.route.agyBinary })
+          const proxyUrl = this.link?.proxyUrl || ''
+          const cliResult = await discoverModelsViaCli({
+            agyBinary,
+            proxyUrl,
+            timeoutMs: Math.max(timeoutMs, 25_000),
+          })
+          if (cliResult && cliResult.models.length > 0) {
+            const diff = this.catalog.applySnapshot(cliResult.models, {
+              source: cliResult.source,
+              fetchedAt: cliResult.fetchedAt,
+              agentVersion: this.link?.agentVersion ?? null,
+            })
+            return { ok: true, models: this.catalog.list(), meta: this.catalog.summary(), changed: diff.changed, diff }
+          }
+        }
+        return { ok: true, models: this.catalog.list(), meta: this.catalog.summary(), changed: false }
+      } catch (error) {
+        this.catalog.recordError(error)
+        log(this.ctx, `${this.route.provider}: dynamic model discovery (${reason}) failed: ${error instanceof Error ? error.message : error}`)
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          models: this.catalog.list(),
+          meta: this.catalog.summary(),
+          changed: false,
+        }
+      } finally {
+        if (this.modelsRefreshInFlight === run) this.modelsRefreshInFlight = undefined
+      }
+    })()
+    this.modelsRefreshInFlight = run
+    return run
   }
 
   /** Keep the original store keys for the first route so existing sessions resume. */
@@ -1622,7 +1806,8 @@ class Runtime {
       agentVersion: this.link?.agentVersion ?? null,
       activeConversations: this.conversations.size,
       streamingConversations: [...this.conversations.values()].filter((c) => c.streaming).length,
-      models: modelListFor(this.route),
+      models: this.catalog.list(),
+      modelsMeta: this.catalog.summary(),
     }
   }
 
@@ -1641,7 +1826,16 @@ class Runtime {
     })
     // Warm the front only after this route's tunnel answers. Starting agy first
     // makes it sit on a dead MCP port and then answer with no tools at all.
-    if (WARMUP) this.ready.then(() => this.link?.start()).catch(() => {})
+    if (WARMUP) {
+      this.ready
+        .then(() => this.link?.start())
+        .then(() => {
+          if (!this.stopping && !this.catalog.staticModels && (!isMockAcpCommand() || MOCK_CATALOG_PROBE)) {
+            void this.refreshModels({ reason: 'startup' }).catch(() => {})
+          }
+        })
+        .catch(() => {})
+    }
     void this.ready.then(() => this.#reportRemote()).catch(() => {})
     this.sweeper = setInterval(() => this.#sweep(), SWEEP_MS)
     this.sweeper.unref?.()
@@ -1720,6 +1914,9 @@ class Runtime {
     for (const conversation of this.conversations.values()) conversation.link = this.link
     await this.link.start()
     log(this.ctx, `${this.route.provider}: ACP front restarted (${this.link.agentVersion ?? 'unknown version'})`)
+    if (!this.stopping && !this.catalog.staticModels && (!isMockAcpCommand() || MOCK_CATALOG_PROBE)) {
+      void this.refreshModels({ force: true, reason: 'front-restart' }).catch(() => {})
+    }
   }
 
   async #bootstrap() {
@@ -2288,6 +2485,9 @@ class Runtime {
     conversation = new Conversation(key)
     conversation.link = this.link
     conversation.route = this.route
+    conversation.onConfigOptions = (configOptions) => {
+      this.catalog.ingestConfigOptions(configOptions, { modelId: conversation.model, updateDefaultEffort: false })
+    }
     conversation.opening = true
     this.conversations.set(key, conversation)
     this.tenants.set(conversation.tenant, conversation)
@@ -2371,16 +2571,19 @@ class Runtime {
       diag('session.migrate', { from: saved.agentVersion, to: conversation.link.agentVersion })
       this.store.delete(this.persistedKey(conversation.key))
     }
-    const staleTools = saved?.sessionId !== undefined && (saved.toolKey ?? '') !== toolKey
-    if (staleTools) {
-      log(this.ctx, `session ${saved.sessionId} was bound to a different tool set; re-handshaking`)
-      diag('session.repair', { key: conversation.key, reason: 'tool-set-changed' })
-      conversation.repairAttempts += 1
+    const staleTools = !upgraded && saved?.sessionId !== undefined && (saved.toolKey ?? '') !== toolKey
+    const staleSystem = !upgraded && saved?.sessionId !== undefined && saved.systemHash !== undefined && saved.systemHash !== currentSystemHash
+    if (staleTools || staleSystem) {
+      const reason = staleTools ? 'tool-set-changed' : 'system-prompt-changed'
+      log(this.ctx, `session ${saved.sessionId} was bound to a different ${staleTools ? 'tool set' : 'system prompt'}; re-handshaking`)
+      diag('session.repair', { key: conversation.key, reason })
+      if (staleTools) conversation.repairAttempts += 1
       try { await conversation.link.request('session/close', { sessionId: saved.sessionId }, 5_000) } catch { /* already gone */ }
       this.store.delete(this.persistedKey(conversation.key))
-    } else if (saved?.sessionId) {
+    } else if (!upgraded && saved?.sessionId) {
       try {
-        await conversation.link.request('session/resume', { sessionId: saved.sessionId, ...params }, 45_000)
+        const resumed = await conversation.link.request('session/resume', { sessionId: saved.sessionId, ...params }, 45_000)
+        this.catalog.ingestAcpSession(resumed, { agentVersion: conversation.link?.agentVersion, isResume: true })
         const stored = Array.isArray(saved.baseline) ? saved.baseline : []
         // Only trust the resumed context when our history is still an extension of
         // what that session already saw; otherwise the transcript must be replayed
@@ -2422,6 +2625,7 @@ class Runtime {
     conversation.mcpToolsSyncedKey = ''
     conversation.mcpToolsNotifiedKey = ''
     const created = await conversation.link.request('session/new', params, 40_000)
+    this.catalog.ingestAcpSession(created, { agentVersion: conversation.link?.agentVersion, isResume: false })
     conversation.sessionId = created.sessionId
     conversation.link.register(created.sessionId, conversation)
     conversation.linkEpoch = conversation.link.epoch
@@ -2496,51 +2700,88 @@ class Runtime {
   }
 
   async configure(conversation, modelId, effort) {
-    const entry = modelEntryFor(this.route, modelId)
-    const targetModel = entry.id
-    if (conversation.model !== targetModel) {
-      const res = await conversation.link.request('session/set_config_option', { sessionId: conversation.sessionId, configId: 'model', value: targetModel })
-      conversation.model = targetModel
-      // Switching model resets agy's active thought_level to that model's default.
-      conversation.effort = res?.configOptions?.find((c) => c.id === 'thought_level')?.currentValue
+    const requestedId = String(modelId || this.route.modelId || this.catalog.defaultModelId() || '').trim()
+    let entry = this.catalog.get(requestedId)
+    // Startup discovery is asynchronous. A first turn arriving before it settles used to
+    // send the bare DSH id (e.g. gemini-4-neon) to agy, which only accepts its upstream
+    // config-option value and answered `Unknown model ID`. Join the in-flight probe (or
+    // start one) before configuring the real session.
+    if (!entry.known && !this.catalog.staticModels && (!isMockAcpCommand() || MOCK_CATALOG_PROBE)) {
+      await this.refreshModels({ reason: 'configure-cold' }).catch(() => {})
+      entry = this.catalog.get(requestedId)
     }
-    const supported = Array.isArray(entry.efforts) ? entry.efforts : defaultEffortsFor(targetModel)
-    if (supported.length === 0) {
+    const targetModel = entry.id
+    if (!targetModel) return
+    let liveParsed = null
+    if (conversation.model !== targetModel) {
+      const res = await conversation.link.request('session/set_config_option', {
+        sessionId: conversation.sessionId,
+        configId: 'model',
+        value: targetModel,
+      })
+      conversation.model = targetModel
+      if (Array.isArray(res?.configOptions)) {
+        this.catalog.ingestConfigOptions(res.configOptions, { modelId: targetModel, updateDefaultEffort: true })
+        liveParsed = parseAcpConfigOptions(res.configOptions)
+        // Switching model resets agy's active thought_level to that model's default.
+        conversation.effort = liveParsed.currentEffort
+      } else {
+        conversation.effort = undefined
+      }
+    }
+    const refreshed = this.catalog.get(targetModel)
+    let supported
+    if (liveParsed?.hasConfigOptions) {
+      supported = liveParsed.hasThoughtLevel ? liveParsed.efforts : (liveParsed.hasModelOption ? [] : refreshed.efforts)
+    } else {
+      supported = Array.isArray(refreshed.efforts) ? refreshed.efforts : undefined
+    }
+    if (Array.isArray(supported) && supported.length === 0) {
       conversation.effort = undefined
       return
     }
-    let level
-    if (effort && supported.includes(effort)) {
-      level = effort
-    } else if ((effort === 'max' || effort === 'xhigh') && supported.includes('xhigh')) {
-      level = 'xhigh'
-    } else if ((effort === 'max' || effort === 'xhigh') && supported.includes('high')) {
-      level = 'high'
-    } else {
-      level = entry.defaultEffort && supported.includes(entry.defaultEffort)
-        ? entry.defaultEffort
-        : (supported.includes('medium') ? 'medium' : supported[0])
-    }
-    if (conversation.effort !== level) {
-      // agy only implements thought_level for some models and answers -32602 for the rest.
-      // Step down the ladder instead of failing the whole turn.
-      const ladder = ['xhigh', 'high', 'medium', 'low'].filter((x) => supported.includes(x))
-      const order = [level, ...ladder.filter((x) => x !== level)]
-      let applied = false
-      for (const candidate of order) {
-        try {
-          await conversation.link.request('session/set_config_option', { sessionId: conversation.sessionId, configId: 'thought_level', value: candidate })
-          conversation.effort = candidate
-          applied = true
-          break
-        } catch (err) {
-          const text = err instanceof Error ? err.message : String(err)
-          if (FRONT_STALE.test(text)) throw err
-          /* model has no such level */
-        }
+    let order
+    if (Array.isArray(supported)) {
+      let level
+      if (effort && supported.includes(effort)) {
+        level = effort
+      } else if (effort === 'max' || effort === 'xhigh') {
+        level = supported[supported.length - 1]
+      } else {
+        level = refreshed.defaultEffort && supported.includes(refreshed.defaultEffort)
+          ? refreshed.defaultEffort
+          : (supported.includes('medium') ? 'medium' : supported[0])
       }
-      if (!applied) conversation.effort = undefined
+      if (conversation.effort === level) return
+      // Step down the model's own dynamically discovered effort list instead of failing the turn.
+      const ladder = [...supported].reverse()
+      order = [level, ...ladder.filter((x) => x !== level)]
+    } else {
+      // Efforts not yet known (e.g. minimal mock ACP before discovery): forward requested effort directly.
+      if (!effort || conversation.effort === effort) return
+      order = [effort]
     }
+    let applied = false
+    for (const candidate of order) {
+      try {
+        const tlRes = await conversation.link.request('session/set_config_option', {
+          sessionId: conversation.sessionId,
+          configId: 'thought_level',
+          value: candidate,
+        })
+        if (Array.isArray(tlRes?.configOptions)) {
+          this.catalog.ingestConfigOptions(tlRes.configOptions, { modelId: targetModel, updateDefaultEffort: false })
+        }
+        conversation.effort = candidate
+        applied = true
+        break
+      } catch (err) {
+        const text = err instanceof Error ? err.message : String(err)
+        if (FRONT_STALE.test(text)) throw err
+        /* model has no such level */
+      }
+    }
+    if (!applied) conversation.effort = undefined
   }
 
   async *stream(options) {
@@ -2656,8 +2897,11 @@ class Runtime {
           log(this.ctx, `not re-handshaking ${conversation.key}: ${SESSION_REPAIRS} repairs already spent`)
         }
       }
+      // Only a one-shot caller's `options.system` belongs in `_meta.systemPrompt.append`.
+      // DSH Agent Loop's main prompt (leading role:system messages) is delivered in-band below.
+      const optionsSystem = String(options.system ?? '').trim()
       try {
-        await this.ensureSession(conversation, tools, { messages, forceNew, system: options.system ?? '' })
+        await this.ensureSession(conversation, tools, { messages, forceNew, system: optionsSystem })
         await this.configure(conversation, options.model, options.reasoningEffort)
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error)
@@ -2804,10 +3048,17 @@ class Runtime {
     } else if (continued) {
       conversation.deliverResults(await Promise.all(continued.map((message) => mcpContentOf(message, attachments))))
     } else {
+      const optionsSystem = String(options.system ?? '').trim()
+      const { system: sessionSystem, restMessages } = extractSessionSystemPrompt('', messages)
       const reusable = samePrefix(conversation.baseline, messages) && conversation.baseline.length > 0
       let prompt
       if (reusable) {
         const fresh = messages.slice(conversation.baseline.length)
+        const freshSystemBlocks = fresh
+          .filter((message) => message?.role === 'system')
+          .map((message) => systemTextOf(message))
+          .filter(Boolean)
+          .map((text) => ({ type: 'text', text: `[system]\n${text}` }))
         const freshUsers = fresh.filter((message) => message?.role === 'user' && !isTurnTimestampReminder(message))
         const requests = freshUsers.filter((message) => !isInjectedUserMessage(message))
         const context = freshUsers.filter((message) => isInjectedUserMessage(message))
@@ -2819,7 +3070,7 @@ class Runtime {
             })
           : { kept: context, dropped: 0 }
         if (dedupedContext.dropped > 0) diag('context.dedupe', { key: conversation.key, dropped: dedupedContext.dropped })
-        const blocks = []
+        const blocks = [...freshSystemBlocks]
         if (requests.length > 0) {
           // Context first, request last: a prompt that ENDED with the skill catalogue
           // or the turn timestamp was answered as "已收到技能目录与运行环境更新…".
@@ -2832,14 +3083,29 @@ class Runtime {
         }
         prompt = blocks
       } else {
-        prompt = await renderTranscript(messages, attachments, {
+        // The main DSH system prompt stays in the ordinary user-content envelope. Sending
+        // its full 114–210 KB through `_meta.antigravity.systemPrompt.append` makes agy
+        // large-input calls end in EOF/HTTP 429 even with subscription quota remaining.
+        // Bound the total and keep the leading Timeline/memory rules + ending intact.
+        const inlineOptions = optionsSystem && optionsSystem !== conversation.system ? optionsSystem : ''
+        const inlineSystem = fitInbandSystemPrompt([inlineOptions, sessionSystem].filter(Boolean).join('\n\n'))
+        const reservedBytes = Buffer.byteLength(inlineSystem) + 256
+        const historyBudget = Math.max(MIN_HISTORY_PROMPT_BYTES, REPLAY_BUDGET_BYTES - reservedBytes)
+        prompt = await renderTranscript(restMessages, attachments, {
           dedupe: DEDUPE_CONTEXT,
           snapshotOut: conversation.lastSnapshots,
+          maxBytes: historyBudget,
         })
+        if (inlineSystem) {
+          prompt = [{ type: 'text', text: `[system]\n${inlineSystem}\n\n` }, ...prompt]
+          if (inlineOptions) conversation.system = optionsSystem
+        }
       }
-      if (options.system && options.system !== conversation.system) {
-        prompt = [{ type: 'text', text: `${options.system}\n\n` }, ...prompt]
-        conversation.system = options.system
+      // One-shot helper system updates when `_meta` is disabled or the changed value
+      // belongs to an already-live/reusable session. Session prompts are handled above.
+      if (optionsSystem && optionsSystem !== conversation.system) {
+        prompt = [{ type: 'text', text: `${optionsSystem}\n\n` }, ...prompt]
+        conversation.system = optionsSystem
       }
       if (prompt.length === 0) {
         // A rules-only prompt makes the agent answer "understood, what can I help
@@ -2939,39 +3205,9 @@ class Runtime {
   }
 }
 
-const EFFORT_LABELS = {
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra High',
-}
-
-function modelListFor(route) {
-  if (Array.isArray(route.models) && route.models.length > 0) return route.models
-  const efforts = defaultEffortsFor(route.modelId)
-  return [{
-    id: route.modelId,
-    name: route.modelName,
-    efforts,
-    defaultEffort: efforts.includes('medium') ? 'medium' : efforts[0],
-  }]
-}
-
-function modelEntryFor(route, modelId) {
-  const id = modelId || route.modelId
-  const hit = modelListFor(route).find((entry) => entry.id === id)
-  if (hit) return hit
-  const efforts = defaultEffortsFor(id)
-  return {
-    id,
-    name: id === route.modelId ? route.modelName : id,
-    efforts,
-    defaultEffort: efforts.includes('medium') ? 'medium' : efforts[0],
-  }
-}
-
 function createAdapter(runtime) {
   const route = runtime.route
+  const canProbe = () => !runtime.catalog.staticModels && (!isMockAcpCommand() || MOCK_CATALOG_PROBE)
   return {
     providerInfo(provider) {
       return { id: provider, name: route.providerName }
@@ -2982,7 +3218,14 @@ function createAdapter(runtime) {
       return { width: image.width || 1, height: image.height || 1, maxBytes: 4_000_000 }
     },
     async listModels(provider) {
-      return modelListFor(route).map((entry) => ({
+      if (canProbe()) {
+        if (!runtime.catalog.hasModels()) {
+          await runtime.refreshModels({ reason: 'listModels-cold' }).catch(() => {})
+        } else if (runtime.catalog.isStale(MODELS_TTL_MS)) {
+          void runtime.refreshModels({ reason: 'listModels-stale' }).catch(() => {})
+        }
+      }
+      return runtime.catalog.list().map((entry) => ({
         provider,
         id: entry.id,
         name: entry.name,
@@ -2991,19 +3234,23 @@ function createAdapter(runtime) {
       }))
     },
     async resolveModel(provider, model) {
-      const entry = modelEntryFor(route, model)
-      const efforts = Array.isArray(entry.efforts) ? entry.efforts : defaultEffortsFor(entry.id)
+      let entry = runtime.catalog.get(model)
+      if (!entry.known && !runtime.catalog.hasModels() && canProbe()) {
+        await runtime.refreshModels({ reason: 'resolveModel-cold' }).catch(() => {})
+        entry = runtime.catalog.get(model)
+      }
+      const efforts = Array.isArray(entry.efforts) ? entry.efforts : []
       const contextWindow = route.contextWindows?.[entry.id] ?? route.contextWindow ?? CONTEXT_WINDOW
       return {
         provider,
         id: model,
-        name: entry.name,
+        name: entry.name || model,
         description: `${route.providerName} via the official Antigravity ACP server`,
         inputModalities: ['text', 'image'],
         context: { contextWindow },
         ...(efforts.length > 0 ? {
           reasoning: {
-            efforts: efforts.map((id) => ({ id, name: EFFORT_LABELS[id] ?? id })),
+            efforts: efforts.map((id) => ({ id, name: formatEffortLabel(id, entry.effortLabels?.[id]) })),
             defaultEffort: entry.defaultEffort && efforts.includes(entry.defaultEffort)
               ? entry.defaultEffort
               : (efforts.includes('medium') ? 'medium' : efforts[0]),
@@ -3021,8 +3268,8 @@ function createAdapter(runtime) {
 }
 
 export function apply(ctx) {
-  applyQuota(ctx)
   const runtimes = []
+  applyQuota(ctx, runtimes)
   const doctor = new Doctor(ctx, runtimes)
   applyDoctor(ctx, doctor)
   for (const route of routes()) {

@@ -1,5 +1,21 @@
 # Changelog
 
+## 5.9.0 — 2026-12-20
+
+- **动态模型与思考强度发现（`models-catalog.js`、`deployment.js`、`index.js`）**：
+  - 移除源码内写死的模型列表与 `DEFAULT_EFFORTS` / `THREE_LEVEL_EFFORTS` 矩阵；`route.models` / `modelId` 仅在显式配置时作为离线种子或 `staticModels: true` / `DSH_AGY_DYNAMIC_MODELS=0` 的静态锁定。
+  - 通过实时 ACP 轻量探测（`session/new` + 每模型 `session/set_config_option`，随后关闭探测会话）读取上游模型、展示名、每模型 `thought_level` 档位/标签/默认值；较旧 `agy` 可用 `agy models` CLI 兜底。
+  - 新增磁盘缓存 `~/.dsh/cache/antigravity-acp/models-cache.json`（TTL 默认 5 分钟、后台刷新）、真实会话被动同步及 `llm/models-updated` 通知；`listModels()` / `resolveModel()` 直接返回实时目录。
+  - 修复冷启动缓存竞态：`configure()` 遇到未知模型先等待单飞 `refreshModels()` 再配置，避免空缓存首轮发出未就绪 ID 报 `Unknown model ID`。
+  - 设置页新增模型来源、数量、各档位与上游默认值展示及「刷新模型」；新增 `POST /api/agy-doctor/models/refresh` 与 `antigravity_doctor({ action: 'refresh_models' })`；额度强刷会并发同步模型目录，额度分组按当前模型族动态匹配。
+  - 新增 `test/dynamic-models.test.mjs`（10 项断言），`package.json` 打包列表加入 `models-catalog.js`。
+- **系统提示词安全投递与预算（`index.js`、`test/system-prompt.test.mjs`、`test/mock-agy-acp.mjs`）**：
+  - 实机确认 `agy 1.6.1` 只在很小的 `_meta.antigravity.systemPrompt.append` 下稳定；16KB～210KB 的注入会出现 EOF / HTTP 429，即使订阅额度仍充足。主对话前导 `role: 'system'` 改回普通带内 `[system]` 文本，只有短的一次性 `options.system` 保留 `_meta` 路径。
+  - 新增 `fitInbandSystemPrompt()`：主提示词上限 120 KB、系统与历史合计按 `REPLAY_BUDGET_BYTES`（默认 160 KB）预算；超长时保留前 80% / 后 20% 并插入省略标记，Timeline、memory_context 等开头规则与收尾指令不被尾部截断。历史回放改用剩余预算；稳态增量仍转发中途系统更新。
+  - `systemHash` 记录规范化；旧版错误大 `_meta` 会话恢复时自动重握手，不再复用。
+  - 新增 / 重写 `test/system-prompt.test.mjs`（9 项断言）；mock ACP 支持 `MOCK_PROMPT_CAPTURE` 抓取完整带内提示用于预算断言。
+- **验证**：全量 `npm test` 19 组自动化测试通过；真实 `agy 1.6.1` 实测 114 KB DSH 系统提示带内返回 `OK`、204 KB 旧提示裁剪至 120 KB 返回 `OK`、空模型缓存冷启动返回 `OK`。详细架构、事故复盘、配置与历史见 [docs/project-guide.md](docs/project-guide.md)。
+
 ## 5.8.1
 
 - **输入框额度角标单击直接刷新（`client.js`）**：

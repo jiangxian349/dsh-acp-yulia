@@ -1,5 +1,7 @@
 # 架构
 
+> **版本说明（v5.9.0，2026-12-20）**：本文保留早期“仅 SSH 远端 + 硬编码模型”阶段的架构记录。当前版本默认支持本机原生直启、动态模型发现、本地 CLI 额度和带内提示词预算；权威说明见 [project-guide.md](project-guide.md)。
+
 当前实现。最初的计划图在 [history/architecture-diagram.svg](history/architecture-diagram.svg)，计划正文在 [history/migration-plan.md](history/migration-plan.md)。和计划不一致的地方以本文和 [decisions.md](decisions.md) 为准。
 
 ## 两条互不替代的路

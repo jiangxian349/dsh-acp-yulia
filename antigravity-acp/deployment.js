@@ -42,78 +42,52 @@ function pick(envName, localValue, fallback = '') {
   return fallback
 }
 
-export const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh']
-export const THREE_LEVEL_EFFORTS = ['low', 'medium', 'high']
-
 /**
- * Exact thinking-level catalogue verified against official agy 1.6.0 CLI:
- * - gemini-4-neon / gemini-4-hydrogen: low, medium, high, xhigh
- * - gemini-4-carbon / claude-opus-5-5 / claude-sonnet-5-5: low, medium, high (no xhigh)
- * - orchestrator models: no thought_level
- * - none of agy's models accept "max"
+ * Normalize explicitly configured models from `~/.dsh/antigravity-acp.local.json`.
+ * Models & per-model thinking efforts are discovered dynamically from upstream `agy`
+ * by default; configured models serve only as an offline seed unless `staticModels: true`
+ * (or `DSH_AGY_DYNAMIC_MODELS=0`) is explicitly set.
  */
-export const DEFAULT_MODELS = [
-  { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
-  { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', efforts: [...THREE_LEVEL_EFFORTS], defaultEffort: 'medium' },
-  { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: [...DEFAULT_EFFORTS], defaultEffort: 'medium' },
-  { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: [...THREE_LEVEL_EFFORTS], defaultEffort: 'medium' },
-  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: [...THREE_LEVEL_EFFORTS], defaultEffort: 'medium' },
-]
-
-export function defaultEffortsFor(modelId) {
-  const id = String(modelId || '').toLowerCase()
-  const known = DEFAULT_MODELS.find((m) => m.id === id)
-  if (known) return [...known.efforts]
-  if (id.includes('orchestrator')) return []
-  if (id.startsWith('claude-') || id.includes('carbon')) return [...THREE_LEVEL_EFFORTS]
-  return [...DEFAULT_EFFORTS]
-}
-
-function normalizeModels(rawModels, fallbackId, fallbackName) {
-  if (!Array.isArray(rawModels) || rawModels.length === 0) {
-    // Include the requested primary model first, followed by the remaining standard models
-    // so zero-config and minimal single-model configs still expose the full agy catalogue.
-    const primary = DEFAULT_MODELS.find((m) => m.id === fallbackId) ?? {
-      id: fallbackId,
-      name: fallbackName,
-      efforts: defaultEffortsFor(fallbackId),
-      defaultEffort: 'medium',
-    }
-    const rest = DEFAULT_MODELS.filter((m) => m.id !== primary.id).map((m) => ({
-      ...m,
-      efforts: [...m.efforts],
-    }))
-    return [{ ...primary, efforts: [...primary.efforts] }, ...rest]
-  }
-  return rawModels.map((entry) => {
+export function normalizeConfiguredModels(rawModels) {
+  if (!Array.isArray(rawModels) || rawModels.length === 0) return []
+  const out = []
+  const seen = new Set()
+  for (const entry of rawModels) {
     const item = entry !== null && typeof entry === 'object' ? entry : {}
-    const id = String(item.id || fallbackId)
-    const name = String(item.name || id)
+    const id = String(item.id || '').trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const name = String(item.name || id).trim() || id
     const efforts = Array.isArray(item.efforts)
-      ? item.efforts.map(String).filter(Boolean)
-      : defaultEffortsFor(id)
-    const defaultEffort = efforts.length === 0
-      ? undefined
-      : String(item.defaultEffort && efforts.includes(String(item.defaultEffort))
+      ? [...new Set(item.efforts.map((e) => String(e ?? '').trim()).filter(Boolean))]
+      : undefined
+    const effortLabels = item.effortLabels && typeof item.effortLabels === 'object' ? { ...item.effortLabels } : {}
+    const defaultEffort = Array.isArray(efforts) && efforts.length > 0
+      ? String(item.defaultEffort && efforts.includes(String(item.defaultEffort))
         ? item.defaultEffort
         : (efforts.includes('medium') ? 'medium' : efforts[0]))
-    return { id, name, efforts, defaultEffort }
-  })
+      : undefined
+    out.push({ id, name, efforts, effortLabels, defaultEffort })
+  }
+  return out
 }
 
 function routeFrom(raw, index) {
   const source = raw !== null && typeof raw === 'object' ? raw : {}
-  const modelId = String(source.modelId || 'gemini-4-hydrogen')
-  const modelName = String(source.modelName || 'Gemini 4 Hydrogen')
-  const models = normalizeModels(source.models, modelId, modelName)
+  const configuredModels = normalizeConfiguredModels(source.models)
+  const modelId = String(source.modelId || configuredModels[0]?.id || '').trim()
+  const modelName = String(source.modelName || configuredModels[0]?.name || modelId).trim()
+  const staticModels = process.env.DSH_AGY_DYNAMIC_MODELS === '0' || Boolean(source.staticModels)
   return {
     id: String(source.id || (index === 0 ? 'primary' : `route-${index + 1}`)),
     provider: String(source.provider || (index === 0 ? 'antigravity' : `antigravity-${index + 1}`)),
     providerName: String(source.providerName || (index === 0 ? 'Gemini (AI Pro)' : `Gemini (AI Pro ${index + 1})`)),
     mode: String(source.mode || '').trim().toLowerCase(),
-    modelId: models[0].id,
-    modelName: models[0].name,
-    models,
+    modelId,
+    modelName,
+    staticModels,
+    configuredModels,
+    models: configuredModels,
     sshHost: String(source.sshHost || ''),
     sshKey: String(source.sshKey || ''),
     proxyUrl: String(source.proxyUrl || ''),
@@ -142,8 +116,10 @@ function configuredRoutes() {
     provider: 'antigravity',
     providerName: 'Gemini (AI Pro)',
     mode: pick('DSH_AGY_MODE', local.mode, ''),
-    modelId: pick('DSH_AGY_MODEL_ID', local.modelId, 'gemini-4-hydrogen'),
-    modelName: pick('DSH_AGY_MODEL_NAME', local.modelName, 'Gemini 4 Hydrogen'),
+    modelId: pick('DSH_AGY_MODEL_ID', local.modelId, ''),
+    modelName: pick('DSH_AGY_MODEL_NAME', local.modelName, ''),
+    staticModels: Boolean(local.staticModels),
+    models: Array.isArray(local.models) ? local.models : undefined,
     sshHost: pick('DSH_AGY_SSH_HOST', local.sshHost),
     sshKey: pick('DSH_AGY_SSH_KEY', local.sshKey),
     proxyUrl: pick('DSH_AGY_PROXY', local.proxyUrl),
@@ -165,9 +141,12 @@ export function routes() {
 /** Two routes that share a model label would be indistinguishable in the picker. */
 function disambiguate(list) {
   const counts = new Map()
-  for (const route of list) counts.set(route.modelName, (counts.get(route.modelName) ?? 0) + 1)
+  for (const route of list) {
+    if (!route.modelName) continue
+    counts.set(route.modelName, (counts.get(route.modelName) ?? 0) + 1)
+  }
   return list.map((route) => (
-    counts.get(route.modelName) > 1
+    route.modelName && counts.get(route.modelName) > 1
       ? { ...route, modelName: `${route.modelName} · ${route.providerName}` }
       : route
   ))

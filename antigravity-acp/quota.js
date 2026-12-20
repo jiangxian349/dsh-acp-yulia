@@ -172,9 +172,13 @@ export async function collectLocalRoute(route, deps = {}) {
   } catch { /* fall back to process env */ }
 
   const agyBinary = deps.agyBinary ?? resolveAgyBinary({ configured: route.agyBinary })
+  const refreshModelsTask = deps.force && typeof deps.runtime?.refreshModels === 'function'
+    ? deps.runtime.refreshModels({ force: true, reason: 'quota-refresh' }).catch(() => null)
+    : Promise.resolve(null)
   const [usageRes, authRes] = await Promise.all([
     runUsage({ agyBinary, proxyUrl }),
     runAuth({ agyBinary, proxyUrl, timeoutMs: 10_000 }).catch(() => ({ status: 'unknown', ok: false, email: null })),
+    refreshModelsTask,
   ])
 
   if (!usageRes.ok) {
@@ -187,12 +191,20 @@ export async function collectLocalRoute(route, deps = {}) {
     }
   }
 
-  const models = (route.models ?? [{ id: route.modelId, name: route.modelName }]).map((m) => ({
+  const liveModels = typeof deps.runtime?.catalog?.list === 'function' ? deps.runtime.catalog.list() : []
+  const sourceModels = liveModels.length > 0
+    ? liveModels
+    : (Array.isArray(route.models) && route.models.length > 0
+      ? route.models
+      : (route.modelId ? [{ id: route.modelId, name: route.modelName || route.modelId }] : []))
+  const models = sourceModels.map((m) => ({
     id: m.id,
     name: m.name,
     provider: route.provider,
     providerName: route.providerName,
-    efforts: m.efforts ?? [],
+    efforts: Array.isArray(m.efforts) ? m.efforts : [],
+    effortLabels: m.effortLabels ?? {},
+    defaultEffort: m.defaultEffort,
   }))
   const account = {
     email: authRes?.email ?? null,
@@ -210,8 +222,16 @@ export function invalidateQuotaCache() {
   cache.payload = undefined
 }
 
-async function collectRoute(ctx, route) {
+function runtimeForRoute(runtimes, route) {
+  if (!Array.isArray(runtimes) || runtimes.length === 0) return null
+  return runtimes.find((r) => r?.route?.id === route.id && r?.route?.provider === route.provider)
+    ?? runtimes.find((r) => r?.route?.provider === route.provider)
+    ?? null
+}
+
+async function collectRoute(ctx, route, { runtimes = [], force = false } = {}) {
   const label = { id: route.id, provider: route.provider, name: route.providerName }
+  const runtime = runtimeForRoute(runtimes, route)
   if (route.quotaUrl && route.quotaCredential) {
     try {
       const [account, usage, catalogue] = await Promise.all([
@@ -219,23 +239,38 @@ async function collectRoute(ctx, route) {
         bridgeJson(ctx.credentials, route, '/v1/usage', 150_000),
         bridgeJson(ctx.credentials, route, '/v1/models', 90_000),
       ])
-      return { ...label, ...publicStatus(account, usage, catalogue?.data, 'tunnel') }
+      if (Array.isArray(catalogue?.data) && typeof runtime?.catalog?.ingestBridgeModels === 'function') {
+        runtime.catalog.ingestBridgeModels(catalogue.data)
+      }
+      const liveModels = typeof runtime?.catalog?.list === 'function' ? runtime.catalog.list() : []
+      const models = liveModels.length > 0
+        ? liveModels.map((m) => ({
+          id: m.id,
+          name: m.name,
+          provider: route.provider,
+          providerName: route.providerName,
+          efforts: Array.isArray(m.efforts) ? m.efforts : [],
+          effortLabels: m.effortLabels ?? {},
+          defaultEffort: m.defaultEffort,
+        }))
+        : catalogue?.data
+      return { ...label, ...publicStatus(account, usage, models, 'tunnel') }
     } catch (error) {
       return { ...label, ok: false, error: error instanceof Error ? error.message : String(error) }
     }
   }
   if (isLocalRoute(route)) {
-    return collectLocalRoute(route)
+    return collectLocalRoute(route, { runtime, force })
   }
   return { ...label, ok: false, error: '这条 SSH 远端线路尚未配置额度桥（quotaUrl / quotaCredential）' }
 }
 
-function collect(ctx) {
+function collect(ctx, { runtimes = [], force = false } = {}) {
   if (cache.inFlight !== undefined) return cache.inFlight
   cache.inFlight = (async () => {
     try {
       const accounts = []
-      for (const route of routes()) accounts.push(await collectRoute(ctx, route))
+      for (const route of routes()) accounts.push(await collectRoute(ctx, route, { runtimes, force }))
       const firstOk = accounts.find((account) => account.ok)
       cache.payload = {
         ok: accounts.length > 0,
@@ -267,7 +302,7 @@ async function readRequestJson(request) {
   }
 }
 
-export function applyQuota(ctx) {
+export function applyQuota(ctx, runtimes = []) {
   if (typeof ctx.inject !== 'function' || typeof ctx.effect !== 'function' || !ctx.tools) return
   ctx.inject(['connection'], (scoped) => scoped.effect(() => {
     const connection = scoped.connection ?? scoped.get?.('connection')
@@ -284,11 +319,11 @@ export function applyQuota(ctx) {
         if (fresh) return Response.json(cache.payload)
         if (!force && cache.payload !== undefined && cache.payload.anyQuotaOk) {
           // Stale-while-revalidate: answer now, refresh behind the panel.
-          void collect(ctx).catch(() => {})
+          void collect(ctx, { runtimes, force: false }).catch(() => {})
           return Response.json(cache.payload)
         }
         try {
-          return Response.json(await collect(ctx))
+          return Response.json(await collect(ctx, { runtimes, force }))
         } catch (error) {
           return Response.json(
             { ok: false, error: error instanceof Error ? error.message : String(error) },
@@ -314,7 +349,7 @@ export function applyQuota(ctx) {
         async execute() {
           const lines = []
           for (const route of routes()) {
-            const status = await collectRoute(ctx, route)
+            const status = await collectRoute(ctx, route, { runtimes, force: false })
             const acctLabel = status.account?.email ? `（${status.account.email}）` : ''
             lines.push(`${route.providerName}${acctLabel}`)
             if (!status.ok) {

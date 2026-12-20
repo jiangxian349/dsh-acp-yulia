@@ -1,112 +1,92 @@
 # Antigravity ACP
 
-[English](README.en.md)
+[English](README.en.md) · [完整项目文档](docs/project-guide.md) · [CHANGELOG](CHANGELOG.md)
 
-DeepSeek Harness 插件。用官方 Antigravity CLI（`agy acp`）把 Gemini 接进 DSH。发往 Google 的请求由官方进程发出。读文件、跑命令这些工具仍在运行 DSH 的这台机器上执行。
+DeepSeek Harness 插件。通过官方 Antigravity CLI（`agy acp`）把 Gemini / Claude 接入 DSH。模型请求由官方进程持有登录态发出；读文件、写文件、运行代码等工具仍在运行 DSH 的本机执行。
 
-默认模型是 Gemini 4 Hydrogen。Antigravity CLI 在那台机器上接受哪个模型 id，就在路线的 `modelId` 里写哪个。换模型不换隧道，也不换工具路径。
+> 当前版本 **5.9.0**（2026-12-20）。完整的架构、动态模型发现、提示词预算、缓存、排障、测试与版本演进见 [docs/project-guide.md](docs/project-guide.md)。
 
-选中这个模型时，设置页和输入框旁会显示订阅额度里的 5 小时窗口和每周窗口。
+## 核心能力
 
-![本机连到远端的官方客户端](docs/images/hero.png)
-
-![一条插件，三条路线](docs/images/routes.png)
-
-![请求怎么走](docs/images/flow.svg)
-
-![一条插件，多条路线](docs/images/routes.svg)
-
-代码在 [`antigravity-acp/`](antigravity-acp/)。仓库根目录的 `package.json` 指向这个目录，所以按仓库地址安装即可。本机开发仍可 `link:` 到该目录。
-
-## 它会动到什么
-
-装上之后，这个插件会：
-
-- 通过 SSH 在你自己的远端机器上启动 `agy acp`。
-- 在本机开一个 MCP 服务，并用反向隧道把远端的工具调用送回来。
-- 在远端准备一个隔离的 `agy` 家目录，并写入一个不带内置文件和终端工具的 agent。
-
-它不会替你登录 Google，也不会把主机、密钥或端口写进仓库。这些都在你本机的配置文件里。
-
-## 它做什么
-
-- 在模型列表里提供一条 Gemini 路线，默认是 Gemini 4 Hydrogen。同一份插件可以登记多条路线，每条路线是一个 `modelId`、一台远端机器、一个登录。
-- 多个 DSH 会话可以同时使用这个模型。每个 ACP 会话有自己的 worker。
-- 断线或空闲之后，优先恢复原来的 ACP 会话，而不是整段重放。
-- 工具被退回 `unknown tool` 时，下一轮自动换一个新的 ACP 会话：先确认反向隧道可通，再把当前对话重放进去。每个会话最多重建两次，之后照常失败并报错，不会无限重连。
-- 远端转发端口被上一次 DSH 留下的会话占用时，自动换一个远端端口重连，并让受影响的会话重建。需要固定端口时在该路线写 `remotePort`。
-- 设置里有一节「Antigravity 订阅」；输入框在选中 Gemini 时显示剩余额度。
-
-## 拓展
-
-路线写在本机配置里，不写进仓库。聊天、工具回传和额度展示都走同一段代码：加一条路线不会分出第二套插件。设置页按路线各显示一行额度，输入框只显示当前选中的那一条。某条路线没有额度桥时，聊天不受影响。
-
-## 它不做什么
-
-- 不伪装成别的客户端，也不复刻 Gemini 的 HTTP 接口。
-- 不从 ACP 对话里读取 5 小时 / 每周额度。ACP 只返回这一轮的 token。额度来自一条单独的本地 HTTP 桥，没有这条桥时聊天仍然可用。
-- 不在这里管理云端账号。登录在远端的 `agy` 里完成。
-- 包名是 `dsh-antigravity-acp`，已经去掉 `private`，但还没有发布到 npm。从 GitHub 地址安装不依赖 npm。
-
-## 使用前要有的东西
-
-- DeepSeek Harness。
-- 一台能运行官方 `agy` 的机器，以及从本机到它的 SSH。
-- 远端的 `agy` 已经登录 Google AI Pro / Antigravity。
-- 只有在要显示额度时，才需要那条本地 HTTP 桥，以及 DSH 凭据库里对应的钥匙。
+- **动态模型与思考强度**：不再硬编码模型列表或每模型档位。启动时从官方 `agy` 的 ACP 能力实时探测，并用磁盘缓存加速后续启动；运行中被动吸收上游变化，设置页可一键刷新模型。某条路线也可通过 `staticModels: true` 固定为本地配置。
+- **本机或 SSH 部署**：默认本机原生直启 `agy`（不需要 Git Bash）；也支持远端 SSH 路线。远端使用隔离的 `--gemini-dir` 和 `dsh-bridge` agent，不带内置文件/终端工具。
+- **工具仍在本机**：插件启动 MCP 桥，`agy` 通过回环或反向隧道调用 DSH 工具。支持工具列表热更新、原生工具实时进度、附件按类型分流和精确白名单权限。
+- **会话恢复与自愈**：DSH 会话映射到独立 ACP 会话；空闲回收后优先 `session/resume` 零重放恢复。工具集变化、会话丢失或旧提示版本失效时安全重建。
+- **代理、诊断与额度**：自动发现 Clash / 系统代理；L1–L4 自动诊断和节点优先级故障转移；本机直接调用 `agy -p "/usage" --output-format json` 显示 5 小时 / 周额度；设置页与输入框徽章共享缓存，点击徽章可强刷。
+- **安全提示词预算**：DSH 主系统提示词以普通带内消息发送，不塞进大块未公开 `_meta`（实测大块注入会触发 EOF/HTTP 429）。系统提示上限 120 KB，与历史共享约 160 KB 总预算；超长时保留开头 Timeline/memory 与结尾说明，中段省略。
 
 ## 安装
 
-按仓库地址安装，把下面这一行加进 profile 的 `dependencies`，并把 `dsh-antigravity-acp` 加进 `dsh.profile.bundles`：
-
-```json
-"dsh-antigravity-acp": "github:angusggsimid/dsh-antigravity-acp"
-```
-
-命令行等价于 `dsh plugin --profile <profile> add github:angusggsimid/dsh-antigravity-acp`。桌面版的 profile 名是 `desktop`，不是 `web`。装完后重新加载 DSH。Host 侧的改动只刷新页面不够。
-
-本机改代码时，仍把依赖指到克隆下来的 `antigravity-acp/` 目录：
+在 DSH profile 的 `package.json` 中把插件加入 `dependencies` 与 `dsh.profile.bundles`：
 
 ```json
 {
+  "dependencies": {
+    "dsh-antigravity-acp": "github:angusggsimid/dsh-antigravity-acp"
+  },
   "dsh": {
     "profile": {
       "bundles": ["dsh-antigravity-acp"]
     }
-  },
-  "dependencies": {
-    "dsh-antigravity-acp": "link:/absolute/path/to/dsh-antigravity-acp/antigravity-acp"
   }
 }
 ```
 
-然后在 profile 目录安装依赖，再重新加载 DSH。Host 侧的改动需要重新加载插件，只刷新页面不够。
+命令行等价于 `dsh plugin --profile <profile> add github:angusggsimid/dsh-antigravity-acp`。桌面版 profile 名是 `desktop`。装完或更新 Host 侧插件后需要重新加载 DSH；只刷新页面不够。
+
+本机开发可把依赖指向克隆目录里的 `antigravity-acp/`，该目录包含实际 `package.json` 与入口 `index.js`。
 
 ## 配置
 
-复制 [`antigravity-acp.local.example.json`](antigravity-acp.local.example.json) 为 `~/.dsh/antigravity-acp.local.json`，填上你自己的 SSH 主机、私钥路径，以及可选的额度桥。同名环境变量会覆盖这个文件。
+复制 [`antigravity-acp.local.example.json`](antigravity-acp.local.example.json) 为 `~/.dsh/antigravity-acp.local.json` 后按需修改；不要提交个人主机、密钥或令牌。多路线写在 `routes` 数组中。
 
-仓库里没有默认主机，也没有默认端口。字段说明见 [docs/configuration.md](docs/configuration.md)。
+本机零配置示例（有官方 `agy` 登录即可，模型由上游动态发现）：
 
-## 开发
+```json
+{
+  "routes": [
+    {
+      "id": "primary",
+      "provider": "antigravity",
+      "providerName": "Gemini (AI Pro)",
+      "mode": "local"
+    }
+  ]
+}
+```
+
+常用开关：
+
+| 配置 / 环境变量 | 说明 |
+| --- | --- |
+| `DSH_AGY_DYNAMIC_MODELS=0` 或路线 `staticModels: true` | 关闭动态发现，只使用 `models` / `modelId` 静态配置 |
+| `DSH_AGY_MODELS_TTL_MS` | 模型目录 TTL，默认 300000 ms；到期只在查询模型时后台刷新 |
+| `DSH_AGY_REPLAY_BYTES` | 带内提示词预算基准，默认 160000 字节；系统提示封顶 120000 |
+| `DSH_AGY_META_SYSTEM_PROMPT=0` | 不发送短的一次性 `options.system` 到 `_meta`；主系统提示词始终带内 |
+
+完整字段、环境变量与缓存路径见 [docs/project-guide.md](docs/project-guide.md)；历史 SSH 阶段字段另见 [docs/configuration.md](docs/configuration.md)。
+
+## 开发与测试
 
 ```bash
 cd antigravity-acp
-npm test
+npm test                # 离线 mock，19 组；不连官网、不消耗额度
+npm run test:real       # 真实 agy：双会话 + MCP 工具往返
+npm run test:real:soak  # 真实环境长时/并发/恢复测试
 ```
-
-`npm test` 使用本地 mock，不连接远端，也不消耗额度。`npm run test:real` 会连你配置好的真实 `agy acp`。
 
 ## 文档
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/setup.md](docs/setup.md) | 怎样复现整套路线，不含任何一台机器的秘密 |
-| [docs/architecture.md](docs/architecture.md) | 现在的结构 |
-| [docs/configuration.md](docs/configuration.md) | 本机配置和环境变量 |
-| [docs/decisions.md](docs/decisions.md) | 已经定下来的取舍 |
-| [docs/publishing.md](docs/publishing.md) | 公开仓库时守住的边界 |
-| [docs/history/migration-plan.md](docs/history/migration-plan.md) | 最初的改造计划，其中一部分已被后来的决定取代 |
+| [docs/project-guide.md](docs/project-guide.md) | **v5.9.0 项目文档**：架构、模块、动态模型、提示词预算、缓存、排障、测试、历史修改 |
+| [CHANGELOG.md](CHANGELOG.md) | 全部版本修改记录（最新 5.9.0） |
+| [docs/architecture.md](docs/architecture.md) | 早期 SSH 阶段架构记录（部分已被当前实现取代） |
+| [docs/configuration.md](docs/configuration.md) | 早期配置字段；新模型/提示词选项以项目文档为准 |
+| [docs/decisions.md](docs/decisions.md) | 早期设计取舍；系统提示路线等已更新，以项目文档为准 |
+| [docs/setup.md](docs/setup.md) / [docs/setup.en.md](docs/setup.en.md) | 早期路线复现步骤 |
+| [docs/publishing.md](docs/publishing.md) | 公开仓库边界 |
+| [docs/history/migration-plan.md](docs/history/migration-plan.md) | 最初改造计划 |
 
 ## 许可证
 

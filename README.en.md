@@ -2,9 +2,11 @@
 
 [中文](README.md)
 
+> **Updated 2026-12-20 (v5.9.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md). The overview below predates some local-mode and dynamic-catalog additions.
+
 A DeepSeek Harness plugin that runs Gemini through the official Antigravity CLI (`agy acp`). Google only sees that official process. File and command tools still run on the machine where DeepSeek Harness is running.
 
-The default model is Gemini 4 Hydrogen. Set `modelId` on a route to any model id that the Antigravity CLI on that host accepts. Changing the model does not change the tunnel or the tool path.
+Models and per-model thinking levels are discovered from the upstream `agy` at runtime by default (no hard-coded catalog). Configure `models` / `modelId` with `staticModels: true` only when you explicitly want a pinned static list. Changing the model does not change the tool path.
 
 While this model is selected, Settings and the composer show the 5-hour and weekly windows of the Antigravity subscription quota.
 

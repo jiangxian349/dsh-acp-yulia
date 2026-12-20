@@ -156,13 +156,25 @@ export class Doctor {
       acpCommand: primary?.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND ?? '',
       probeFallbackPorts: !isMockAcpCommand(primary?.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND),
     })
-    const models = allRoutes.flatMap((route) => (route.models ?? [{ id: route.modelId, name: route.modelName }]).map((m) => ({
-      provider: route.provider,
-      providerName: route.providerName,
-      id: m.id,
-      name: m.name,
-      efforts: m.efforts ?? ['low', 'medium', 'high', 'xhigh'],
-    })))
+    const models = runtimeSnapshots.length > 0
+      ? runtimeSnapshots.flatMap((snap) => (Array.isArray(snap.models) ? snap.models : []).map((m) => ({
+        provider: snap.provider,
+        providerName: snap.providerName,
+        id: m.id,
+        name: m.name,
+        efforts: Array.isArray(m.efforts) ? m.efforts : [],
+        effortLabels: m.effortLabels ?? {},
+        defaultEffort: m.defaultEffort,
+      })))
+      : allRoutes.flatMap((route) => (Array.isArray(route.models) ? route.models : []).map((m) => ({
+        provider: route.provider,
+        providerName: route.providerName,
+        id: m.id,
+        name: m.name,
+        efforts: Array.isArray(m.efforts) ? m.efforts : [],
+        effortLabels: m.effortLabels ?? {},
+        defaultEffort: m.defaultEffort,
+      })))
 
     const orderedNames = clash.available
       ? buildFailoverOrder({
@@ -202,6 +214,7 @@ export class Doctor {
       runtime: primary,
       runtimes: runtimeSnapshots,
       models,
+      modelsMeta: primary?.modelsMeta ?? null,
       lastReport: this.lastReport,
       history: this.history,
     }
@@ -628,6 +641,9 @@ export class Doctor {
     report.ok = networkOk && authOk && report.layers.l4_process.status !== 'error'
     if (report.repaired && report.ok) {
       invalidateQuotaCache()
+      if (typeof rt?.refreshModels === 'function') {
+        void rt.refreshModels({ force: true, reason: 'doctor-repair' }).catch(() => {})
+      }
       report.rootCause = switchedNode ? 'proxy_node_recovered' : 'acp_process_recovered'
       report.retryRecommended = true
       report.summary = report.actions.join('；')
@@ -645,6 +661,49 @@ export class Doctor {
 
     this.#finalize(report)
     return report
+  }
+
+  /** Force-refresh dynamic upstream model & thinking-level catalogs across all runtimes. */
+  async refreshModels() {
+    const results = []
+    let anyChanged = false
+    let anyOk = false
+    for (const rt of this.runtimes) {
+      if (typeof rt?.refreshModels !== 'function') continue
+      const res = await rt.refreshModels({ force: true, reason: 'doctor-manual' })
+      results.push({
+        id: rt.route?.id,
+        provider: rt.route?.provider,
+        providerName: rt.route?.providerName,
+        ok: Boolean(res?.ok),
+        changed: Boolean(res?.changed),
+        error: res?.error ?? null,
+        meta: res?.meta ?? rt.catalog?.summary?.() ?? null,
+        count: Array.isArray(res?.models) ? res.models.length : 0,
+      })
+      if (res?.ok) anyOk = true
+      if (res?.changed) anyChanged = true
+    }
+    if (anyChanged) invalidateQuotaCache()
+    const snapshots = this.runtimes.map((rt) => rt.statusSnapshot?.() ?? {})
+    const models = snapshots.flatMap((snap) => (Array.isArray(snap.models) ? snap.models : []).map((m) => ({
+      provider: snap.provider,
+      providerName: snap.providerName,
+      id: m.id,
+      name: m.name,
+      efforts: Array.isArray(m.efforts) ? m.efforts : [],
+      effortLabels: m.effortLabels ?? {},
+      defaultEffort: m.defaultEffort,
+    })))
+    const firstError = results.find((r) => !r.ok)?.error ?? null
+    return {
+      ok: results.length === 0 ? true : anyOk,
+      changed: anyChanged,
+      error: anyOk ? null : firstError,
+      models,
+      modelsMeta: snapshots[0]?.modelsMeta ?? null,
+      results,
+    }
   }
 
   #finalize(report) {
@@ -700,6 +759,10 @@ export function applyDoctor(ctx, doctor) {
         path: '/api/agy-doctor/clash/test',
         handler: async (body) => doctor.testClashNodes({ group: body.group, nodes: body.nodes, timeoutMs: body.timeoutMs }),
       },
+      {
+        path: '/api/agy-doctor/models/refresh',
+        handler: async () => doctor.refreshModels(),
+      },
     ]
 
     for (const def of routesDef) {
@@ -735,8 +798,8 @@ export function applyDoctor(ctx, doctor) {
             properties: {
               action: {
                 type: 'string',
-                enum: ['status', 'check', 'repair', 'test_clash', 'select_node', 'set_priority'],
-                description: 'Operation to perform: status (fast snapshot), check (L1-L4 read-only diagnosis), repair (auto failover & restart), test_clash (probe Google endpoints per node), select_node (switch active Clash node), set_priority (save ordered Clash node priority).',
+                enum: ['status', 'check', 'repair', 'test_clash', 'select_node', 'set_priority', 'refresh_models'],
+                description: 'Operation to perform: status (fast snapshot), check (L1-L4 read-only diagnosis), repair (auto failover & restart), test_clash (probe Google endpoints per node), select_node (switch active Clash node), set_priority (save ordered Clash node priority), refresh_models (dynamically probe latest upstream models and per-model thinking efforts).',
               },
               group: { type: 'string', description: 'Optional Clash proxy group name (default PROXY).' },
               node: { type: 'string', description: 'Node name for select_node.' },
@@ -765,6 +828,7 @@ export function applyDoctor(ctx, doctor) {
             if (action === 'status') result = await doctor.getStatus()
             else if (action === 'check') result = await doctor.diagnose({ repair: false })
             else if (action === 'repair') result = await doctor.diagnose({ repair: true })
+            else if (action === 'refresh_models') result = await doctor.refreshModels()
             else if (action === 'test_clash') result = await doctor.testClashNodes({ group: args.group })
             else if (action === 'select_node') result = await doctor.selectClashNodeManually({ group: args.group, node: args.node })
             else if (action === 'set_priority') {

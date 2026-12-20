@@ -1,9 +1,11 @@
 # dsh-antigravity-acp
 
-DeepSeek Harness 插件包。通过 SSH 上的官方 `agy acp` 运行 Gemini。默认模型是 Gemini 4 Hydrogen，路线上的 `modelId` 可以改成那台机器的 `agy` 所接受的其他模型。工具在运行 DSH 的机器上执行。项目说明、安装方式和许可证在仓库根目录：
+DeepSeek Harness 插件包（v5.9.0）。通过官方 `agy acp` 在本机原生或 SSH 上运行 Gemini / Claude；模型和思考档位默认从上游动态发现，不再写死默认模型。主系统提示词采用带内安全预算。工具在运行 DSH 的机器上执行。项目说明、安装方式和许可证在仓库根目录：
 
 - [../README.md](../README.md)
 - [../README.en.md](../README.en.md)
+- [../docs/project-guide.md](../docs/project-guide.md)（当前完整项目文档）
+- [../CHANGELOG.md](../CHANGELOG.md)
 - [../docs/architecture.md](../docs/architecture.md)
 - [../docs/configuration.md](../docs/configuration.md)
 - [../LICENSE](../LICENSE)

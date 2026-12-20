@@ -16,7 +16,7 @@ writeFileSync(localFile, JSON.stringify({
 process.env.DSH_AGY_LOCAL_FILE = localFile
 process.env.DSH_AGY_DOCTOR = '1'
 
-const { DEFAULT_MODELS, defaultEffortsFor, doctorConfig, readLocalConfig, saveDoctorConfig } = await import('../deployment.js')
+const { doctorConfig, normalizeConfiguredModels, readLocalConfig, routes, saveDoctorConfig } = await import('../deployment.js')
 const { classifyAuthOutput } = await import('../doctor/auth.js')
 const { buildFailoverOrder, failoverClashNode } = await import('../doctor/clash.js')
 const { applyDoctor, classifyRepairableError, Doctor } = await import('../doctor/index.js')
@@ -295,7 +295,7 @@ function record(name, ok, detail = '') {
   const toolJson = JSON.parse(toolRes.text)
   record(
     'HTTP API and antigravity_doctor tool share the same Doctor state & persisted config',
-    httpRoutes.size === 6 && cfgJson.ok === true && JSON.stringify(toolJson.config.clash.nodePriority) === JSON.stringify(['NodeX', 'NodeY']),
+    httpRoutes.size === 7 && httpRoutes.has('/api/agy-doctor/models/refresh') && cfgJson.ok === true && JSON.stringify(toolJson.config.clash.nodePriority) === JSON.stringify(['NodeX', 'NodeY']),
     `routes=${httpRoutes.size} priority=${JSON.stringify(toolJson.config.clash.nodePriority)}`,
   )
 }
@@ -487,21 +487,17 @@ function record(name, ok, detail = '') {
     )
   }
 
-  // 12j. DEFAULT_MODELS and defaultEffortsFor match official agy 1.6.0 thought_level sets (no fake xhigh/max or removed argon)
+  // 12j. Zero hardcoded DEFAULT_MODELS in deployment.js; configured routes default to dynamic discovery
   {
-    const byId = new Map(DEFAULT_MODELS.map((m) => [m.id, m.efforts]))
-    const neonOk = JSON.stringify(byId.get('gemini-4-neon')) === JSON.stringify(['low', 'medium', 'high', 'xhigh'])
-    const hydroOk = JSON.stringify(byId.get('gemini-4-hydrogen')) === JSON.stringify(['low', 'medium', 'high', 'xhigh'])
-    const carbonOk = JSON.stringify(byId.get('gemini-4-carbon')) === JSON.stringify(['low', 'medium', 'high'])
-    const opusOk = JSON.stringify(byId.get('claude-opus-5-5')) === JSON.stringify(['low', 'medium', 'high'])
-    const sonnetOk = JSON.stringify(byId.get('claude-sonnet-5-5')) === JSON.stringify(['low', 'medium', 'high'])
-    const noArgon = !byId.has('gemini-4-argon')
-    const noMaxAnywhere = DEFAULT_MODELS.every((m) => !m.efforts.includes('max'))
-    const orchEmpty = defaultEffortsFor('gemini-pro-orchestrator-neon').length === 0
+    const loadedRoutes = routes()
+    const r0 = loadedRoutes[0]
+    const emptyNorm = normalizeConfiguredModels(undefined)
+    const customNorm = normalizeConfiguredModels([{ id: 'future-x', name: 'Future X' }])
     record(
-      'DEFAULT_MODELS and defaultEffortsFor match real agy 1.6.0 per-model thought_level matrix',
-      neonOk && hydroOk && carbonOk && opusOk && sonnetOk && noArgon && noMaxAnywhere && orchEmpty,
-      `models=${DEFAULT_MODELS.map((m) => `${m.id}(${m.efforts.length})`).join(',')}`,
+      'deployment.js has no hardcoded model list and leaves dynamic discovery enabled by default',
+      r0?.staticModels === false && Array.isArray(r0?.configuredModels) && r0.configuredModels.length === 0
+        && emptyNorm.length === 0 && customNorm.length === 1 && customNorm[0].efforts === undefined,
+      `static=${r0?.staticModels} configured=${r0?.configuredModels?.length} customEfforts=${String(customNorm[0]?.efforts)}`,
     )
   }
 }

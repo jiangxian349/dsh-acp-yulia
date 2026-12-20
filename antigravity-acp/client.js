@@ -768,6 +768,8 @@ window.__ModuleLoader__.load({
     function Panel() {
       const { state, error, manualRefreshing } = useSubscription()
       const [busy, setBusy] = React.useState(false)
+      const [modelsBusy, setModelsBusy] = React.useState(false)
+      const [modelsMessage, setModelsMessage] = React.useState('')
       const [doctorState, setDoctorState] = React.useState(null)
 
       const loadDoctor = React.useCallback(async () => {
@@ -786,10 +788,34 @@ window.__ModuleLoader__.load({
         await refresh({ force: true })
       }, [])
 
+      const refreshModelsNow = React.useCallback(async () => {
+        setModelsBusy(true)
+        setModelsMessage('')
+        try {
+          const res = await doctorPost('/api/agy-doctor/models/refresh', {})
+          if (res?.ok) {
+            setDoctorState((prev) => ({
+              ...(prev ?? {}),
+              models: Array.isArray(res.models) ? res.models : (prev?.models ?? []),
+              modelsMeta: res.modelsMeta ?? prev?.modelsMeta ?? null,
+            }))
+            const count = Array.isArray(res.models) ? res.models.length : 0
+            setModelsMessage(res.changed ? `已同步 ${count} 个最新上游模型` : `已是最新（${count} 个模型）`)
+          } else {
+            setModelsMessage(res?.error ? `拉取失败：${res.error}` : '拉取失败，已保留现有模型列表')
+          }
+        } catch (err) {
+          setModelsMessage(`拉取失败：${err instanceof Error ? err.message : String(err)}`)
+        } finally {
+          setModelsBusy(false)
+        }
+      }, [])
+
       const manualRefresh = async () => {
         setBusy(true)
         try {
-          await Promise.all([refresh({ force: true }), loadDoctor()])
+          await Promise.all([refresh({ force: true }), refreshModelsNow()])
+          await loadDoctor()
         } finally {
           setBusy(false)
         }
@@ -858,9 +884,19 @@ window.__ModuleLoader__.load({
           : [{ name: 'Antigravity', ok: data.ok, error: data.error, groups: data.groups, gemini: data.gemini, account: data.account }])
         : []
 
-      const displayModels = Array.isArray(data?.models) && data.models.length > 0
-        ? data.models
-        : (Array.isArray(doctorState?.models) ? doctorState.models : [])
+      const displayModels = Array.isArray(doctorState?.models) && doctorState.models.length > 0
+        ? doctorState.models
+        : (Array.isArray(data?.models) ? data.models : [])
+      const modelsMeta = doctorState?.modelsMeta ?? runtime?.modelsMeta ?? null
+      const modelsSourceLabel = {
+        'live-acp': '实时拉取 · ACP',
+        'live-cli': '实时拉取 · CLI',
+        'live-bridge': '实时拉取 · Bridge',
+        'disk-cache': '本地缓存（后台同步）',
+        'config-seed': '配置兜底（等待拉取）',
+        'config-static': '静态锁定配置',
+        empty: '等待拉取',
+      }[modelsMeta?.source] ?? ''
 
       const renderAccountQuota = (account) => {
         if (!account.ok) {
@@ -915,7 +951,27 @@ window.__ModuleLoader__.load({
                   account.ok ? (account.account?.email ?? '') : (account.error ?? '读取失败'))),
               renderAccountQuota(account)))),
 
-        h(SectionTitle, null, '模型'),
+        h('div', {
+          style: {
+            display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+            gap: '12px', flexWrap: 'wrap', margin: '20px 0 8px',
+          },
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h('div', { style: { fontSize: '12px', fontWeight: 600, opacity: 0.65, letterSpacing: '0.02em' } }, '模型'),
+            modelsSourceLabel && h('span', {
+              style: {
+                fontSize: '11px', padding: '1px 7px', borderRadius: '999px',
+                background: 'rgba(128,128,128,0.14)', opacity: 0.72,
+              },
+            }, `${modelsSourceLabel}${displayModels.length > 0 ? ` · ${displayModels.length}` : ''}`),
+            modelsMessage && h('span', { style: { fontSize: '11px', opacity: 0.65 } }, modelsMessage)),
+          h('button', {
+            type: 'button',
+            onClick: refreshModelsNow,
+            disabled: modelsBusy || busy,
+            style: btnStyle(modelsBusy || busy),
+          }, modelsBusy ? '拉取中…' : '刷新模型')),
         displayModels.length > 0
           ? h('div', { style: { display: 'grid', gap: '8px' } },
             displayModels.map((model) => h('div', {
@@ -931,15 +987,21 @@ window.__ModuleLoader__.load({
                 h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } }, model.id)),
               h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
                 (model.efforts ?? []).length > 0
-                  ? model.efforts.map((effort) => h('span', {
-                    key: effort,
-                    style: {
-                      fontSize: '11px', padding: '2px 8px', borderRadius: '999px',
-                      background: 'rgba(128,128,128,0.16)', opacity: 0.8,
-                    },
-                  }, effort))
+                  ? model.efforts.map((effort) => {
+                    const isDefault = effort === model.defaultEffort
+                    return h('span', {
+                      key: effort,
+                      title: isDefault ? '上游默认思考强度' : undefined,
+                      style: {
+                        fontSize: '11px', padding: '2px 8px', borderRadius: '999px',
+                        background: isDefault ? 'rgba(88,166,255,0.18)' : 'rgba(128,128,128,0.16)',
+                        border: isDefault ? '1px solid rgba(88,166,255,0.45)' : '1px solid transparent',
+                        opacity: isDefault ? 0.95 : 0.8,
+                      },
+                    }, effort)
+                  })
                   : h('span', { style: { fontSize: '11px', opacity: 0.4 } }, '无档位')))))
-          : h('div', { style: { ...card, fontSize: '12px', opacity: 0.6 } }, '未配置模型列表'),
+          : h('div', { style: { ...card, fontSize: '12px', opacity: 0.6 } }, modelsMeta?.lastError ? `模型拉取失败：${modelsMeta.lastError}` : '正在从上游动态发现模型列表…'),
 
         h(SectionTitle, null, '连接'),
         isLocal
@@ -1059,7 +1121,13 @@ window.__ModuleLoader__.load({
 
     function pickWindowPair(account, currentModel) {
       if (!account?.ok) return null
-      return /claude/i.test(currentModel) && account.claude ? account.claude : account.gemini
+      if (/claude|gpt/i.test(currentModel) && account.claude) return account.claude
+      if (currentModel && Array.isArray(account.groups)) {
+        const needle = currentModel.toLowerCase()
+        const matched = account.groups.find((g) => String(g?.description ?? '').toLowerCase().includes(needle))
+        if (matched && /claude|gpt/i.test(String(matched.name ?? '')) && account.claude) return account.claude
+      }
+      return account.gemini
     }
 
     function isAntigravityProvider(provider, accounts) {

@@ -120,6 +120,9 @@ async function handlePrompt(id, params) {
   const prompt = params.prompt ?? []
   const text = prompt.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
   const images = prompt.filter((b) => b?.type === 'image')
+  if (process.env.MOCK_PROMPT_CAPTURE) {
+    try { appendFileSync(process.env.MOCK_PROMPT_CAPTURE, JSON.stringify({ sessionId, text, blocks: prompt.length }) + '\n') } catch { /* ignore */ }
+  }
   log(`prompt session=${sessionId} blocks=${prompt.length} images=${images.length} age=${Date.now() - started}ms`)
   log(`prompt-text session=${sessionId}: ${text.replace(/\n/g, ' | ').slice(0, 2400)}`)
 
@@ -302,15 +305,81 @@ rl.on('line', (line) => {
     send({ jsonrpc: '2.0', id, result: { agentInfo: { name: 'Mock Antigravity ACP', version: 'test-1' }, protocolVersion: 1 } })
     return
   }
+  const loadMockModelsSpec = () => {
+    const file = process.env.MOCK_MODELS_FILE
+    if (!file) return null
+    try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
+  }
+  const buildConfigOptions = (spec, currentModelId, currentEffortOverride) => {
+    if (!spec || !Array.isArray(spec.models) || spec.models.length === 0) return null
+    const active = spec.models.find((m) => m.id === currentModelId) ?? spec.models[0]
+    const options = [{
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: active.id,
+      options: spec.models.map((m) => ({ value: m.id, name: m.name })),
+    }]
+    if (Array.isArray(active.efforts) && active.efforts.length > 0) {
+      const effortChoices = active.efforts.map((e) => (typeof e === 'string' ? { value: e, name: e } : { value: e.id ?? e.value, name: e.name ?? e.id ?? e.value }))
+      const cur = currentEffortOverride && effortChoices.some((c) => c.value === currentEffortOverride)
+        ? currentEffortOverride
+        : (active.defaultEffort ?? effortChoices[0].value)
+      options.push({
+        id: 'thought_level',
+        name: 'Thinking Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: cur,
+        options: effortChoices,
+      })
+    }
+    return options
+  }
+  const buildAvailableModels = (spec) => {
+    if (!spec || !Array.isArray(spec.models)) return null
+    const availableModels = []
+    for (const m of spec.models) {
+      if (Array.isArray(m.efforts) && m.efforts.length > 0) {
+        for (const e of m.efforts) {
+          const eid = typeof e === 'string' ? e : (e.id ?? e.value)
+          const ename = typeof e === 'string' ? e : (e.label ?? e.name ?? eid)
+          availableModels.push({ modelId: `${m.id}-${eid}`, name: `${m.name} (${ename})` })
+        }
+      } else {
+        availableModels.push({ modelId: m.id, name: m.name })
+      }
+    }
+    return { availableModels, currentModelId: availableModels[0]?.modelId ?? '' }
+  }
+
   if (method === 'session/new') {
     const sessionId = `mock-${++nextSession}-${Math.random().toString(16).slice(2, 8)}`
-    scripts[sessionId] = { ...params }
+    const spec = loadMockModelsSpec()
+    scripts[sessionId] = { ...params, __model: spec?.models?.[0]?.id }
     const state = loadState()
     state.sessions = state.sessions ?? {}
     state.sessions[sessionId] = { cwd: params?.cwd }
     saveState(state)
     log(`session/new -> ${sessionId} mcpServers=${JSON.stringify(params?.mcpServers ?? [])}`)
-    send({ jsonrpc: '2.0', id, result: { sessionId } })
+    if (process.env.MOCK_SYSTEM_CAPTURE) {
+      try {
+        appendFileSync(process.env.MOCK_SYSTEM_CAPTURE, JSON.stringify({
+          method: 'session/new',
+          sessionId,
+          append: params?._meta?.antigravity?.systemPrompt?.append ?? null,
+        }) + '\n')
+      } catch { /* ignore */ }
+    }
+    const result = { sessionId }
+    if (spec) {
+      const configOptions = buildConfigOptions(spec, scripts[sessionId].__model)
+      const modelsPayload = buildAvailableModels(spec)
+      if (modelsPayload) result.models = modelsPayload
+      if (configOptions) result.configOptions = configOptions
+    }
+    send({ jsonrpc: '2.0', id, result })
     return
   }
   if (method === 'session/resume') {
@@ -322,7 +391,24 @@ rl.on('line', (line) => {
       return
     }
     log(`session/resume OK ${resumedId} (no replay)`)
-    send({ jsonrpc: '2.0', id, result: { sessionId: resumedId } })
+    if (process.env.MOCK_SYSTEM_CAPTURE) {
+      try {
+        appendFileSync(process.env.MOCK_SYSTEM_CAPTURE, JSON.stringify({
+          method: 'session/resume',
+          sessionId: resumedId,
+          append: params?._meta?.antigravity?.systemPrompt?.append ?? null,
+        }) + '\n')
+      } catch { /* ignore */ }
+    }
+    const spec = loadMockModelsSpec()
+    const result = { sessionId: resumedId }
+    if (spec) {
+      const configOptions = buildConfigOptions(spec, scripts[resumedId]?.__model)
+      const modelsPayload = buildAvailableModels(spec)
+      if (modelsPayload) result.models = modelsPayload
+      if (configOptions) result.configOptions = configOptions
+    }
+    send({ jsonrpc: '2.0', id, result })
     return
   }
   if (method === 'session/close') {
@@ -346,6 +432,30 @@ rl.on('line', (line) => {
         message: 'Failed to start a Antigravity process for the session: starting worker: fork/exec /home/admin/.local/bin/agy.1796195268336667574.old: no such file or directory',
       } })
       return
+    }
+    const spec = loadMockModelsSpec()
+    if (spec) {
+      const sess = scripts[values.sessionId] ?? (scripts[values.sessionId] = {})
+      if (values.configId === 'model') {
+        sess.__model = values.value
+        const cfg = buildConfigOptions(spec, values.value)
+        log(`set_config model=${values.value}`)
+        send({ jsonrpc: '2.0', id, result: { configOptions: cfg } })
+        return
+      }
+      if (values.configId === 'thought_level') {
+        const active = spec.models.find((m) => m.id === sess.__model)
+        const valid = (active?.efforts ?? []).map((e) => (typeof e === 'string' ? e : (e.id ?? e.value)))
+        if (!valid.includes(values.value)) {
+          send({ jsonrpc: '2.0', id, error: { code: -32602, message: `invalid thought_level ${values.value}` } })
+          return
+        }
+        sess.__effort = values.value
+        const cfg = buildConfigOptions(spec, sess.__model, values.value)
+        log(`set_config thought_level=${values.value}`)
+        send({ jsonrpc: '2.0', id, result: { configOptions: cfg } })
+        return
+      }
     }
     send({ jsonrpc: '2.0', id, result: {} })
     return
