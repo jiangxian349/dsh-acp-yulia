@@ -8,8 +8,9 @@
  *   + Clash priority failover) -> L3 (agy auth status, hint-only) -> L4 (ACP front process).
  * - Single-flight lock, node quarantine, switch budget, and cooldown prevent repair storms.
  */
-import { doctorConfig, routes, saveDoctorConfig } from '../deployment.js'
+import { doctorConfig, proxyConfig, routes, saveDoctorConfig, saveProxyConfig } from '../deployment.js'
 import { invalidateQuotaCache } from '../quota.js'
+import { maskProxyUrl, probeProxyProtocol } from '../proxy/gateway.js'
 import { checkAgyAuth, resolveAgyBinary } from './auth.js'
 import {
   buildFailoverOrder,
@@ -19,6 +20,7 @@ import {
   getClashState,
   probeGoogleDirect,
   probeGoogleViaProxy,
+  probeGoogleViaProxyUrl,
   selectClashNode,
   testClashNode,
 } from './clash.js'
@@ -74,6 +76,11 @@ function log(ctx, message) {
 }
 
 const PROXY_SOURCE_LABELS = {
+  clash_isolated: '插件独享节点（独立内核）',
+  clash_shared_fallback: '降级借用后台 Clash',
+  custom: '自定义独立代理',
+  direct: '强制直连',
+  gateway: '插件本地中转网关',
   clash: 'Clash 自动匹配',
   config: '插件配置',
   env: '环境变量',
@@ -89,6 +96,7 @@ export class Doctor {
     this.ctx = ctx
     this.runtimes = runtimes
     this.deps = deps
+    this.proxyManager = deps.proxyManager ?? null
     this.inFlight = null
     this.lastReport = null
     this.history = []
@@ -104,7 +112,102 @@ export class Doctor {
   }
 
   saveConfig(patch) {
-    return this.deps.saveConfig ? this.deps.saveConfig(patch) : saveDoctorConfig(patch)
+    const saved = this.deps.saveConfig ? this.deps.saveConfig(patch) : saveDoctorConfig(patch)
+    // When in clash_isolated mode, mirror nodePriority/disabledNodes edits into proxy.isolated
+    if (patch?.clash && (patch.clash.nodePriority !== undefined || patch.clash.disabledNodes !== undefined)) {
+      const pCfg = this.getProxyConfig()
+      if (pCfg.mode === 'clash_isolated') {
+        this.saveProxyConfig({
+          isolated: {
+            ...(patch.clash.nodePriority !== undefined ? { nodePriority: patch.clash.nodePriority } : {}),
+            ...(patch.clash.disabledNodes !== undefined ? { disabledNodes: patch.clash.disabledNodes } : {}),
+          },
+        })
+      }
+    }
+    return saved
+  }
+
+  getProxyConfig() {
+    return this.deps.getProxyConfig ? this.deps.getProxyConfig() : proxyConfig()
+  }
+
+  saveProxyConfig(patch) {
+    return this.deps.saveProxyConfig ? this.deps.saveProxyConfig(patch) : saveProxyConfig(patch)
+  }
+
+  /** Save plugin standalone proxy settings and hot-switch active tunnels without restarting agy. */
+  async saveProxySettings(patch = {}) {
+    const saved = this.saveProxyConfig(patch)
+    let applied = null
+    if (this.proxyManager) {
+      applied = await this.proxyManager.applyConfig(saved)
+    }
+    invalidateQuotaCache()
+    const status = await this.getStatus()
+    return {
+      ok: true,
+      proxyConfig: saved,
+      applied,
+      proxySettings: status.proxySettings ?? null,
+      clash: status.clash,
+      proxy: status.proxy,
+    }
+  }
+
+  /** Validate protocol (HTTP vs SOCKS5 mismatch) and probe Google reachability for a custom proxy URL. */
+  async testProxySettings({ url = '', timeoutMs = 6000 } = {}) {
+    const targetUrl = String(url || this.getProxyConfig().customUrl || '').trim()
+    if (!targetUrl) return { ok: false, error: '请先输入代理地址（例如 http://127.0.0.1:7897 或 socks5://127.0.0.1:10808）' }
+    const protoCheck = await probeProxyProtocol(targetUrl, { timeoutMs: Math.min(timeoutMs, 3000) })
+    if (!protoCheck.ok) {
+      return { ok: false, mismatch: Boolean(protoCheck.mismatch), detectedProtocol: protoCheck.detectedProtocol || null, error: protoCheck.error }
+    }
+    const runUrlProbe = this.deps.probeGoogleViaProxyUrl ?? probeGoogleViaProxyUrl
+    const reach = await runUrlProbe(targetUrl, timeoutMs)
+    return {
+      ok: Boolean(reach.ok),
+      mismatch: false,
+      protocol: protoCheck.protocol,
+      maskedUrl: maskProxyUrl(targetUrl),
+      cloudcode: reach.cloudcode ?? null,
+      oauth2: reach.oauth2 ?? null,
+      error: reach.ok ? null : (reach.error || '经该代理无法连通 Google 接口'),
+    }
+  }
+
+  /** Sync nodes from the user's Clash YAML into the isolated sidecar without restarting agy. */
+  async syncIsolatedProxy({ force = true } = {}) {
+    if (!this.proxyManager) return { ok: false, error: '独立代理管理器未启用' }
+    const res = await this.proxyManager.syncIsolatedNodes({ force })
+    if (res.ok && res.activeNode) {
+      this.saveProxyConfig({ isolated: { node: res.activeNode } })
+    }
+    invalidateQuotaCache()
+    const status = await this.getStatus()
+    return { ...res, clash: status.clash, proxySettings: status.proxySettings ?? null }
+  }
+
+  async #readActiveClash(cfg, group = '') {
+    if (this.proxyManager && !this.deps.getClashState) {
+      return this.proxyManager.getActiveClashState({ group })
+    }
+    const readClash = this.deps.getClashState ?? getClashState
+    return readClash({ ...cfg.clash, ...(group ? { group } : {}) })
+  }
+
+  #effectivePriorityLists(cfg, clash) {
+    const pCfg = this.getProxyConfig()
+    if (clash?.isolated || pCfg.mode === 'clash_isolated') {
+      return {
+        nodePriority: pCfg.isolated?.nodePriority?.length ? pCfg.isolated.nodePriority : (cfg.clash?.nodePriority ?? []),
+        disabledNodes: pCfg.isolated?.disabledNodes !== undefined ? pCfg.isolated.disabledNodes : (cfg.clash?.disabledNodes ?? ['DIRECT', 'REJECT']),
+      }
+    }
+    return {
+      nodePriority: cfg.clash?.nodePriority ?? [],
+      disabledNodes: cfg.clash?.disabledNodes ?? ['DIRECT', 'REJECT'],
+    }
   }
 
   primaryRuntime(preferred = null) {
@@ -143,19 +246,28 @@ export class Doctor {
   /** Fast status snapshot for the Settings panel (no slow external probes). */
   async getStatus() {
     const cfg = this.getConfig()
-    const readClash = this.deps.getClashState ?? getClashState
     const findProxy = this.deps.discoverActiveProxy ?? discoverActiveProxy
-    const clash = await readClash(cfg.clash)
+    const clash = await this.#readActiveClash(cfg)
+    const proxySettings = this.proxyManager ? await this.proxyManager.getStatusSnapshot() : null
     const runtimeSnapshots = this.runtimes.map((rt) => rt.statusSnapshot?.() ?? {})
     const primary = runtimeSnapshots[0] ?? null
     const allRoutes = routes()
-    const proxy = await findProxy({
-      clashState: clash,
-      route: this.runtimes[0]?.route ?? allRoutes[0],
-      doctorCfg: cfg,
-      acpCommand: primary?.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND ?? '',
-      probeFallbackPorts: !isMockAcpCommand(primary?.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND),
-    })
+    const proxy = proxySettings
+      ? {
+        url: proxySettings.effective.upstreamMaskedUrl || '',
+        host: proxySettings.sidecar.running ? '127.0.0.1' : (clash.mixedPort ? '127.0.0.1' : ''),
+        port: proxySettings.mode === 'clash_isolated' && proxySettings.sidecar.running ? proxySettings.sidecar.port : (clash.mixedPort || 0),
+        source: proxySettings.effective.source || proxySettings.mode,
+        tunDirect: proxySettings.effective.source === 'clash_tun',
+        warnings: proxySettings.effective.warning ? [proxySettings.effective.warning] : [],
+      }
+      : await findProxy({
+        clashState: clash,
+        route: this.runtimes[0]?.route ?? allRoutes[0],
+        doctorCfg: cfg,
+        acpCommand: primary?.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND ?? '',
+        probeFallbackPorts: !isMockAcpCommand(primary?.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND),
+      })
     const models = runtimeSnapshots.length > 0
       ? runtimeSnapshots.flatMap((snap) => (Array.isArray(snap.models) ? snap.models : []).map((m) => ({
         provider: snap.provider,
@@ -176,10 +288,11 @@ export class Doctor {
         defaultEffort: m.defaultEffort,
       })))
 
+    const lists = this.#effectivePriorityLists(cfg, clash)
     const orderedNames = clash.available
       ? buildFailoverOrder({
         allNodes: clash.nodes.map((n) => n.name),
-        nodePriority: cfg.clash.nodePriority,
+        nodePriority: lists.nodePriority,
         disabledNodes: [],
         currentNode: '',
       }).orderedEnabled
@@ -188,8 +301,13 @@ export class Doctor {
     return {
       ok: true,
       config: cfg,
+      proxyConfig: this.getProxyConfig(),
+      proxySettings,
       clash: {
         available: clash.available,
+        isolated: Boolean(clash.isolated),
+        isolatedFallback: Boolean(clash.isolatedFallback),
+        isolatedError: clash.isolatedError || null,
         error: clash.error,
         transport: clash.transport,
         version: clash.version,
@@ -201,6 +319,7 @@ export class Doctor {
         activeNode: clash.activeNode,
         nodes: clash.nodes,
         orderedNames,
+        disabledNodes: lists.disabledNodes,
       },
       proxy: {
         url: proxy.url,
@@ -223,14 +342,13 @@ export class Doctor {
   /** Test delay of all (or selected) nodes in the active Clash group against Google endpoints. */
   async testClashNodes({ group = '', nodes: targetNodes = null, timeoutMs = 5000 } = {}) {
     const cfg = this.getConfig()
-    const clashCfg = { ...cfg.clash, ...(group ? { group } : {}) }
-    const readClash = this.deps.getClashState ?? getClashState
     const runNodeTest = this.deps.testClashNode ?? testClashNode
-    const clash = await readClash(clashCfg)
+    const clash = await this.#readActiveClash(cfg, group)
     if (!clash.available || !clash.controller) {
       return { ok: false, error: clash.error || '未检测到 Clash 控制器', results: [] }
     }
-    const disabled = new Set(clashCfg.disabledNodes ?? ['DIRECT', 'REJECT'])
+    const lists = this.#effectivePriorityLists(cfg, clash)
+    const disabled = new Set(lists.disabledNodes ?? ['DIRECT', 'REJECT'])
     const list = Array.isArray(targetNodes) && targetNodes.length > 0
       ? targetNodes
       : clash.nodes.filter((n) => !n.isSpecial && !disabled.has(n.name)).map((n) => n.name)
@@ -248,11 +366,9 @@ export class Doctor {
   async selectClashNodeManually({ group = '', node } = {}) {
     if (!node) return { ok: false, error: '未指定节点名称' }
     const cfg = this.getConfig()
-    const clashCfg = { ...cfg.clash, ...(group ? { group } : {}) }
-    const readClash = this.deps.getClashState ?? getClashState
     const runSelect = this.deps.selectClashNode ?? selectClashNode
     const runClose = this.deps.closeGoogleConnections ?? closeGoogleConnections
-    const clash = await readClash(clashCfg)
+    const clash = await this.#readActiveClash(cfg, group)
     if (!clash.available || !clash.controller) {
       return { ok: false, error: clash.error || '未检测到 Clash 控制器' }
     }
@@ -260,9 +376,14 @@ export class Doctor {
     const sel = await runSelect(clash.controller, clash.group, node)
     if (!sel.ok) return { ok: false, error: sel.error || '切换节点失败' }
     const closed = await runClose(clash.controller, { oldNode })
+    if (clash.isolated) {
+      this.saveProxyConfig({ isolated: { node } })
+    }
+    this.proxyManager?.gateway?.resetActiveTunnels?.(`select-node:${node}`)
     invalidateQuotaCache()
     return {
       ok: true,
+      isolated: Boolean(clash.isolated),
       group: clash.group,
       from: oldNode,
       to: node,
@@ -281,7 +402,7 @@ export class Doctor {
 
     const rt = this.primaryRuntime(runtime)
     const snap = rt?.statusSnapshot?.() ?? {}
-    const hasInjectedDeps = Object.keys(this.deps).length > 0
+    const hasInjectedDeps = Object.keys(this.deps).some((k) => k !== 'proxyManager')
     if (!hasInjectedDeps && process.env.DSH_AGY_DOCTOR !== '1' && isMockAcpCommand(snap.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND)) {
       return null
     }
@@ -322,10 +443,10 @@ export class Doctor {
     const isLocalMode = snap.mode === 'local'
     const acpCommand = snap.acpCommand ?? process.env.DSH_AGY_ACP_COMMAND ?? ''
 
-    const readClash = this.deps.getClashState ?? getClashState
     const findProxy = this.deps.discoverActiveProxy ?? discoverActiveProxy
     const checkPort = this.deps.checkLocalPortListening ?? checkLocalPortListening
     const probeGoogle = this.deps.probeGoogleViaProxy ?? probeGoogleViaProxy
+    const probeGoogleUrl = this.deps.probeGoogleViaProxyUrl ?? probeGoogleViaProxyUrl
     const probeDirect = this.deps.probeGoogleDirect ?? probeGoogleDirect
     const runFailover = this.deps.failoverClashNode ?? failoverClashNode
     const runAuthCheck = this.deps.checkAgyAuth ?? checkAgyAuth
@@ -353,9 +474,12 @@ export class Doctor {
     }
 
     // ==================== L1: Local Infra (MCP Bridge + Clash / Proxy Port) ====================
-    const clash = await readClash(cfg.clash)
+    const clash = await this.#readActiveClash(cfg)
+    const pCfg = this.getProxyConfig()
+    const resolvedPm = this.proxyManager ? await this.proxyManager.resolveUpstream({ bypassCache: true }) : null
     report.clash = {
       available: clash.available,
+      isolated: Boolean(clash.isolated),
       version: clash.version ?? null,
       group: clash.group,
       activeNode: clash.activeNode,
@@ -363,23 +487,44 @@ export class Doctor {
       error: clash.error,
     }
 
-    const proxy = await findProxy({
-      clashState: clash,
-      route: rt?.route ?? fallbackRoute,
-      doctorCfg: cfg,
-      acpCommand,
-      probeFallbackPorts: Object.keys(this.deps).length === 0 && !isMockAcpCommand(acpCommand),
-    })
+    const proxy = resolvedPm
+      ? {
+        url: resolvedPm.upstreamUrl || '',
+        maskedUrl: resolvedPm.maskedUrl || '',
+        host: resolvedPm.host || '127.0.0.1',
+        port: resolvedPm.port || 0,
+        protocol: resolvedPm.mode === 'socks5' ? 'socks5' : (resolvedPm.mode === 'https' ? 'https' : 'http'),
+        source: resolvedPm.source || pCfg.mode,
+        tunDirect: Boolean(resolvedPm.tunDirect) || resolvedPm.mode === 'direct',
+        directMode: pCfg.mode === 'direct',
+        error: resolvedPm.error || '',
+        warnings: [
+          ...(Array.isArray(resolvedPm.warnings) ? resolvedPm.warnings : []),
+          ...(resolvedPm.warning ? [resolvedPm.warning] : []),
+        ],
+      }
+      : await findProxy({
+        clashState: clash,
+        route: rt?.route ?? fallbackRoute,
+        doctorCfg: cfg,
+        acpCommand,
+        probeFallbackPorts: !Object.keys(this.deps).some((k) => k !== 'proxyManager') && !isMockAcpCommand(acpCommand),
+      })
     const proxyUrl = proxy.url
     const proxyHost = proxy.host || '127.0.0.1'
     const proxyPort = proxy.port
     const proxySourceLabel = PROXY_SOURCE_LABELS[proxy.source] ?? proxy.source
     for (const w of proxy.warnings ?? []) report.warnings.push(w)
-    report.proxy = { url: proxyUrl, host: proxyHost, port: proxyPort, source: proxy.source, tunDirect: proxy.tunDirect }
+    report.proxy = { url: proxy.maskedUrl ?? maskProxyUrl(proxyUrl), host: proxyHost, port: proxyPort, source: proxy.source, tunDirect: proxy.tunDirect }
 
     let portStatus = { ok: false, error: '未检测到本地代理端口' }
-    if (proxy.tunDirect) {
+    if (proxy.error) {
+      portStatus = { ok: false, error: proxy.error }
+    } else if (proxy.tunDirect) {
       portStatus = { ok: true, tunDirect: true }
+    } else if (pCfg.mode === 'custom' && proxyUrl) {
+      const proto = await probeProxyProtocol(proxyUrl, { timeoutMs: 3000 })
+      portStatus = proto.ok ? { ok: true, protocol: proto.protocol } : { ok: false, error: proto.error, mismatch: proto.mismatch }
     } else if (proxyPort > 0) {
       portStatus = await checkPort(proxyPort, proxyHost)
     }
@@ -387,9 +532,13 @@ export class Doctor {
     const mcpOk = !rt || (typeof snap.mcpPort === 'number' && snap.mcpPort > 0)
     if (isLocalMode) {
       if (portStatus.ok) {
-        const proxyDesc = proxy.tunDirect
-          ? `Clash TUN 直通（${clash.activeNode || '未选节点'}）`
-          : `代理 ${proxyHost}:${proxyPort}（${clash.available ? `Clash ${clash.activeNode || '未选节点'}` : proxySourceLabel}）`
+        const proxyDesc = proxy.directMode
+          ? '强制直连（不走代理）'
+          : proxy.tunDirect
+            ? `Clash TUN 直通（${clash.activeNode || '未选节点'}）`
+            : clash.isolated
+              ? `插件独享内核 ${proxyHost}:${proxyPort}（节点：${clash.activeNode || '未选节点'}，不依赖系统代理）`
+              : `代理 ${proxyHost}:${proxyPort}（${clash.available ? `Clash ${clash.activeNode || '未选节点'}` : proxySourceLabel}）`
         report.layers.l1_infra = {
           status: 'ok',
           label: '本地代理与 MCP 桥',
@@ -399,16 +548,20 @@ export class Doctor {
         report.layers.l1_infra = {
           status: 'error',
           label: '本地代理与 MCP 桥',
-          detail: proxyPort > 0
-            ? `本地代理端口 ${proxyHost}:${proxyPort} 未监听（${portStatus.error}），请确认代理客户端已启动`
-            : '未检测到本地代理端口（Clash 未运行且系统代理 / HTTP_PROXY 均未开启）',
+          detail: portStatus.mismatch
+            ? portStatus.error
+            : proxy.error
+              ? proxy.error
+              : proxyPort > 0
+                ? `本地代理端口 ${proxyHost}:${proxyPort} 未监听（${portStatus.error}），请确认代理客户端已启动`
+                : '未检测到本地代理端口（Clash 未运行且系统代理 / HTTP_PROXY 均未开启）',
         }
         report.rootCause = 'proxy_down'
         report.summary = report.layers.l1_infra.detail
         report.userHint = `【自动诊断】${report.layers.l1_infra.detail}`
         report.layers.l2_network = { status: 'skipped', label: 'Google AI 接口连通性', detail: '本地代理未就绪，已跳过' }
         report.layers.l3_auth = { status: 'skipped', label: 'agy 登录状态', detail: '本地代理未就绪，已跳过' }
-        report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || 'unknown'})` : '未启动或已退出' }
+        report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || '版本未知'})` : '未启动或已退出' }
         this.#finalize(report)
         return report
       }
@@ -428,6 +581,7 @@ export class Doctor {
     const attemptClashFailover = async (reasonLabel) => {
       if (failoverTried) return null
       failoverTried = true
+      if (pCfg.mode === 'custom' || pCfg.mode === 'direct') return null
       if (!repair || !cfg.clash.enabled) return null
       if (!clash.available) {
         report.warnings.push('Clash 控制器不可用，无法自动切换节点')
@@ -438,19 +592,34 @@ export class Doctor {
         return null
       }
       this.#quarantineNode(clash.activeNode)
+      const lists = this.#effectivePriorityLists(cfg, clash)
+      const effectiveClashCfg = { ...cfg.clash, nodePriority: lists.nodePriority, disabledNodes: lists.disabledNodes }
+      const forwardedDeps = {
+        ...(this.deps.testClashNode ? { testClashNode: this.deps.testClashNode } : {}),
+        ...(this.deps.selectClashNode ? { selectClashNode: this.deps.selectClashNode } : {}),
+        ...(this.deps.closeGoogleConnections ? { closeGoogleConnections: this.deps.closeGoogleConnections } : {}),
+        ...(this.deps.probeGoogleViaProxy ? { probeGoogleViaProxy: this.deps.probeGoogleViaProxy } : {}),
+        ...(this.deps.probeGoogleDirect ? { probeGoogleDirect: this.deps.probeGoogleDirect } : {}),
+        ...(this.deps.clashDeps ?? {}),
+      }
       const switched = await runFailover({
-        clashCfg: cfg.clash,
+        clashCfg: effectiveClashCfg,
         state: clash,
         currentNode: clash.activeNode || '',
         quarantinedMap: this.quarantined,
-        deps: this.deps.clashDeps ?? {},
+        deps: forwardedDeps,
       })
       if (switched.switched) {
         this.#recordSwitch()
         switchedNode = switched
         report.repaired = true
         report.clash.activeNode = switched.to
-        report.actions.push(`Clash 节点从「${switched.from || '未知'}」按优先级切换至「${switched.to}」（${switched.delayMs}ms，清理 ${switched.closedConnections} 条旧 Google 连接；原因：${reasonLabel}）`)
+        if (clash.isolated) {
+          this.saveProxyConfig({ isolated: { node: switched.to } })
+        }
+        this.proxyManager?.gateway?.resetActiveTunnels?.(`failover:${switched.to}`)
+        const scopeLabel = clash.isolated ? '插件独享节点' : 'Clash 节点'
+        report.actions.push(`${scopeLabel}从「${switched.from || '未知'}」按优先级切换至「${switched.to}」（${switched.delayMs}ms，清理 ${switched.closedConnections} 条旧 Google 连接；原因：${reasonLabel}）`)
         log(this.ctx, `switched Clash node ${switched.from} -> ${switched.to} (${switched.delayMs}ms)`)
         return switched
       }
@@ -459,8 +628,9 @@ export class Doctor {
     }
 
     if (isLocalMode) {
-      const disabledSet = new Set(cfg.clash?.disabledNodes ?? ['DIRECT', 'REJECT'])
-      const activeIsDisabled = Boolean(clash.available && cfg.clash.enabled && clash.activeNode && disabledSet.has(clash.activeNode))
+      const lists = this.#effectivePriorityLists(cfg, clash)
+      const disabledSet = new Set(lists.disabledNodes ?? ['DIRECT', 'REJECT'])
+      const activeIsDisabled = Boolean(pCfg.mode !== 'custom' && pCfg.mode !== 'direct' && clash.available && cfg.clash.enabled && clash.activeNode && disabledSet.has(clash.activeNode))
       if (activeIsDisabled && repair) {
         const failover = await attemptClashFailover(`当前节点「${clash.activeNode}」位于已屏蔽列表`)
         if (failover?.switched) {
@@ -475,7 +645,9 @@ export class Doctor {
       if (!networkOk) {
         const probe = proxy.tunDirect
           ? await probeDirect()
-          : (proxyHost === '127.0.0.1' ? await probeGoogle(proxyPort) : await probeGoogle(proxyPort, 6000, proxyHost))
+          : (proxy.protocol === 'socks5' || (pCfg.mode === 'custom' && proxyUrl)
+            ? await probeGoogleUrl(proxyUrl, 6000)
+            : (proxyHost === '127.0.0.1' ? await probeGoogle(proxyPort) : await probeGoogle(proxyPort, 6000, proxyHost)))
         if (probe.ok) {
           networkOk = true
           if (activeIsDisabled && !repair) {
@@ -507,7 +679,7 @@ export class Doctor {
           }
           report.rootCause = failover?.reason === 'all_nodes_failed' ? 'proxy_all_failed' : 'proxy_unreachable'
           report.layers.l3_auth = { status: 'skipped', label: 'agy 登录状态', detail: '代理网络未通，已跳过登录校验以避免误判' }
-          report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || 'unknown'})` : '未启动或已退出' }
+          report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || '版本未知'})` : '未启动或已退出' }
           report.summary = report.layers.l2_network.detail
           report.userHint = `【自动诊断】${report.layers.l2_network.detail}。请检查本机网络或在「设置 → Antigravity 订阅」中调整 Clash 节点优先级。`
           this.lastUnrecoverable = { at: Date.now(), report }
@@ -528,12 +700,15 @@ export class Doctor {
     let authOk = true
     if (isLocalMode && networkOk) {
       const agyBinary = resolveAgyBinary(acpCommand)
-      let auth = await runAuthCheck({ agyBinary, proxyUrl })
+      const authProxyUrl = (this.proxyManager && proxy.protocol === 'socks5')
+        ? await this.proxyManager.getGatewayUrl()
+        : proxyUrl
+      let auth = await runAuthCheck({ agyBinary, proxyUrl: authProxyUrl })
       // If agy login --status hit a transient network/EOF error on oauth2, try Clash failover once!
       if (auth.status === 'network_error' && repair && !failoverTried) {
         const failover = await attemptClashFailover(`OAuth 校验网络中断：${auth.message}`)
         if (failover?.switched) {
-          auth = await runAuthCheck({ agyBinary, proxyUrl })
+          auth = await runAuthCheck({ agyBinary, proxyUrl: authProxyUrl })
           report.layers.l2_network = {
             status: 'ok',
             label: 'Google AI 接口连通性',
@@ -554,16 +729,20 @@ export class Doctor {
         }
       } else if (auth.status === 'logged_out') {
         authOk = false
+        const baseLoginCmd = auth.loginCommand || 'agy login'
+        const loginCmd = this.proxyManager
+          ? await this.proxyManager.getLoginCommand({ baseCommand: baseLoginCmd })
+          : baseLoginCmd
         report.layers.l3_auth = {
           status: 'error',
           label: 'agy 登录状态',
           detail: '登录状态已失效（需要手动重新登录）',
-          loginCommand: auth.loginCommand || 'agy login',
+          loginCommand: loginCmd,
         }
         report.rootCause = 'auth_required'
         report.summary = 'agy 命令行登录状态已失效'
-        report.userHint = `【自动诊断】当前代理与 Google 接口正常，但检测到 agy 命令行登录状态已失效。请在终端运行 \`${auth.loginCommand || 'agy login'}\` 完成重新登录后再重试对话。`
-        report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || 'unknown'})` : '未启动或已退出' }
+        report.userHint = `【自动诊断】当前代理与 Google 接口正常，但检测到 agy 命令行登录状态已失效。请在终端运行 \`${loginCmd}\` 完成重新登录后再重试对话。`
+        report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || '版本未知'})` : '未启动或已退出' }
         this.lastUnrecoverable = { at: Date.now(), report }
         this.#finalize(report)
         return report
@@ -613,7 +792,7 @@ export class Doctor {
         report.layers.l4_process = {
           status: after.linkAlive ? 'ok' : 'error',
           label: 'ACP 通道进程',
-          detail: after.linkAlive ? `已重启就绪（agy ${after.agentVersion || 'unknown'}）` : '重启后仍未存活',
+          detail: after.linkAlive ? `已重启就绪（agy ${after.agentVersion || '版本未知'}）` : '重启后仍未存活',
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -633,7 +812,7 @@ export class Doctor {
         status: linkAlive ? 'ok' : 'warn',
         label: 'ACP 通道进程',
         detail: linkAlive
-          ? `运行正常（agy ${snap.agentVersion || 'unknown'}，活跃会话 ${snap.activeConversations ?? 0}）`
+          ? `运行正常（agy ${snap.agentVersion || '版本未知'}，活跃会话 ${snap.activeConversations ?? 0}）`
           : 'ACP 进程当前未启动（首次发言时将自动拉起）',
       }
     }
@@ -763,6 +942,18 @@ export function applyDoctor(ctx, doctor) {
         path: '/api/agy-doctor/models/refresh',
         handler: async () => doctor.refreshModels(),
       },
+      {
+        path: '/api/agy-doctor/proxy',
+        handler: async (body) => doctor.saveProxySettings(body),
+      },
+      {
+        path: '/api/agy-doctor/proxy/test',
+        handler: async (body) => doctor.testProxySettings(body),
+      },
+      {
+        path: '/api/agy-doctor/proxy/sync',
+        handler: async (body) => doctor.syncIsolatedProxy({ force: body?.force !== false }),
+      },
     ]
 
     for (const def of routesDef) {
@@ -798,9 +989,11 @@ export function applyDoctor(ctx, doctor) {
             properties: {
               action: {
                 type: 'string',
-                enum: ['status', 'check', 'repair', 'test_clash', 'select_node', 'set_priority', 'refresh_models'],
-                description: 'Operation to perform: status (fast snapshot), check (L1-L4 read-only diagnosis), repair (auto failover & restart), test_clash (probe Google endpoints per node), select_node (switch active Clash node), set_priority (save ordered Clash node priority), refresh_models (dynamically probe latest upstream models and per-model thinking efforts).',
+                enum: ['status', 'check', 'repair', 'test_clash', 'select_node', 'set_priority', 'refresh_models', 'set_proxy', 'test_proxy', 'sync_proxy'],
+                description: 'Operation to perform: status, check, repair, test_clash, select_node, set_priority, refresh_models, set_proxy (switch plugin standalone proxy mode/URL), test_proxy (probe custom proxy URL & protocol), sync_proxy (reload Clash nodes into isolated sidecar).',
               },
+              proxyMode: { type: 'string', enum: ['auto', 'clash_isolated', 'clash_shared', 'custom', 'direct'], description: 'Plugin standalone proxy mode for set_proxy.' },
+              customUrl: { type: 'string', description: 'Custom proxy URL (http:// or socks5://) for set_proxy or test_proxy.' },
               group: { type: 'string', description: 'Optional Clash proxy group name (default PROXY).' },
               node: { type: 'string', description: 'Node name for select_node.' },
               nodePriority: {
@@ -829,6 +1022,15 @@ export function applyDoctor(ctx, doctor) {
             else if (action === 'check') result = await doctor.diagnose({ repair: false })
             else if (action === 'repair') result = await doctor.diagnose({ repair: true })
             else if (action === 'refresh_models') result = await doctor.refreshModels()
+            else if (action === 'set_proxy') {
+              result = await doctor.saveProxySettings({
+                ...(args.proxyMode ? { mode: args.proxyMode } : {}),
+                ...(args.customUrl !== undefined ? { customUrl: args.customUrl } : {}),
+                ...(args.node ? { isolated: { node: args.node } } : {}),
+              })
+            }
+            else if (action === 'test_proxy') result = await doctor.testProxySettings({ url: args.customUrl })
+            else if (action === 'sync_proxy') result = await doctor.syncIsolatedProxy({ force: true })
             else if (action === 'test_clash') result = await doctor.testClashNodes({ group: args.group })
             else if (action === 'select_node') result = await doctor.selectClashNodeManually({ group: args.group, node: args.node })
             else if (action === 'set_priority') {
@@ -843,7 +1045,7 @@ export function applyDoctor(ctx, doctor) {
                 }),
               }
             } else {
-              throw new Error(`unknown action: ${action}`)
+              throw new Error(`【诊断参数无效】不支持的操作类型：${action}。原因：传入了未定义的 action 值。修复方法：请改用 status、check、repair、test_clash、select_node、set_priority 或 refresh_models。`)
             }
             return { text: JSON.stringify(result, null, 2) }
           },

@@ -20,6 +20,7 @@
   },
   "files": [
     "antigravity-acp/index.js",
+    "antigravity-acp/errors.js",
     "antigravity-acp/quota.js",
     "antigravity-acp/deployment.js",
     "antigravity-acp/models-catalog.js",
@@ -29,6 +30,9 @@
     "antigravity-acp/doctor/clash.js",
     "antigravity-acp/doctor/auth.js",
     "antigravity-acp/doctor/env.js",
+    "antigravity-acp/proxy/gateway.js",
+    "antigravity-acp/proxy/mihomo-sidecar.js",
+    "antigravity-acp/proxy/manager.js",
     "antigravity-acp/cordis.patch.yml",
     "antigravity-acp/locale",
     "antigravity-acp/icon.svg",

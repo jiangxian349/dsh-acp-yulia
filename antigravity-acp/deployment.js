@@ -211,6 +211,55 @@ export function doctorConfig() {
   return normalizeDoctorConfig(current.doctor)
 }
 
+export const VALID_PROXY_MODES = new Set(['auto', 'clash_isolated', 'clash_shared', 'custom', 'direct'])
+
+export function normalizeProxyConfig(raw, fallbackDoctor = null) {
+  const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const rawMode = String(source.mode || '').trim()
+  const mode = VALID_PROXY_MODES.has(rawMode) ? rawMode : 'auto'
+  const rawIso = source.isolated !== null && typeof source.isolated === 'object' && !Array.isArray(source.isolated)
+    ? source.isolated
+    : {}
+  const disabledRaw = rawIso.disabledNodes !== undefined ? rawIso.disabledNodes : ['DIRECT', 'REJECT']
+  const fallbackUrl = mode === 'custom' && source.customUrl === undefined
+    ? String(fallbackDoctor?.proxyUrl || '').trim()
+    : ''
+  return {
+    mode,
+    customUrl: String(source.customUrl !== undefined ? source.customUrl : fallbackUrl).trim(),
+    isolated: {
+      node: String(rawIso.node || '').trim(),
+      nodePriority: normalizeStringList(rawIso.nodePriority),
+      disabledNodes: normalizeStringList(disabledRaw),
+      mihomoBinary: String(rawIso.mihomoBinary || '').trim(),
+      clashConfigPath: String(rawIso.clashConfigPath || '').trim(),
+    },
+  }
+}
+
+export function proxyConfig() {
+  const current = readLocalConfig()
+  return normalizeProxyConfig(current.proxy, current.doctor)
+}
+
+export function saveProxyConfig(patch) {
+  const current = proxyConfig()
+  const nextRaw = {
+    mode: patch?.mode !== undefined ? String(patch.mode || '').trim() : current.mode,
+    customUrl: patch?.customUrl !== undefined ? String(patch.customUrl || '').trim() : current.customUrl,
+    isolated: {
+      ...current.isolated,
+      ...(patch?.isolated && typeof patch.isolated === 'object' ? patch.isolated : {}),
+    },
+  }
+  const normalized = normalizeProxyConfig(nextRaw)
+  writeLocalConfig((file) => ({
+    ...file,
+    proxy: normalized,
+  }))
+  return normalized
+}
+
 export function normalizeToolsConfig(raw) {
   const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const allowedBuiltins = Array.isArray(source.allowedBuiltins)

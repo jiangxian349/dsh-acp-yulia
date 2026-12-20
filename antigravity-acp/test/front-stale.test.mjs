@@ -63,7 +63,7 @@ async function turn(text, effort) {
 
 await turn('first turn', 'medium')
 const first = await turn('switch to xhigh', 'xhigh')
-record('the effort change fails once (stale binary)', first.failed !== undefined && /\.old|starting worker/i.test(String(first.failed?.message ?? '')), String(first.failed?.message ?? '').slice(0, 90))
+record('the effort change fails once (stale binary)', first.failed !== undefined && /刚完成更新|已被升级替换/.test(String(first.failed?.message ?? '')), String(first.failed?.message ?? '').slice(0, 90))
 
 // DSH retries the turn; the adapter must have replaced the front by then.
 let retry

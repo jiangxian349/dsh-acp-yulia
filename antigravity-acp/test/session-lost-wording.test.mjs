@@ -67,7 +67,7 @@ let last
 for (let attempt = 0; attempt < 3; attempt += 1) {
   last = await turn('second turn must survive a missing session')
   if (last.failed === undefined && last.text.trim().length > 0) break
-  if (!/not found|trajectory/i.test(String(last.failed?.message ?? ''))) break
+  if (!/底层对话会话已失效|not found|trajectory/i.test(String(last.failed?.message ?? ''))) break
 }
 record('rebuilds after a "trajectory not found" loss', last.failed === undefined && last.text.trim().length > 0, String(last.failed?.message ?? '').slice(0, 80))
 record('opens a new ACP session', count(/session\/new/g) >= 2, `session/new seen ${count(/session\/new/g)}x`)

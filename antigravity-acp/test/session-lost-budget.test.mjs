@@ -107,7 +107,7 @@ const historyAfterFirst = []
     newAfter - newBefore === failureMessages.length,
     `session/new ${newBefore} -> ${newAfter} for ${failureMessages.length} loss(es)`)
   record('every failure was the host-side loss, not an internal error',
-    failureMessages.length > 0 && failureMessages.every((m) => /Session not found/i.test(m)),
+    failureMessages.length > 0 && failureMessages.every((m) => /底层对话会话已失效/.test(m)),
     `messages=${JSON.stringify(failureMessages.map((m) => m.slice(0, 40)))}`)
 }
 

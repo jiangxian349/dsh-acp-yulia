@@ -89,7 +89,7 @@ async function runTurn(sessionId, text, budgetMs = 25_000, history = undefined) 
   const overflow = await runTurn('cap-h4', 'WK_SLOW:10 one too many')
   const occupied = overflow.failure?.message ?? ''
   record('hard session cap refuses politely instead of piling on',
-    /too many concurrent/i.test(occupied), `failure=${JSON.stringify(occupied.slice(0, 120))}`)
+    /并发会话数量达到上限/.test(occupied) && occupied.includes('原因：') && occupied.includes('修复方法：'), `failure=${JSON.stringify(occupied.slice(0, 120))}`)
   const held = await Promise.all(slow)
   record('sessions already running are unaffected by the refusal',
     held.every((t) => t.text.includes('mock answer')),

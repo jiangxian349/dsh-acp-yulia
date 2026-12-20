@@ -15,6 +15,7 @@ import { execFile } from 'node:child_process'
 import { doctorConfig, routes } from './deployment.js'
 import { checkAgyAuth } from './doctor/auth.js'
 import { getClashState } from './doctor/clash.js'
+import { formatQuotaError, formatQuotaGroupName, formatQuotaWindowLabel } from './errors.js'
 import {
   buildProxyEnv,
   discoverActiveProxy,
@@ -45,18 +46,19 @@ async function bridgeJson(credentials, route, path, timeoutMs = 120_000) {
 
 export function groupsOf(usage) {
   const groups = usage?.command?.data?.groups ?? usage?.data?.groups ?? usage?.groups ?? []
+  const windowRank = (w) => (w === '5h' ? 0 : w === 'weekly' ? 1 : 2)
   return groups.map((group) => ({
-    name: group.name ?? group.displayName ?? 'Quota',
+    name: formatQuotaGroupName(group.name ?? group.displayName ?? 'Quota'),
     description: group.description ?? '',
     windows: (Array.isArray(group.buckets) ? group.buckets : []).map((bucket) => ({
       id: bucket.id ?? bucket.window,
       window: bucket.window ?? '',
-      label: bucket.name ?? bucket.window ?? '',
+      label: formatQuotaWindowLabel(bucket.window, bucket.name ?? bucket.window ?? ''),
       note: bucket.description ?? '',
       remaining: typeof bucket.remaining_fraction === 'number' ? bucket.remaining_fraction
         : typeof bucket.remainingFraction === 'number' ? bucket.remainingFraction : null,
       resetTime: bucket.reset_time ?? bucket.resetTime ?? null,
-    })),
+    })).sort((a, b) => windowRank(a.window) - windowRank(b.window)),
   }))
 }
 
@@ -122,9 +124,9 @@ export function parseLocalUsageOutput({ code = 0, stdout = '', stderr = '', spaw
     return { ok: false, kind: 'auth', error: 'agy 登录态已失效，请在终端运行 agy login 重新登录后刷新额度' }
   }
   if (/EOF|timed? ?out|ETIMEDOUT|TLS|handshake|proxyconnect|ECONNREFUSED|ECONNRESET|socket/i.test(errText) || spawnError?.killed) {
-    return { ok: false, kind: 'network', error: `通过本地代理查询额度超时/中断（${errText.slice(0, 90)}），可点击上方「诊断并修复」切换节点` }
+    return { ok: false, kind: 'network', error: '通过本地代理查询额度超时或连接中断，请单击重试或在设置页点击「诊断并修复」切换代理节点' }
   }
-  return { ok: false, kind: 'unknown', error: errText.slice(0, 160) }
+  return { ok: false, kind: 'unknown', error: formatQuotaError(errText.slice(0, 160)) }
 }
 
 /**
@@ -173,7 +175,7 @@ export function parseAcpResetTime(raw) {
 export function parseAcpUsageMarkdown(text) {
   const raw = String(text ?? '').trim()
   if (!raw) {
-    return { ok: false, kind: 'unparsed', error: 'empty ACP /usage output' }
+    return { ok: false, kind: 'unparsed', error: '读取额度返回空结果，请稍后单击重试或在设置页点击「立即诊断」' }
   }
   if (/not signed in|not logged in|invalid_grant|unauthenticated|authentication required|agy login/i.test(raw)) {
     return { ok: false, kind: 'auth', error: 'agy 登录态已失效，请在终端运行 agy login 重新登录后刷新额度' }
@@ -186,7 +188,7 @@ export function parseAcpUsageMarkdown(text) {
     if (quotaHeading && /^###\s+/.test(line.trim())) break
     const groupMatch = /^\s*[-*]\s+\*\*(.+?)\*\*\s*$/.exec(line)
     if (groupMatch) {
-      current = { name: groupMatch[1].trim(), description: '', buckets: [] }
+      current = { name: formatQuotaGroupName(groupMatch[1].trim()), description: '', buckets: [] }
       groups.push(current)
       continue
     }
@@ -202,8 +204,8 @@ export function parseAcpUsageMarkdown(text) {
         ? 'weekly'
         : label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')
     current.buckets.push({
-      id: `${current.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${window}`,
-      name: label,
+      id: `${current.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'quota'}-${window}`,
+      name: formatQuotaWindowLabel(window, label),
       description: '',
       window,
       remaining_fraction: Math.max(0, Math.min(1, pct / 100)),
@@ -212,7 +214,7 @@ export function parseAcpUsageMarkdown(text) {
   }
   const nonEmpty = groups.filter((g) => g.buckets.length > 0)
   if (nonEmpty.length === 0) {
-    return { ok: false, kind: 'unparsed', error: raw.slice(0, 160) }
+    return { ok: false, kind: 'unparsed', error: formatQuotaError(raw.slice(0, 160)) }
   }
   return {
     ok: true,
@@ -274,6 +276,9 @@ export async function collectLocalRoute(route, deps = {}) {
     if (!proxyPromise) {
       proxyPromise = (async () => {
         try {
+          if (deps.runtime?.proxyManager && !isMockAcpCommand()) {
+            return await deps.runtime.proxyManager.getGatewayUrl()
+          }
           const cfg = doctorConfig()
           const clash = await readClash(cfg.clash).catch(() => null)
           const proxy = await findProxy({ clashState: clash, route, doctorCfg: cfg })
@@ -435,7 +440,7 @@ async function collectRoute(ctx, route, { runtimes = [], force = false } = {}) {
         : catalogue?.data
       return { ...label, ...publicStatus(account, usage, models, 'tunnel') }
     } catch (error) {
-      return { ...label, ok: false, error: error instanceof Error ? error.message : String(error) }
+      return { ...label, ok: false, error: formatQuotaError(error instanceof Error ? error.message : String(error)) }
     }
   }
   if (isLocalRoute(route)) {
@@ -481,6 +486,27 @@ async function readRequestJson(request) {
   }
 }
 
+function formatResetSummary(iso) {
+  if (!iso) return ''
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms)) return `，${iso} 重置`
+  const diff = ms - Date.now()
+  let rel
+  if (diff <= 0) rel = '即将重置'
+  else {
+    const minutes = Math.round(diff / 60_000)
+    const hours = Math.floor(minutes / 60)
+    const days = Math.floor(hours / 24)
+    rel = days >= 1 ? `${days} 天 ${hours % 24} 小时后重置`
+      : hours >= 1 ? `${hours} 小时 ${minutes % 60} 分后重置`
+        : `${minutes} 分后重置`
+  }
+  const d = new Date(ms)
+  const pad = (n) => String(n).padStart(2, '0')
+  const localText = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return `，${rel}（本地 ${localText}）`
+}
+
 export function applyQuota(ctx, runtimes = []) {
   if (typeof ctx.inject !== 'function' || typeof ctx.effect !== 'function' || !ctx.tools) return
   ctx.inject(['connection'], (scoped) => scoped.effect(() => {
@@ -505,7 +531,7 @@ export function applyQuota(ctx, runtimes = []) {
           return Response.json(await collect(ctx, { runtimes, force }))
         } catch (error) {
           return Response.json(
-            { ok: false, error: error instanceof Error ? error.message : String(error) },
+            { ok: false, error: formatQuotaError(error instanceof Error ? error.message : String(error)) },
             { status: 502 },
           )
         }
@@ -544,12 +570,13 @@ export function applyQuota(ctx, runtimes = []) {
               lines.push(`  ${group.name}`)
               for (const window of group.windows) {
                 const percent = typeof window.remaining === 'number' ? `${(window.remaining * 100).toFixed(1)}%` : '未知'
-                const reset = window.resetTime === null ? '' : `，${window.resetTime} 重置`
-                lines.push(`    ${window.label}：${percent}${reset}`)
+                const labelText = formatQuotaWindowLabel(window.window, window.label)
+                const reset = formatResetSummary(window.resetTime)
+                lines.push(`    ${labelText}：剩余 ${percent}${reset}`)
               }
             }
           }
-          if (lines.length === 0) throw new Error('gemini_quota: no routes configured')
+          if (lines.length === 0) throw new Error('【未配置 Antigravity 线路】当前没有可用的 Antigravity 路由。原因：未找到已启用的本机或 SSH 线路配置。修复方法：请检查 ~/.dsh/antigravity-acp.local.json 或插件启用状态后重试。')
           return { text: lines.join('\n') }
         },
       })

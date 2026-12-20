@@ -10,7 +10,7 @@
 
 | 版本 | 日期 | Git 标记 / 提交 | 核心摘要 |
 | --- | --- | --- | --- |
-| `[Unreleased]` | 2026-12-20 | 工作区 | 修复多步累计 usage 误报 1.8M 与误压缩、显式 512K 窗口被 1M 覆写、429 软错误污染压缩摘要；补齐代码索引与 20 组测试 |
+| `[Unreleased]` | 2026-12-21 | 工作区 | 新增插件独立代理（免开系统代理、独享隔离 Mihomo 节点内核、本地动态中转热切换、HTTP/SOCKS5 协议探测与 4 档模式 UI）；精简设置页、全量中文报错与纯中文「五小时额度 / 周额度」；25 组测试全通过 |
 | `5.9.0` | 2026-12-20 | `e4a54b6` | 动态模型与思考强度发现；主系统提示词带内 160KB/120KB 安全预算与冷启动竞态修复 |
 | `5.8.1` | 2026-12-18 | `v5.8.1` (`2965f95`) | 输入框额度角标单击强刷与单飞状态反馈 |
 | `5.8.0` | 2026-12-18 | `v5.8.0` (`43dcf07`) | 原生工具进度可见、`<system-reminder>` 上下文快照去重、MCP `tools/list_changed` 热更新 |
@@ -25,6 +25,21 @@
 ---
 
 ## [Unreleased]
+
+### 优化与新增
+- **插件独立代理（免开系统代理 + 独享 Clash 节点 + 零重启热切换）（`proxy/gateway.js`、`proxy/mihomo-sidecar.js`、`proxy/manager.js`、`deployment.js`、`doctor/`、`index.js`、`quota.js`、`client.js`）**：
+  - 新增零依赖本地动态代理中转网关 `proxy/gateway.js`（借鉴 `apify/proxy-chain` Apache-2.0 与 `oyyd/http-proxy-to-socks` MIT）：`agy.exe`、额度与模型刷新全生命周期固定指向 `127.0.0.1` 随机端口网关（附随机本地鉴权防蹭用、回环强制直连保护 MCP 桥、半关闭隧道超时回收），切换代理模式或节点时无需重启对话；支持将 HTTP CONNECT 透明桥接至 HTTP/HTTPS/SOCKS5（远程域名解析 `ATYP=0x03`）或直连。
+  - 新增极简隔离 Mihomo 内核编排 `proxy/mihomo-sidecar.js`（借鉴 `Rain-kl/PoolX` MIT 思路，不复制任何 GPL 代码）：复用本机已安装的 `verge-mihomo` 与 Clash 节点配置，剥离冲突端口/TUN/GeoIP/规则并以 `mode: global` + 独立命名管道启动（实测 17ms 校验通过），只读拷贝 `proxy-providers` 防锁冲突、懒启动与命令行校验防孤儿回收；**不依赖系统代理、不改动主 Clash 全局分组，甚至退出主 Clash 仍可独立对话与故障转移**。
+  - 新增代理协议错配探测 `probeProxyProtocol`（借鉴 `yuaotian/antigravity-proxy` BSD-2-Clause），自定义代理填错 `http://` 与 `socks5://` 时给出明确中文指引；无系统代理下登录过期自动拼装带插件代理的 `agy login` 命令。
+  - 修复 `doctor/env.js` 两项历史缺陷：显式 `DSH_AGY_PROXY` / `proxyUrl` 现在正确优先于运行中 Clash 端口；`readSystemProxy()` 改用 Windows `%SystemRoot%\System32\reg.exe` 全路径避免无 `PATH` 时误判；`direct` 模式显式清空继承的代理环境变量。
+  - 设置页「代理与节点优先级」折叠摘要直显插件出口与系统代理开关状态，展开顶部新增 4 档热切换（`独享节点（推荐）` / `借用后台 Clash` / `自定义代理` / `直连`）、自定义代理连通测速与「同步 Clash 节点」按钮；新增 `/api/agy-doctor/proxy`、`/api/agy-doctor/proxy/test`、`/api/agy-doctor/proxy/sync` 接口与 `antigravity_doctor` 工具扩展。
+- **精简设置页布局（`client.js`）**：保持「诊断与修复」在最顶部并收紧为单行状态卡片（4 层诊断详情默认折叠，点击「立即诊断 / 诊断并修复」时自动展开，登录失效 `auth_required` 红色指引直显不折叠）；将「订阅额度」紧随其下直接上移至首屏；新增统一 `CollapsibleSection` 折叠面板，将「排查日志」、「代理与节点优先级」、「模型列表」与「连接与安全详情」默认全部收起，点击才下拉展示；同时拆分 `doctorNotice` / `clashNotice` 并在单路线额度读取失败时提供原位「重试读取」按钮。
+- **额度展示全面去英文，统一为「五小时额度」与「周额度」（`errors.js`、`quota.js`、`client.js`）**：对话输入框右侧角标改为 `五小时额度 XX% · 周额度 XX%`，悬停提示改为 `五小时额度：剩余 XX%，...后重置` / `周额度：剩余 XX%，...后重置`，设置页卡片标题与 `gemini_quota` 工具输出同步改为「五小时额度 / 周额度」与中文分组名（`Gemini 模型` / `Claude 与 GPT 模型`），按 5 小时优先稳定排序，避免单窗口重复渲染，并兼容清洗 `localStorage` 旧英文缓存；`gemini_quota` 重置时间补齐本地化中文倒计时。
+- **对话窗口全部报错改为带原因和修复方法的详细中文（`errors.js`、`index.js`、`quota.js`、`doctor/clash.js`、`doctor/index.js`、`client.js`）**：
+  - 新增零依赖集中式错误翻译模块 `errors.js`（并同步登记至根与子包 `package.json` 的 `files` 清单），覆盖 20+ 类异常（登录失效、403 地区受限、上下文超限、429 限流/容量/配额、模型不可用、安全拦截、底层会话失效、并发上限、工具同步冲突、响应超时、SSH 隧道、`agy` 缺失或自更新旧文件、ACP 进程退出、代理/TLS/EOF、端口/权限、5xx、400、手动中止及兜底），每条均给出中文标题、详细原因（自动融合 Doctor 诊断结论）与可执行修复步骤。
+  - **规避 DSH 宿主 UI 静默覆盖漏洞**：DSH `dsh-client-ui-chat` 会将 `code: AUTH` 强行替换为「API 密钥无效」、将 `code: QUOTA` 替换为「当前请求的额度已用尽」而吞掉详细提示；现改用 DSH 规范错误码 `INVALID_CREDENTIAL` 与 `RATE_LIMIT`（上下文超限归入 `CONTEXT_WINDOW_EXCEEDED` 以便触发自动压缩），并通过 `[class*="turnErrorMessage"] { white-space: pre-line }` 保证多行中文报错清晰换行。
+  - 补齐 `Runtime.stream()` 前置准备阶段（`this.ready`、`conversationFor` 并发上限、`lock`）的异常捕获格式化；扩展 `detectSoftErrorText()` 拦截 `❌` 横幅与无图标的裸容量/鉴权报错；中文化 `doctor/clash.js` 套接字错误与 `formatEmptyTurnMessage()` 空轮提示。
+- **新增回归测试（`test/errors-and-settings-ui.test.mjs`）**：覆盖 26 项中文报错分类与 DSH 错误码安全性校验、旧缓存额度中文化、设置页顺序与 4 个默认折叠区下拉交互、软错误扩展检测及 `auth_required` 直显（18 项断言），离线回归测试扩展至 22 组全部通过。
 
 ### 修复
 - **多步工具循环逐 step 精确 `usage` 差分上报（`index.js`）**：实测 `agy 1.6.1` 在一个 `session/prompt` 内多步调用工具时，每步推送 `usage_update { used, size, _meta.antigravity.turnUsage }`（`turnUsage` 与最终 `result.usage` 均为本轮累计总账单），此前直接透传给 DSH 会导致 16 步累计的 ~1.8M 被 `dsh-token-meter` 当成单步上下文占用，界面爆红 `100% ~1.8M / 1M` 并误触发 `compaction/prune` 顺带打穿 ACP 会话缓存。现新增 `normalizeRawUsage()` / `toDshUsageChunk()` 与 `Conversation.takeStepUsage()`，按相邻 `turnUsage` 差分在每一步 `tools` 与 `done` 上报真实单步用量（同时满足 DSH `turn-usage.js` 严格恒等式：`totalTokens === input + cacheRead + cacheWrite + output` 且 `reasoningTokens <= outputTokens`）；针对无 `turnUsage` 的旧版 `agy` 增加 `usage_update.used` 比例限幅兜底。

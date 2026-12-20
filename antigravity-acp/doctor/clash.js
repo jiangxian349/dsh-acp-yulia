@@ -14,6 +14,7 @@ import net from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import tls from 'node:tls'
+import { connectViaSocks5, parseUpstreamUrl } from '../proxy/gateway.js'
 
 export const GOOGLE_PROBE_URLS = {
   cloudcode: 'https://daily-cloudcode-pa.googleapis.com',
@@ -425,6 +426,20 @@ export async function closeGoogleConnections(conn, { oldNode = '' } = {}) {
 }
 
 /** Verify that a local TCP port (such as Clash mixed-port) accepts connections. */
+function translateSocketError(err) {
+  const code = String(err?.code || '').toUpperCase()
+  const map = {
+    ECONNREFUSED: '连接被拒绝（目标端口未监听）',
+    ECONNRESET: '连接被对端重置',
+    ETIMEDOUT: '网络连接超时',
+    ENOTFOUND: '域名解析失败',
+    EHOSTUNREACH: '目标主机不可达',
+    ENETUNREACH: '网络路由不可达',
+    EPIPE: '连接管道意外中断',
+  }
+  return map[code] || err?.code || err?.message || '网络连接异常'
+}
+
 export function checkLocalPortListening(port, host = '127.0.0.1', timeoutMs = 1500) {
   if (!port || port <= 0) return Promise.resolve({ ok: false, error: '未配置代理端口' })
   return new Promise((resolve) => {
@@ -446,7 +461,7 @@ export function checkLocalPortListening(port, host = '127.0.0.1', timeoutMs = 15
     })
     socket.once('error', (err) => {
       socket.destroy()
-      done({ ok: false, host, port, error: err.code || err.message })
+      done({ ok: false, host, port, error: translateSocketError(err) })
     })
   })
 }
@@ -463,11 +478,11 @@ function probeTlsHttpOverSocket(socket, targetHost, timeoutMs, done) {
   let buf = ''
   tlsSock.setTimeout(timeoutMs, () => {
     tlsSock.destroy()
-    done({ ok: false, error: 'TLS/HTTP response timeout' })
+    done({ ok: false, error: 'TLS/HTTP 响应超时' })
   })
   tlsSock.on('error', (err) => {
     tlsSock.destroy()
-    done({ ok: false, error: `TLS: ${err.code || err.message}` })
+    done({ ok: false, error: `TLS 握手失败（${translateSocketError(err)}）` })
   })
   tlsSock.on('data', (chunk) => {
     buf += chunk.toString('latin1')
@@ -485,7 +500,7 @@ function probeTlsHttpOverSocket(socket, targetHost, timeoutMs, done) {
       const status = Number(match[1])
       done(status >= 500 ? { ok: false, httpStatus: status, error: `HTTP ${status}` } : { ok: true, httpStatus: status })
     } else {
-      done({ ok: false, error: 'EOF (empty response)' })
+      done({ ok: false, error: '连接意外中断（空响应 EOF）' })
     }
   })
 }
@@ -509,13 +524,13 @@ export function probeHostViaProxy(proxyPort, targetHost, timeoutMs = 6000, proxy
     })
     req.setTimeout(timeoutMs, () => {
       req.destroy()
-      done({ ok: false, error: 'proxy CONNECT timeout' })
+      done({ ok: false, error: '代理隧道建立超时' })
     })
-    req.on('error', (err) => done({ ok: false, error: err.code || err.message }))
+    req.on('error', (err) => done({ ok: false, error: translateSocketError(err) }))
     req.on('connect', (res, socket) => {
       if (res.statusCode !== 200) {
         socket.destroy()
-        done({ ok: false, httpStatus: res.statusCode, error: `CONNECT HTTP ${res.statusCode}` })
+        done({ ok: false, httpStatus: res.statusCode, error: `代理握手失败（HTTP ${res.statusCode}）` })
         return
       }
       probeTlsHttpOverSocket(socket, targetHost, timeoutMs, done)
@@ -552,6 +567,87 @@ export async function probeGoogleViaProxy(proxyPort, timeoutMs = 6000, proxyHost
     ok,
     proxyHost,
     proxyPort,
+    cloudcode,
+    oauth2,
+    error: issues.length > 0 ? issues.join(', ') : undefined,
+  }
+}
+
+/** Probe an HTTPS host through any HTTP/HTTPS/SOCKS5 proxy URL (including optional credentials). */
+export function probeHostViaProxyUrl(rawProxyUrl, targetHost, timeoutMs = 6000) {
+  const parsed = parseUpstreamUrl(rawProxyUrl)
+  if (!parsed.ok) {
+    return Promise.resolve({ host: targetHost, ok: false, error: parsed.error, elapsedMs: 0 })
+  }
+  return new Promise((resolve) => {
+    const start = Date.now()
+    let settled = false
+    const done = (result) => {
+      if (settled) return
+      settled = true
+      resolve({ host: targetHost, ...result, elapsedMs: Date.now() - start })
+    }
+    if (parsed.protocol === 'socks5') {
+      connectViaSocks5({
+        proxyHost: parsed.host,
+        proxyPort: parsed.port,
+        username: parsed.username,
+        password: parsed.password,
+        targetHost,
+        targetPort: 443,
+        timeoutMs,
+      }).then((socket) => {
+        probeTlsHttpOverSocket(socket, targetHost, timeoutMs, done)
+      }, (err) => {
+        done({ ok: false, error: err instanceof Error ? err.message : translateSocketError(err) })
+      })
+      return
+    }
+    const headers = { Host: `${targetHost}:443` }
+    if (parsed.hasAuth) {
+      headers['Proxy-Authorization'] = `Basic ${Buffer.from(`${parsed.username}:${parsed.password}`).toString('base64')}`
+    }
+    const req = http.request({
+      host: parsed.host,
+      port: parsed.port,
+      method: 'CONNECT',
+      path: `${targetHost}:443`,
+      headers,
+    })
+    req.setTimeout(timeoutMs, () => {
+      req.destroy()
+      done({ ok: false, error: '代理隧道建立超时' })
+    })
+    req.on('error', (err) => done({ ok: false, error: translateSocketError(err) }))
+    req.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy()
+        done({ ok: false, httpStatus: res.statusCode, error: `代理握手失败（HTTP ${res.statusCode}）` })
+        return
+      }
+      probeTlsHttpOverSocket(socket, targetHost, timeoutMs, done)
+    })
+    req.end()
+  })
+}
+
+/** Probe both Google AI endpoints through any HTTP / SOCKS5 proxy URL. */
+export async function probeGoogleViaProxyUrl(rawProxyUrl, timeoutMs = 6000) {
+  const parsed = parseUpstreamUrl(rawProxyUrl)
+  if (!parsed.ok) return { ok: false, error: parsed.error }
+  const [cloudcode, oauth2] = await Promise.all([
+    probeHostViaProxyUrl(rawProxyUrl, 'daily-cloudcode-pa.googleapis.com', timeoutMs),
+    probeHostViaProxyUrl(rawProxyUrl, 'oauth2.googleapis.com', timeoutMs),
+  ])
+  const ok = cloudcode.ok && oauth2.ok
+  const issues = []
+  if (!cloudcode.ok) issues.push(`cloudcode(${cloudcode.error})`)
+  if (!oauth2.ok) issues.push(`oauth2(${oauth2.error})`)
+  return {
+    ok,
+    proxyHost: parsed.host,
+    proxyPort: parsed.port,
+    protocol: parsed.protocol,
     cloudcode,
     oauth2,
     error: issues.length > 0 ? issues.join(', ') : undefined,

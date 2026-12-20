@@ -211,8 +211,8 @@ async function collectStream(options) {
   })
   const finish = chunks.find((c) => c.type === 'finish')
   record(
-    'e2e compaction soft 429 warning banner terminates with finish.kind=error (QUOTA), preventing summary corruption',
-    finish?.reason?.kind === 'error' && finish.reason.failure?.code === 'QUOTA',
+    'e2e compaction soft 429 warning banner terminates with finish.kind=error (RATE_LIMIT) & detailed Chinese guidance, preventing summary corruption',
+    finish?.reason?.kind === 'error' && finish.reason.failure?.code === 'RATE_LIMIT' && /请求被限流|配额不足/.test(finish.reason.failure?.message ?? '') && (finish.reason.failure?.message ?? '').includes('原因：') && (finish.reason.failure?.message ?? '').includes('修复方法：'),
     JSON.stringify(finish?.reason),
   )
 }

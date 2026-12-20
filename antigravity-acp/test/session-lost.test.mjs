@@ -104,7 +104,7 @@ async function turn(sessionId, messages) {
 
   const lost = await turn('lost-1', [first, second])
   record('a prompt answered Session not found fails that turn',
-    /Session not found/i.test(lost.failure?.message ?? ''),
+    /底层对话会话已失效/.test(lost.failure?.message ?? '') && (lost.failure?.message ?? '').includes('修复方法：'),
     `failure=${JSON.stringify((lost.failure?.message ?? lost.text).slice(0, 70))}`)
   record('the failure does not rebuild the session by itself',
     countLog(/session\/new ->/g) === newBefore,
@@ -130,7 +130,7 @@ async function turn(sessionId, messages) {
   const newBefore2 = countLog(/session\/new ->/g)
   const lostAgain = await turn('lost-1', [first, second, third, fourth])
   record('a second loss in the same conversation also rebuilds',
-    /Session not found/i.test(lostAgain.failure?.message ?? '') || lostAgain.text.includes('mock answer'),
+    /底层对话会话已失效/.test(lostAgain.failure?.message ?? '') || lostAgain.text.includes('mock answer'),
     `failure=${JSON.stringify((lostAgain.failure?.message ?? '').slice(0, 50))}`)
   const recovered = await turn('lost-1', [first, second, third, fourth, fifth])
   record('and the conversation recovers again',

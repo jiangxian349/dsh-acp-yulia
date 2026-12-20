@@ -20,6 +20,7 @@
   },
   "files": [
     "index.js",
+    "errors.js",
     "quota.js",
     "deployment.js",
     "models-catalog.js",
@@ -29,6 +30,9 @@
     "doctor/clash.js",
     "doctor/auth.js",
     "doctor/env.js",
+    "proxy/gateway.js",
+    "proxy/mihomo-sidecar.js",
+    "proxy/manager.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -48,7 +52,7 @@
     }
   },
   "scripts": {
-    "test": "node test/adapter.test.mjs && node test/capacity.test.mjs && node test/recovery.test.mjs && node test/model-switch.test.mjs && node test/turn-fence.test.mjs && node test/features.test.mjs && node test/file-attachment.test.mjs && node test/context-window.test.mjs && node test/front-stale.test.mjs && node test/session-lost-wording.test.mjs && node test/session-lost.test.mjs && node test/session-lost-budget.test.mjs && node test/prompt-shape.test.mjs && node test/doctor.test.mjs && node test/tool-injection.test.mjs && node test/native-progress-and-hot-reload.test.mjs && node test/client-badge.test.mjs && node test/dynamic-models.test.mjs && node test/system-prompt.test.mjs && node test/usage-and-compaction.test.mjs && node test/quota-acp.test.mjs",
+    "test": "node test/adapter.test.mjs && node test/capacity.test.mjs && node test/recovery.test.mjs && node test/model-switch.test.mjs && node test/turn-fence.test.mjs && node test/features.test.mjs && node test/file-attachment.test.mjs && node test/context-window.test.mjs && node test/front-stale.test.mjs && node test/session-lost-wording.test.mjs && node test/session-lost.test.mjs && node test/session-lost-budget.test.mjs && node test/prompt-shape.test.mjs && node test/doctor.test.mjs && node test/tool-injection.test.mjs && node test/native-progress-and-hot-reload.test.mjs && node test/client-badge.test.mjs && node test/dynamic-models.test.mjs && node test/system-prompt.test.mjs && node test/usage-and-compaction.test.mjs && node test/quota-acp.test.mjs && node test/errors-and-settings-ui.test.mjs && node --test test/proxy-gateway.test.mjs test/mihomo-sidecar.test.mjs test/proxy-integration.test.mjs",
     "test:real": "node test/real-host.mjs",
     "test:real:soak": "node test/real-soak.mjs"
   }

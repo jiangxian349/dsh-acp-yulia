@@ -303,7 +303,7 @@ function deferred() {
   const txt0 = collectText(btn0)
   record(
     'renders clickable <button type="button"> with initial quota & click hint tooltip',
-    btn0?.type === 'button' && btn0.props.type === 'button' && txt0 === '5h 34% · 周 4%' && btn0.props.title.includes('单击刷新额度'),
+    btn0?.type === 'button' && btn0.props.type === 'button' && txt0 === '五小时额度 34% · 周额度 4%' && btn0.props.title.includes('五小时额度：剩余 34%') && btn0.props.title.includes('周额度：剩余 4%') && !/Five Hour|Weekly|5h Window/i.test(btn0.props.title) && btn0.props.title.includes('单击刷新额度'),
     `tag=${btn0?.type} text=${JSON.stringify(txt0)}`,
   )
 
@@ -351,7 +351,7 @@ function deferred() {
   const checkSvg = findNode(afterOkBtn, (n) => n.type === 'svg' && n.props.stroke === '#3fb950')
   record(
     'updates quota numbers and shows green checkmark confirmation after refresh succeeds',
-    collectText(afterOkBtn) === '5h 29% · 周 4%' && afterOkBtn.props['data-status'] === 'ok' && afterOkBtn.props.disabled === false && checkSvg !== null && afterOkBtn.props.title.includes('已刷新'),
+    collectText(afterOkBtn) === '五小时额度 29% · 周额度 4%' && afterOkBtn.props['data-status'] === 'ok' && afterOkBtn.props.disabled === false && checkSvg !== null && afterOkBtn.props.title.includes('已刷新'),
     `text=${collectText(afterOkBtn)} status=${afterOkBtn.props['data-status']}`,
   )
 
@@ -359,7 +359,7 @@ function deferred() {
   dir.setCurrent({ provider: 'antigravity', model: 'claude-opus-5-5' })
   record(
     'switches displayed quota bucket to Claude when selecting a Claude model',
-    collectText(badge.tree) === '5h 82% · 周 65%',
+    collectText(badge.tree) === '五小时额度 82% · 周额度 65%',
     collectText(badge.tree),
   )
 
@@ -371,7 +371,7 @@ function deferred() {
   const warnSvg = findNode(errBtn, (n) => n.type === 'svg' && n.props.stroke === '#d29922')
   record(
     'failed refresh keeps last known numbers visible with amber warning & retry tooltip instead of vanishing',
-    errBtn !== null && collectText(errBtn) === '5h 29% · 周 4%' && errBtn.props['data-status'] === 'error' && warnSvg !== null && errBtn.props.title.includes('代理连接超时') && errBtn.props.title.includes('单击重试'),
+    errBtn !== null && collectText(errBtn) === '五小时额度 29% · 周额度 4%' && errBtn.props['data-status'] === 'error' && warnSvg !== null && errBtn.props.title.includes('代理连接超时') && errBtn.props.title.includes('单击重试'),
     `text=${collectText(errBtn)} status=${errBtn?.props?.['data-status']}`,
   )
 
@@ -380,7 +380,7 @@ function deferred() {
   await badge.tree.props.onClick({ stopPropagation() {} })
   record(
     'clicking badge again after error retries with force:true and recovers',
-    collectText(badge.tree) === '5h 27% · 周 3%' && badge.tree.props['data-status'] === 'ok',
+    collectText(badge.tree) === '五小时额度 27% · 周额度 3%' && badge.tree.props['data-status'] === 'ok',
     `text=${collectText(badge.tree)} status=${badge.tree?.props?.['data-status']}`,
   )
 
@@ -419,7 +419,7 @@ function deferred() {
   await badge.tree.props.onClick({ stopPropagation() {} })
   record(
     'clicking cold-start error badge fetches fresh quota and switches to normal display',
-    collectText(badge.tree) === '5h 91% · 周 88%' && badge.tree.props['data-status'] === 'ok',
+    collectText(badge.tree) === '五小时额度 91% · 周额度 88%' && badge.tree.props['data-status'] === 'ok',
     `text=${collectText(badge.tree)}`,
   )
 

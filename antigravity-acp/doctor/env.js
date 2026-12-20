@@ -129,9 +129,12 @@ export async function readSystemProxy({ bypassCache = false, platform = process.
     if (typeof execFn === 'function') {
       result = await execFn()
     } else if (platform === 'win32') {
+      const systemRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+      const regBin = join(systemRoot, 'System32', 'reg.exe')
+      const regCmd = existsSync(regBin) ? regBin : 'reg'
       const stdout = await new Promise((resolve) => {
         execFile(
-          'reg',
+          regCmd,
           ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
           { timeout: 2500, windowsHide: true },
           (err, out) => resolve(err ? '' : String(out || '')),
@@ -196,8 +199,8 @@ export async function probeCommonProxyPort(ports = COMMON_PROXY_PORTS, checkFn =
  * Resolve the active local proxy automatically without hardcoding a port.
  *
  * Priority order:
- *   1. Live Clash / Mihomo controller mixed-port (tracks user port changes automatically!)
- *   2. Explicit config (DSH_AGY_PROXY / route.proxyUrl / doctor.proxyUrl)
+ *   1. Explicit config (DSH_AGY_PROXY / route.proxyUrl / doctor.proxyUrl)
+ *   2. Live Clash / Mihomo controller mixed-port (tracks user port changes automatically!)
  *   3. Process environment variables (HTTPS_PROXY / HTTP_PROXY / ALL_PROXY)
  *   4. OS system proxy (Windows WinInet registry / macOS scutil)
  *   5. Legacy proxy embedded in DSH_AGY_ACP_COMMAND
@@ -237,15 +240,15 @@ export async function discoverActiveProxy({
     }
   }
 
-  // 1. Live Clash controller mixed-port
-  if (clashPort > 0) {
-    return build(`http://127.0.0.1:${clashPort}`, 'clash')
-  }
-
-  // 2. Explicit config override
+  // 1. Explicit config override
   const explicit = String(env.DSH_AGY_PROXY || route?.proxyUrl || doctorCfg?.proxyUrl || '').trim()
   if (explicit) {
     return build(explicit, 'config')
+  }
+
+  // 2. Live Clash controller mixed-port
+  if (clashPort > 0) {
+    return build(`http://127.0.0.1:${clashPort}`, 'clash')
   }
 
   // 3. Process environment variables
@@ -445,20 +448,42 @@ export function ensureLocalBridgeAgent({
 }
 
 /** Build environment variables with automatic dynamic proxy injection (no hardcoded port). */
-export function buildProxyEnv(proxyUrl = '', baseEnv = process.env) {
+export function buildProxyEnv(proxyUrl = '', baseEnv = process.env, { clearOnEmpty = false } = {}) {
   const env = { ...baseEnv }
   if (proxyUrl) {
     env.HTTP_PROXY = proxyUrl
     env.HTTPS_PROXY = proxyUrl
     env.http_proxy = proxyUrl
     env.https_proxy = proxyUrl
+    delete env.ALL_PROXY
+    delete env.all_proxy
     const existingNoProxy = String(env.NO_PROXY || env.no_proxy || '').trim()
     const required = ['127.0.0.1', 'localhost', '::1']
     const merged = [...new Set([...existingNoProxy.split(',').map((s) => s.trim()).filter(Boolean), ...required])]
     env.NO_PROXY = merged.join(',')
     env.no_proxy = env.NO_PROXY
+  } else if (clearOnEmpty) {
+    delete env.HTTP_PROXY
+    delete env.HTTPS_PROXY
+    delete env.http_proxy
+    delete env.https_proxy
+    delete env.ALL_PROXY
+    delete env.all_proxy
   }
   return env
+}
+
+/** Build a copy-ready `agy login` terminal command that routes through the plugin proxy when active. */
+export function buildProxyLoginCommand(proxyUrl = '', { platform = process.platform, baseCommand = 'agy login' } = {}) {
+  const cleanUrl = String(proxyUrl || '').trim()
+  const cmd = String(baseCommand || 'agy login').trim() || 'agy login'
+  if (!cleanUrl) return cmd
+  if (platform === 'win32') {
+    const psEscaped = cleanUrl.replaceAll("'", "''")
+    return `$env:HTTPS_PROXY='${psEscaped}'; $env:HTTP_PROXY='${psEscaped}'; $env:NO_PROXY='127.0.0.1,localhost,::1'; ${cmd}`
+  }
+  const shEscaped = cleanUrl.replaceAll("'", "'\\''")
+  return `HTTPS_PROXY='${shEscaped}' HTTP_PROXY='${shEscaped}' NO_PROXY='127.0.0.1,localhost,::1' ${cmd}`
 }
 
 /**

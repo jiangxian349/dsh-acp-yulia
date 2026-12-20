@@ -134,7 +134,7 @@ const logText = () => { try { return readFileSync(MOCK_LOG, 'utf8') } catch { re
   const started = Date.now()
   const turn = await runTurn({ sessionId: 'sess-timeout', messages: [userMessage('KW_SLOW:9000 hangs')], budgetMs: 0 })
   const elapsed = Date.now() - started
-  const timedOut = /no activity for|timed out/i.test(turn.failure?.message ?? '')
+  const timedOut = turn.failure?.code === 'TIMEOUT' && /超时|未收到模型任何输出/.test(turn.failure?.message ?? '')
   record('hung turn times out instead of hanging forever', timedOut && elapsed < 6000, `elapsed=${elapsed}ms failure=${turn.failure?.message ?? 'none'}`)
 }
 
@@ -270,7 +270,7 @@ const logText = () => { try { return readFileSync(MOCK_LOG, 'utf8') } catch { re
 // -------------------------------------- 9. reasoning-only turn explained
 {
   const turn = await runTurn({ sessionId: 'sess-think', messages: [userMessage('KW_ALWAYS_THINK ponder only')], budgetMs: 15_000 })
-  record('reasoning-only turn explains itself instead of staying silent', turn.text.includes('只产生了内部思考'), `text=${JSON.stringify(turn.text.slice(0, 90))}`)
+  record('reasoning-only turn explains itself instead of staying silent', turn.text.includes('内部思考') && turn.text.includes('原因：') && turn.text.includes('修复方法：'), `text=${JSON.stringify(turn.text.slice(0, 90))}`)
 }
 
 // -------------------------------------- 10. MCP auth rejects strangers

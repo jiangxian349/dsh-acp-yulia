@@ -295,7 +295,7 @@ function record(name, ok, detail = '') {
   const toolJson = JSON.parse(toolRes.text)
   record(
     'HTTP API and antigravity_doctor tool share the same Doctor state & persisted config',
-    httpRoutes.size === 7 && httpRoutes.has('/api/agy-doctor/models/refresh') && cfgJson.ok === true && JSON.stringify(toolJson.config.clash.nodePriority) === JSON.stringify(['NodeX', 'NodeY']),
+    httpRoutes.size === 10 && httpRoutes.has('/api/agy-doctor/models/refresh') && httpRoutes.has('/api/agy-doctor/proxy') && httpRoutes.has('/api/agy-doctor/proxy/test') && httpRoutes.has('/api/agy-doctor/proxy/sync') && cfgJson.ok === true && JSON.stringify(toolJson.config.clash.nodePriority) === JSON.stringify(['NodeX', 'NodeY']),
     `routes=${httpRoutes.size} priority=${JSON.stringify(toolJson.config.clash.nodePriority)}`,
   )
 }

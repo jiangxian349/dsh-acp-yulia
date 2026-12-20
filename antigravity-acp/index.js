@@ -22,11 +22,13 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { deployment, doctorConfig, requireSsh, routes, toolsConfig } from './deployment.js'
+import { deployment, doctorConfig, proxyConfig, requireSsh, routes, toolsConfig } from './deployment.js'
 import { getClashState } from './doctor/clash.js'
 import { buildLocalAgySpawnSpec, discoverActiveProxy, isLocalRoute, isMockAcpCommand, resolveAgyBinary } from './doctor/env.js'
 import { applyDoctor, Doctor } from './doctor/index.js'
+import { formatChatFailure, formatEmptyTurnMessage } from './errors.js'
 import { discoverModelsViaAcp, discoverModelsViaCli, formatEffortLabel, ModelCatalog, parseAcpConfigOptions, probeModelsOnSession } from './models-catalog.js'
+import { ProxyManager } from './proxy/manager.js'
 import { applyQuota } from './quota.js'
 import {
   buildBridgeAgentMarkdown,
@@ -524,19 +526,27 @@ class Link {
     const route = this.runtime?.route ?? {}
     if (this.runtime?.isLocal || ACP_COMMAND) {
       let proxyUrl = ''
+      let proxyDisplayUrl = ''
       let proxySource = 'none'
       if (!isMockAcpCommand(ACP_COMMAND)) {
         try {
-          const cfg = doctorConfig()
-          const clash = await getClashState(cfg.clash).catch(() => null)
-          const proxy = await discoverActiveProxy({
-            clashState: clash,
-            route,
-            doctorCfg: cfg,
-            acpCommand: ACP_COMMAND,
-          })
-          proxyUrl = proxy.url || ''
-          proxySource = proxy.source || 'none'
+          if (this.runtime?.proxyManager) {
+            proxyUrl = await this.runtime.proxyManager.getGatewayUrl()
+            proxyDisplayUrl = this.runtime.proxyManager.gateway.getMaskedUrl()
+            proxySource = 'gateway'
+          } else {
+            const cfg = doctorConfig()
+            const clash = await getClashState(cfg.clash).catch(() => null)
+            const proxy = await discoverActiveProxy({
+              clashState: clash,
+              route,
+              doctorCfg: cfg,
+              acpCommand: ACP_COMMAND,
+            })
+            proxyUrl = proxy.url || ''
+            proxyDisplayUrl = proxyUrl
+            proxySource = proxy.source || 'none'
+          }
         } catch { /* fallback to process env */ }
       }
       const spec = buildLocalAgySpawnSpec({
@@ -549,8 +559,9 @@ class Link {
       this.launchKind = spec.launchKind
       this.agyBinary = spec.agyBinary
       this.proxyUrl = proxyUrl
+      this.proxyDisplayUrl = proxyDisplayUrl || proxyUrl
       this.proxySource = proxySource
-      log(this.ctx, `spawning local ACP (${spec.launchKind}): ${spec.command}${proxyUrl ? ` via ${proxyUrl} [${proxySource}]` : ''}`)
+      log(this.ctx, `spawning local ACP (${spec.launchKind}): ${spec.command}${this.proxyDisplayUrl ? ` via ${this.proxyDisplayUrl} [${proxySource}]` : ''}`)
       this.child = spawn(spec.command, spec.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: spec.env,
@@ -1619,20 +1630,8 @@ async function mcpContentOf(message, attachments) {
  * Classify a failure so DSH's retry layer can decide whether to back off. The
  * reference implementation maps to the same buckets.
  */
-function mapFailure(error) {
-  const message = error instanceof Error ? error.message : String(error)
-  const text = message.toLowerCase()
-  // -32000 is the documented "Authentication required" code; do not guess from prose.
-  if (error?.rpcCode === -32000 || /authentication required/i.test(message)) {
-    return { message, code: 'AUTH' }
-  }
-  const code = text.includes('authentication') || text.includes('unauthorized') || text.includes(' 401') ? 'AUTH'
-    : text.includes('resource_exhausted') || text.includes('quota') ? 'QUOTA'
-      : text.includes('rate limit') || text.includes(' 429') ? 'RATE_LIMIT'
-        : text.includes('timed out') || text.includes('timeout') ? 'TIMEOUT'
-          : /exited|epipe|econnreset|socket|ssh/.test(text) ? 'TRANSPORT'
-            : 'SERVER'
-  return { message, code }
+export function mapFailure(error, context = {}) {
+  return formatChatFailure(error, context)
 }
 
 /**
@@ -1651,7 +1650,7 @@ function agentAtLeast(version, major, minor, patch) {
 
 function finishReason(stop) {
   if (stop === 'max_tokens' || stop === 'max_token') return { kind: 'max-tokens' }
-  if (stop === 'cancelled' || stop === 'canceled') return { kind: 'aborted', failure: { message: 'cancelled', code: 'ABORTED' } }
+  if (stop === 'cancelled' || stop === 'canceled') return { kind: 'aborted', failure: formatChatFailure(new Error('cancelled')) }
   return { kind: 'stop' }
 }
 
@@ -1785,8 +1784,8 @@ export function resolveContextWindow(route, modelId, options = {}) {
   return reported ?? DEFAULT_CONTEXT_WINDOW
 }
 
-const SOFT_ERROR_CODES = /\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|OVERLOADED|MODEL_CAPACITY_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED)\b/i
-const SOFT_ERROR_HTTP = /\b(?:code\s*(?:429|500|502|503|504)|HTTP\s*(?:429|500|502|503|504))\b/i
+const SOFT_ERROR_CODES = /\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|OVERLOADED|MODEL_CAPACITY_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|CONTEXT_LENGTH_EXCEEDED|TOKEN_LIMIT)\b/i
+const SOFT_ERROR_HTTP = /\b(?:code\s*(?:401|403|413|429|500|502|503|504)|HTTP\s*(?:401|403|413|429|500|502|503|504))\b/i
 
 /**
  * Detect when agy finished a turn with `stopReason: end_turn` whose entire visible
@@ -1800,10 +1799,11 @@ export function detectSoftErrorText(text) {
   const lines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0)
   if (lines.length === 0 || lines.length > 8) return null
   const first = lines[0].trim()
-  const looksLikeWarningBanner = /^⚠/u.test(first) && (SOFT_ERROR_CODES.test(trimmed) || SOFT_ERROR_HTTP.test(trimmed))
-  const looksLikeBareApiError = /^(?:(?:API|Upstream|HTTP)\s+)?Error\s*[:：]\s*(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|429\b|50[0234]\b)/i.test(first)
-  const looksLikeBareStatusCode = /^(?:RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED)\s*(?:\(\s*code\s*\d+\s*\)|[:：])/i.test(first)
-  if (!looksLikeWarningBanner && !looksLikeBareApiError && !looksLikeBareStatusCode) return null
+  const looksLikeWarningBanner = /^[⚠❌✖]/u.test(first) && (SOFT_ERROR_CODES.test(trimmed) || SOFT_ERROR_HTTP.test(trimmed) || /quota|capacity|rate\s*limit|too many requests|authentication required|not signed in/i.test(trimmed))
+  const looksLikeBareApiError = /^(?:(?:API|Upstream|HTTP|Request)\s+)?(?:Error|failed)\s*[:：]?\s*(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|UNAUTHENTICATED|PERMISSION_DENIED|CONTEXT_LENGTH_EXCEEDED|(?:status\s*code\s*)?(?:401|403|413|429|50[0234])\b|Too Many Requests|You have exhausted|Quota exceeded)/i.test(first)
+  const looksLikeBareStatusCode = /^(?:RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|UNAVAILABLE|DEADLINE_EXCEEDED|UNAUTHENTICATED|PERMISSION_DENIED|CONTEXT_LENGTH_EXCEEDED)\s*(?:\(\s*code\s*\d+\s*\)|[:：])/i.test(first)
+  const looksLikeBareBannerLine = lines.length <= 3 && /^(?:You have exhausted your capacity|Quota exceeded for|Authentication required\.?|Not signed in\.?(?:\s*Please run agy login)?)/i.test(first)
+  if (!looksLikeWarningBanner && !looksLikeBareApiError && !looksLikeBareStatusCode && !looksLikeBareBannerLine) return null
   const lower = trimmed.toLowerCase()
   const code = lower.includes('resource_exhausted') || lower.includes('quota') ? 'QUOTA'
     : lower.includes('429') || lower.includes('rate_limit') ? 'RATE_LIMIT'
@@ -1913,7 +1913,7 @@ class Runtime {
         // Fallback for older local agy builds whose ACP session/new omits model listing.
         if (this.isLocal && !isMockAcpCommand()) {
           const agyBinary = this.link?.agyBinary || resolveAgyBinary({ configured: this.route.agyBinary })
-          const proxyUrl = this.link?.proxyUrl || ''
+          const proxyUrl = this.link?.proxyUrl || (this.proxyManager ? await this.proxyManager.getGatewayUrl().catch(() => '') : '')
           const cliResult = await discoverModelsViaCli({
             agyBinary,
             proxyUrl,
@@ -2118,7 +2118,7 @@ class Runtime {
       launchKind: this.link?.launchKind ?? (this.isLocal ? (ACP_COMMAND ? 'command-local' : 'native-local') : 'ssh'),
       acpCommand: ACP_COMMAND || undefined,
       agyBinary: this.link?.agyBinary ?? null,
-      proxyUrl: this.link?.proxyUrl ?? '',
+      proxyUrl: this.link?.proxyDisplayUrl ?? this.link?.proxyUrl ?? '',
       proxySource: this.link?.proxySource ?? '',
       mcpPort: this.port ?? this.route.mcpPort,
       remotePort: this.remotePort,
@@ -3125,12 +3125,14 @@ class Runtime {
   }
 
   async *stream(options) {
-    if (this.ready) await this.ready
-    const conversation = this.conversationFor(options)
-    const release = await this.lock(conversation.key)
-    conversation.lastUsed = Date.now()
-    conversation.streaming = true
+    let conversation
+    let release
     try {
+      if (this.ready) await this.ready
+      conversation = this.conversationFor(options)
+      release = await this.lock(conversation.key)
+      conversation.lastUsed = Date.now()
+      conversation.streaming = true
       for (let attempt = 0; attempt < 2; attempt += 1) {
         let emittedAny = false
         try {
@@ -3145,7 +3147,7 @@ class Runtime {
           const message = error instanceof Error ? error.message : String(error)
           if (options.signal?.aborted || message === 'aborted') {
             conversation.cancelTurn()
-            yield { type: 'finish', reason: { kind: 'aborted', failure: { message, code: 'ABORTED' } } }
+            yield { type: 'finish', reason: { kind: 'aborted', failure: formatChatFailure(new Error('aborted')) } }
             return
           }
           conversation.lastUsed = Date.now()
@@ -3164,21 +3166,36 @@ class Runtime {
             diag('doctor.transparent-retry', { rootCause: diagnosis.rootCause })
             continue
           }
-          const failure = mapFailure(error)
-          if (diagnosis?.userHint) {
-            failure.message = `${failure.message}\n\n${diagnosis.userHint}`
-            if (diagnosis.rootCause === 'auth_required') failure.code = 'AUTH'
-          }
+          const failure = mapFailure(error, {
+            diagnosis,
+            isLocal: this.isLocal,
+            model: options.model || this.route.modelId || '',
+          })
           diag('turn.failed', { code: failure.code, doctorCause: diagnosis?.rootCause })
           yield { type: 'finish', reason: { kind: 'error', failure } }
           return
         }
       }
+    } catch (outerError) {
+      const raw = outerError instanceof Error ? outerError.message : String(outerError)
+      if (options.signal?.aborted || raw === 'aborted') {
+        yield { type: 'finish', reason: { kind: 'aborted', failure: formatChatFailure(new Error('aborted')) } }
+        return
+      }
+      const failure = mapFailure(outerError, {
+        isLocal: this.isLocal,
+        model: options.model || this.route.modelId || '',
+      })
+      diag('turn.failed', { code: failure.code, stage: 'setup' })
+      yield { type: 'finish', reason: { kind: 'error', failure } }
+      return
     } finally {
-      conversation.streaming = false
-      conversation.opening = false
-      conversation.lastUsed = Date.now()
-      release()
+      if (conversation) {
+        conversation.streaming = false
+        conversation.opening = false
+        conversation.lastUsed = Date.now()
+      }
+      if (release) release()
     }
   }
 
@@ -3537,13 +3554,8 @@ class Runtime {
           const stop = event.result?.stopReason ?? 'unknown'
           const tried = [...conversation.builtinCalls, ...conversation.refusals]
           log(this.ctx, `empty turn: stopReason=${stop} tried=${tried.join(',') || 'none'} reasoning=${conversation.reasoningChars}`)
-          const detail = tried.length > 0
-            ? `它试图使用 Antigravity 自带工具（${[...new Set(tried)].slice(0, 4).join('、')}），这些工具在本方案里被禁用。`
-            : conversation.reasoningChars > 0
-              ? '它只产生了内部思考，没有输出正文。'
-              : '它没有产生任何可见内容。'
           const index = conversation.index
-          const text = `这一轮没有输出：${detail}\n\n请重试一次；如果重复出现，把这句话发给我，我按 stopReason=${stop} 排查。`
+          const text = formatEmptyTurnMessage({ stopReason: stop, tried, reasoningChars: conversation.reasoningChars })
           yield { type: 'block-start', index, blockType: 'text' }
           yield { type: 'text-delta', index, text }
           yield { type: 'block-end', index, block: { type: 'text', text } }
@@ -3622,12 +3634,22 @@ function createAdapter(runtime) {
 
 export function apply(ctx) {
   const runtimes = []
+  const proxyManager = new ProxyManager({
+    getProxyConfig: proxyConfig,
+    getDoctorConfig: doctorConfig,
+    getRoute: () => routes()[0] ?? null,
+    logger: (message) => log(ctx, message),
+  })
+  ctx.effect(() => () => {
+    void proxyManager.close()
+  })
   applyQuota(ctx, runtimes)
-  const doctor = new Doctor(ctx, runtimes)
+  const doctor = new Doctor(ctx, runtimes, { proxyManager })
   applyDoctor(ctx, doctor)
   for (const route of routes()) {
     const runtime = new Runtime(ctx, route)
     runtime.doctor = doctor
+    runtime.proxyManager = proxyManager
     runtimes.push(runtime)
     ctx.effect(() => {
       runtime.start().catch((error) => log(ctx, `${route.id} startup failed: ${error instanceof Error ? error.message : error}`))
