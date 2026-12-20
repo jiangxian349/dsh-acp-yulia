@@ -42,6 +42,23 @@ function pick(envName, localValue, fallback = '') {
   return fallback
 }
 
+function parsePositiveInt(value) {
+  if (value === undefined || value === null || value === '') return undefined
+  const n = Number(value)
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined
+}
+
+function normalizeContextWindowsMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out = {}
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim()
+    const n = parsePositiveInt(v)
+    if (key && n !== undefined) out[key] = n
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 /**
  * Normalize explicitly configured models from `~/.dsh/antigravity-acp.local.json`.
  * Models & per-model thinking efforts are discovered dynamically from upstream `agy`
@@ -78,6 +95,8 @@ function routeFrom(raw, index) {
   const modelId = String(source.modelId || configuredModels[0]?.id || '').trim()
   const modelName = String(source.modelName || configuredModels[0]?.name || modelId).trim()
   const staticModels = process.env.DSH_AGY_DYNAMIC_MODELS === '0' || Boolean(source.staticModels)
+  const configuredContextWindow = parsePositiveInt(source.contextWindow)
+  const configuredContextWindows = normalizeContextWindowsMap(source.contextWindows)
   return {
     id: String(source.id || (index === 0 ? 'primary' : `route-${index + 1}`)),
     provider: String(source.provider || (index === 0 ? 'antigravity' : `antigravity-${index + 1}`)),
@@ -88,6 +107,8 @@ function routeFrom(raw, index) {
     staticModels,
     configuredModels,
     models: configuredModels,
+    ...(configuredContextWindow !== undefined ? { configuredContextWindow } : {}),
+    ...(configuredContextWindows !== undefined ? { configuredContextWindows } : {}),
     sshHost: String(source.sshHost || ''),
     sshKey: String(source.sshKey || ''),
     proxyUrl: String(source.proxyUrl || ''),
@@ -120,6 +141,8 @@ function configuredRoutes() {
     modelName: pick('DSH_AGY_MODEL_NAME', local.modelName, ''),
     staticModels: Boolean(local.staticModels),
     models: Array.isArray(local.models) ? local.models : undefined,
+    contextWindow: local.contextWindow,
+    contextWindows: local.contextWindows,
     sshHost: pick('DSH_AGY_SSH_HOST', local.sshHost),
     sshKey: pick('DSH_AGY_SSH_KEY', local.sshKey),
     proxyUrl: pick('DSH_AGY_PROXY', local.proxyUrl),

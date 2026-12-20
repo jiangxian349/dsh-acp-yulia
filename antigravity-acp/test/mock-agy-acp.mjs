@@ -136,6 +136,25 @@ async function handlePrompt(id, params) {
   const config = scripts[sessionId] ?? {}
   config.__turns = (config.__turns ?? 0) + 1
 
+  if (text.trim() === '/usage') {
+    const reply = process.env.MOCK_ACP_USAGE_TEXT ?? [
+      '### Session',
+      '- Context: 0 / 1048576 tokens (0%)',
+      '- Total tokens: 0',
+      '',
+      '### Quota',
+      '- **Gemini Models**',
+      '  - Weekly Limit Remaining: 62% (resets 2026-12-27 12:59 CST)',
+      '  - Five Hour Limit Remaining: 41% (resets 2026-12-20 23:25 CST)',
+      '- **Claude and GPT models**',
+      '  - Weekly Limit Remaining: 100%',
+      '  - Five Hour Limit Remaining: 100%',
+    ].join('\n')
+    chunkText(sessionId, 'agent_message_chunk', reply, 64, `usage-${sessionId}-${Date.now()}`)
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+    return
+  }
+
   if (text.includes('KW_ALWAYS_THINK')) {
     config.__quiet = true
   }
@@ -265,6 +284,49 @@ async function handlePrompt(id, params) {
   if (text.includes('KW_REPORT_BLOCKS')) {
     chunkText(sessionId, 'agent_message_chunk', `blocks=${prompt.length} images=${images.length} mimes=${images.map((i) => i.mimeType).join(',')}`)
     send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+    return
+  }
+
+  if (text.includes('KW_SOFT_ERROR_429')) {
+    chunkText(sessionId, 'agent_message_chunk', '\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n')
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } } })
+    return
+  }
+
+  if (text.includes('KW_DISCUSS_429')) {
+    chunkText(sessionId, 'agent_message_chunk', '根据排查日志，之前出现 ⚠ RESOURCE_EXHAUSTED (code 429) 是因为超大系统提示进入了 _meta 通道，现在改为带内预算后已经恢复正常。')
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 45, totalTokens: 165 } } })
+    return
+  }
+
+  if (text.includes('KW_CUMULATIVE_FALLBACK_USAGE')) {
+    notify(sessionId, { sessionUpdate: 'usage_update', used: 121400, size: 1048576 })
+    chunkText(sessionId, 'agent_message_chunk', 'CUMULATIVE_FALLBACK_OK')
+    send({
+      jsonrpc: '2.0', id,
+      result: {
+        stopReason: 'end_turn',
+        usage: { inputTokens: 68108, cachedReadTokens: 1698009, cachedWriteTokens: 0, outputTokens: 28484, thoughtTokens: 7179, totalTokens: 1794601 },
+      },
+    })
+    return
+  }
+
+  if (text.includes('KW_MULTI_STEP_USAGE')) {
+    const server = config.mcpServers?.[0]
+    if (!server) throw new Error('no mcp server configured for session')
+    const headers = Object.fromEntries((server.headers ?? []).map((h) => [h.name, h.value]))
+    await mcpCall(server.url, headers, 'tools/list', {})
+    const step1Cum = { inputTokens: 20000, cachedReadTokens: 79000, cachedWriteTokens: 0, outputTokens: 1000, thoughtTokens: 400, totalTokens: 100000 }
+    notify(sessionId, { sessionUpdate: 'usage_update', used: 100000, size: 1048576, _meta: { antigravity: { turnUsage: step1Cum } } })
+    await mcpCall(server.url, headers, 'tools/call', { name: 'mcp_dsh_echo', arguments: { step: 1 } })
+    const step2Cum = { inputTokens: 24000, cachedReadTokens: 182000, cachedWriteTokens: 0, outputTokens: 2000, thoughtTokens: 700, totalTokens: 208000 }
+    notify(sessionId, { sessionUpdate: 'usage_update', used: 108000, size: 1048576, _meta: { antigravity: { turnUsage: step2Cum } } })
+    await mcpCall(server.url, headers, 'tools/call', { name: 'mcp_dsh_echo', arguments: { step: 2 } })
+    const step3Cum = { inputTokens: 27000, cachedReadTokens: 293000, cachedWriteTokens: 0, outputTokens: 3000, thoughtTokens: 900, totalTokens: 323000 }
+    notify(sessionId, { sessionUpdate: 'usage_update', used: 115000, size: 1048576, _meta: { antigravity: { turnUsage: step3Cum } } })
+    chunkText(sessionId, 'agent_message_chunk', 'MULTI_STEP_DONE')
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: step3Cum } })
     return
   }
 

@@ -16,6 +16,7 @@ const PLUGIN_STORE = joinPath(tmpdir(), 'plugin-store-context.json')
 for (const file of [MOCK_LOG, PLUGIN_STORE]) { try { rmSync(file) } catch { /* fresh */ } }
 writeFileSync(MOCK_LOG, '')
 
+delete process.env.DSH_AGY_CONTEXT_WINDOW
 Object.assign(process.env, {
   DSH_AGY_ACP_COMMAND: `node "${fileURLToPath(new URL('./mock-agy-acp.mjs', import.meta.url))}"`,
   DSH_AGY_NO_TUNNEL: '1',

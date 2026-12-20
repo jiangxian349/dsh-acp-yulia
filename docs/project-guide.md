@@ -3,7 +3,7 @@
 > 版本：**5.9.0**（2026-12-20）
 >
 > 适用：DeepSeek Harness（DSH）桌面版 / Host 插件；官方 Antigravity CLI（本文实机验证基于 `agy 1.6.1`）。
-> 本文是当前版本的权威说明，覆盖架构、模型发现、提示词投递、配置、排障、测试与版本演进。早期 SSH 阶段的设计稿见 [architecture.md](architecture.md)、[configuration.md](configuration.md)、[decisions.md](decisions.md)，与本文冲突处以本文和 [CHANGELOG.md](../CHANGELOG.md) 为准。
+> 本文是当前版本的权威说明与**代码索引**（精确到源码文件与行号），覆盖架构、模块符号索引、集成接口、环境变量、模型发现、提示词投递、配置、排障与测试。独立更新日志维护于 [CHANGELOG.md](../CHANGELOG.md)；早期 SSH 阶段设计稿见 [architecture.md](architecture.md)、[configuration.md](configuration.md)、[decisions.md](decisions.md)，冲突处以本文和 `CHANGELOG.md` 为准。
 
 ## 1. 项目是什么
 
@@ -30,25 +30,208 @@
 | 额度 | 本机直接调用 `agy -p "/usage" --output-format json`；设置页、输入框徽章共享缓存；支持点击强刷 |
 | 可观测性 | `diag.jsonl`、`models-cache.json`、`sessions.json`、`antigravity_doctor` 工具、设置页模型来源与档位展示 |
 
-## 3. 目录与模块职责
+## 3. 目录结构与代码索引
+
+> 索引基线：**v5.9.0**（commit `e4a54b6`，2026-12-20）。修改核心结构、新增文件或增删关键接口后请同步更新本节行号与说明；版本变更统一记录到独立文件 [CHANGELOG.md](../CHANGELOG.md)。
+
+### 3.1 仓库布局与运行入口
 
 ```text
 dsh-antigravity-acp/
-├─ package.json                   仓库入口包，npm test 转发到子包
-├─ antigravity-acp/               实际插件包（DSH link: 指向此目录）
-│  ├─ index.js                    适配器主体：Runtime、Link、会话、提示词、流式转换、工具桥、Doctor 接入
-│  ├─ models-catalog.js           动态模型/思考档位解析、探测、磁盘缓存、ModelCatalog 状态机
-│  ├─ deployment.js               本机配置读取、路线归一化、模型静态种子/动态开关、工具配置
-│  ├─ doctor/                     L1–L4 诊断、代理发现、Clash 节点切换、登录检查、环境探测
-│  ├─ quota.js                    本地 CLI 或 HTTP 桥额度采集、缓存、HTTP API、gemini_quota 工具
-│  ├─ tools-policy.js             工具白名单、描述/Schema 清洗、原生工具进度、快照去重
-│  ├─ client.js                   浏览器端设置页、模型来源/档位展示、刷新按钮、输入框额度徽章
-│  ├─ test/                       mock ACP、19 组离线自动化测试与真实主机脚本
-│  └─ README.md                   包内开发说明（历史细节较多）
-├─ docs/project-guide.md          本文：v5.9.0 项目文档
-├─ docs/architecture.md 等        早期 SSH 阶段设计记录
-└─ CHANGELOG.md                   按版本累计的完整修改记录
+├─ package.json                   仓库入口包（github: 安装入口；npm test 转发到子包）
+├─ antigravity-acp.local.example.json  本机私有配置示例（运行态读 ~/.dsh/antigravity-acp.local.json）
+├─ CHANGELOG.md                   独立更新日志（接手后所有变更统一记录于此）
+├─ README.md / README.en.md       中英文对外说明与安装指南
+├─ antigravity-acp/               实际插件子包（本机开发与打包真源；约 7,800 行源码）
+│  ├─ package.json                子包清单与 21 组离线测试 / 实机测试脚本（发版须与根包同步）
+│  ├─ cordis.patch.yml            Cordis 插件注册声明（id: antigravity-acp）
+│  ├─ index.js          (~3643L)  适配器主干：SessionStore、Link、Conversation、Runtime、MCP 桥、apply()
+│  ├─ models-catalog.js  (~811L)  动态模型与思考档位探测、解析、缓存与 ModelCatalog 状态机
+│  ├─ tools-policy.js    (~667L)  白名单匹配、描述/Schema 清洗、原生进度、dsh-bridge.md 模板、快照去重
+│  ├─ deployment.js      (~272L)  本地配置读写、多路线/窗口上限/Doctor/Tools 归一化
+│  ├─ quota.js           (~564L)  本机 ACP 带内 `/usage`（零弹窗）/ CLI 兜底 / SSH 桥额度采集、缓存、HTTP API 与 gemini_quota 工具
+│  ├─ client.js         (~1295L)  Web 设置页（订阅/模型/Doctor/Clash）与输入框额度徽章
+│  ├─ doctor/
+│  │  ├─ index.js        (~858L)  Doctor L1–L4 诊断、出错自愈、HTTP API 与 antigravity_doctor 工具
+│  │  ├─ clash.js        (~712L)  Clash/Mihomo controller 发现、测速、节点优先级故障转移
+│  │  ├─ env.js          (~560L)  本机代理发现、agy 定位、Unicode 路径启动与 dsh-bridge 目录维护
+│  │  └─ auth.js         (~106L)  agy 登录态探测与报错分类
+│  ├─ locale/{zh,en}.json         插件中英文元信息
+│  ├─ icon.svg                    插件图标
+│  └─ test/                       mock ACP、21 组离线单测与 2 组真实主机脚本
+└─ docs/
+   ├─ project-guide.md            本文：v5.9.0 权威文档 + 代码索引
+   ├─ publishing.md               公开发布边界与双 package.json 维护说明
+   ├─ setup.md / setup.en.md      部署与配置指南
+   └─ architecture.md / configuration.md / decisions.md / history/  早期 SSH 阶段设计记录
 ```
+
+- **双 `package.json` 约定**：外部 `github:angusggsimid/dsh-antigravity-acp` 读根 [package.json](../package.json)，子包清单在 [antigravity-acp/package.json](../antigravity-acp/package.json)；升级版本号、增减源文件或调整 `exports`/`dsh` 字段时须两处同步。
+- **零外部依赖**：纯 Node ESM，运行期依赖由 Cordis 通过 `export const inject = ['llm', 'credentials', 'connection', 'tools']`（[index.js:50](../antigravity-acp/index.js#L50)）注入。
+
+### 3.2 高频改造任务导航（改什么去哪找）
+
+| 改动目标 | 优先入口（文件与位置） | 对应回归测试 |
+| --- | --- | --- |
+| 对话流式输出、续写、空轮重试、取消/看门狗 | [index.js](../antigravity-acp/index.js) `Conversation`（:717）、`Runtime.#streamLocked`（:3185） | `adapter.test.mjs`、`turn-fence.test.mjs`、`recovery.test.mjs` |
+| 上下文窗口上限、多步用量差分上报、429 软错误与压缩保护 | [index.js](../antigravity-acp/index.js) `toDshUsageChunk`（:1713）、`resolveContextWindow`（:1772）、`detectSoftErrorText`（:1797） | `usage-and-compaction.test.mjs`、`context-window.test.mjs` |
+| ACP 会话创建/恢复/空闲回收/容量上限/丢失自愈 | [index.js](../antigravity-acp/index.js) `SessionStore`（:290）、`Runtime.ensureSession`（:2825）、`#sweep/#reclaim/#evictIdle`（:2646–2675） | `capacity.test.mjs`、`model-switch.test.mjs`、`session-lost*.test.mjs` |
+| 主系统提示词投递、160KB/120KB 预算裁剪、历史回放 | [index.js](../antigravity-acp/index.js) `extractSessionSystemPrompt`（:365）、`fitInbandSystemPrompt`（:1387）、`renderTranscript`（:1488） | `system-prompt.test.mjs`、`prompt-shape.test.mjs` |
+| 动态模型/思考档位发现、缓存、冷启动竞态、`configure()` | [models-catalog.js](../antigravity-acp/models-catalog.js) `ModelCatalog`（:550）、[index.js](../antigravity-acp/index.js) `Runtime.refreshModels`（:1880）、`Runtime.configure`（:3030） | `dynamic-models.test.mjs`、`context-window.test.mjs` |
+| MCP 工具桥、SSE 响应、`tools/list_changed` 热更新 | [index.js](../antigravity-acp/index.js) `Runtime.#http`（:2676）、`#sseResult`（:2762）、`Runtime.toolDelta`（:2989） | `features.test.mjs`、`native-progress-and-hot-reload.test.mjs` |
+| 原生工具白名单、描述/Schema 清洗、`dsh-bridge.md`、快照去重 | [tools-policy.js](../antigravity-acp/tools-policy.js) 全文件 | `tool-injection.test.mjs`、`native-progress-and-hot-reload.test.mjs` |
+| 图片/PDF/音视频/Office 附件提示与分流 | [tools-policy.js](../antigravity-acp/tools-policy.js) `formatAttachmentHint`（:481）、[index.js](../antigravity-acp/index.js) `blocksFromContent`（:1397） | `file-attachment.test.mjs` |
+| 本机原生启动、自动代理发现、`agy` 定位、Unicode 路径 | [doctor/env.js](../antigravity-acp/doctor/env.js) `discoverActiveProxy`（:207）、`resolveAgyBinary`（:306）、`buildLocalAgySpawnSpec`（:489） | `doctor.test.mjs` |
+| L1–L4 自动诊断、Clash 测速与节点故障转移、自愈触发 | [doctor/index.js](../antigravity-acp/doctor/index.js) `Doctor`（:87）、[doctor/clash.js](../antigravity-acp/doctor/clash.js) `failoverClashNode`（:631）、[doctor/auth.js](../antigravity-acp/doctor/auth.js) | `doctor.test.mjs` |
+| 远端 SSH 反向隧道、端口轮换、孤儿隧道清理、旧二进制重启 | [index.js](../antigravity-acp/index.js) `Link`（:458）、`Runtime.#spawnTunnel/#verifyTunnel/#rotateRemotePort`（:2398–2580）、`#restartFront`（:2210） | `front-stale.test.mjs`、`recovery.test.mjs` |
+| 本地/远端订阅额度采集与缓存、`gemini_quota` 工具 | [quota.js](../antigravity-acp/quota.js) `collectLocalRoute`（:259）、`parseAcpUsageMarkdown`（:173）、`applyQuota`（:484）；[index.js](../antigravity-acp/index.js) `Runtime.queryLocalUsage`（:1957） | `quota-acp.test.mjs`、`doctor.test.mjs`、`client-badge.test.mjs` |
+| 设置页（订阅/模型/Clash/医生）与输入框额度角标 UI | [client.js](../antigravity-acp/client.js) `DoctorSection`（:331）、`Panel`（:768）、`Badge`（:1139） | `client-badge.test.mjs` |
+| 新增配置项 / 路线结构 / 本地配置文件读写 | [deployment.js](../antigravity-acp/deployment.js) `routes`（:159）、`normalizeDoctorConfig`（:191）、`normalizeToolsConfig`（:214） | `dynamic-models.test.mjs`、`doctor.test.mjs` |
+
+### 3.3 核心源码文件与符号索引
+
+#### 1) [antigravity-acp/index.js](../antigravity-acp/index.js)（~3643 行，核心适配器）
+
+| 区块 / 符号 | 行号 | 说明 |
+| --- | --- | --- |
+| `export const inject` / 常量与策略配置 | `:50–261` | Cordis 注入声明；显式/默认窗口（`CONTEXT_WINDOW` :93）、超时、容量、重放预算（`REPLAY_BUDGET_BYTES` :235、`INBAND_SYSTEM_BUDGET_BYTES` :239）、错误正则 |
+| `log` / `diag` | `:272`, `:282` | 日志与 `~/.dsh/cache/antigravity-acp/diag.jsonl` 结构化诊断事件写入 |
+| `class SessionStore` | `:290–337` | `sessions.json` 持久化映射（`get` :302、`set` :304、`delete` :309、`save` :321） |
+| 提示词与工具名辅助函数 | `:339–456` | `extractSessionSystemPrompt`（:365）、`normalizeToolName`（:405）、`exposedName`（:431）、`resolveToolName`（:443） |
+| `class Link` | `:458–715` | `agy acp` 前台子进程（本机/SSH）与 stdio JSON-RPC 收发（`start` :481、`#start` :496、`#onNotification` :642、`#onRequest` :653、`request` :688、`stop` :708） |
+| `class Conversation` | `:717–1290` | 单条 DSH 会话（`会话ID:用途`）状态机：`takeStepUsage`（:879，逐 step 用量差分）、`onUpdate`（:928，流式分块/`usage_update`/原生进度）、`onTool`（:1036）、`deliverResults`（:1095）、`beginTurn`（:1173）、`startWatchdog`（:1222）、`close`（:1279） |
+| 提示词裁剪、用量归一化、窗口与软错误防护 | `:1292–1812` | `toolFingerprint`（:1298）、`fitInbandSystemPrompt`（:1387）、`blocksFromContent`（:1397）、`renderTranscript`（:1488）、`sanitizeToolText`（:1573）、`mcpContentOf`（:1596）、`mapFailure`（:1622）、`normalizeRawUsage`（:1664）、`toDshUsageChunk`（:1713）、`resolveContextWindow`（:1772）、`detectSoftErrorText`（:1797） |
+| `class Runtime` — 生命周期、模型刷新与带内额度探测 | `:1814–2284` | 多路线运行时：`refreshModels`（:1880）、`queryLocalUsage`（:1957，复用隔离 ACP Link 执行 `/usage` 并共享模型探测）、`statusSnapshot`（:2112）、`start`（:2134）、`#restartFront`（:2210） |
+| `class Runtime` — 隧道与容量回收 | `:2285–2675` | 远端隔离目录准备（`#prepareRemoteHome` :2285）、MCP 监听（`#listen` :2327）、SSH 反向隧道与健康校验（`ensureReachable` :2365，所有 `ssh` 子进程启用 `windowsHide: true`）、空闲回收（`#sweep` :2646） |
+| `class Runtime` — MCP 服务与会话编排 | `:2676–3184` | `#http`（:2676）、`#sseResult`（:2762，内联 `notifications/tools/list_changed`）、`conversationFor`（:2793）、`ensureSession`（:2825）、`toolDelta`（:2989）、`configure`（:3030，模型与 `thought_level` 下发）、`stream`（:3127） |
+| `Runtime.#streamLocked` | `:3185–3559` | 单轮执行主循环：带内系统提示组装、`session/prompt`、逐 step `takeStepUsage()`、软错误拦截、工具挂起返回、续写与空轮重试 |
+| `createAdapter` / `export function apply` | `:3561`, `:3623` | 构造 DSH LLM Adapter（`listModels`、`resolveModel` 调用 `resolveContextWindow`、`prepareCall`），并在 `apply(ctx)` 挂载 Quota、Doctor 与各路线 Runtime |
+
+#### 2) [antigravity-acp/models-catalog.js](../antigravity-acp/models-catalog.js)（~811 行，动态模型目录）
+
+| 导出符号 | 行号 | 说明 |
+| --- | --- | --- |
+| `modelsCachePath` / `formatEffortLabel` / `sortEfforts` | `:25`, `:30`, `:45` | 缓存路径（支持 `DSH_AGY_MODELS_CACHE_FILE`）与思考档位排序/中文友好标签格式化 |
+| `normalizeModelEntry` / `flattenConfigOptionChoices` | `:69`, `:99` | 模型条目规范化与 ACP `configOptions` 树形候选项展平 |
+| `parseAcpConfigOptions` / `parseAvailableModels` / `parseAcpSessionCatalog` | `:125`, `:191`, `:335` | 解析 ACP `configOptions`、`models.availableModels` 及会话响应中的完整目录与默认档位 |
+| `parseAgyModelsCliOutput` | `:314` | 解析 `agy models` TSV 输出并按最长前缀归并基础模型与思考档位 |
+| `probeModelsOnSession` / `discoverModelsViaAcp` / `discoverModelsViaCli` | `:399`, `:452`, `:466` | 复用既有探测会话（`probeModelsOnSession`，供 `/usage` 强刷共享）或独立轻量探测会话 + 本机 CLI 兜底 |
+| `class ModelCatalog` | `:550–811` | 磁盘读写（`#loadFromDisk` :577、`#saveToDisk` :600）、查询（`list` :631、`get` :643、`isStale` :624）、被动吸收（`ingestAcpSession` :691、`ingestConfigOptions` :722、`ingestBridgeModels` :786）、摘要输出（`summary` :799） |
+
+#### 3) [antigravity-acp/tools-policy.js](../antigravity-acp/tools-policy.js)（~667 行，工具策略与上下文去重）
+
+| 导出符号 | 行号 | 说明 |
+| --- | --- | --- |
+| `DEFAULT_ALLOWED_BUILTIN_TOOLS` / `DEFAULT_TOOL_DESC_MAX` / `MANAGED_AGENT_MARKER` | `:9`, `:15`, `:17` | 默认原生白名单（`generate_image`、`search_web`、`read_file`）、描述上限 8000、托管标记 `v2` |
+| `resolveAllowedBuiltins` / `normalizeBuiltinToolName` / `matchAllowedBuiltinTool` / `isAllowedBuiltinTool` | `:52`, `:76`, `:92`, `:113` | 精确工具名匹配与白名单解析（本地配置 + `DSH_AGY_ALLOWED_BUILTINS`） |
+| `classifyToolUpdate` / `nativeToolPhase` / `formatNativeToolProgress` | `:122`, `:151`, `:186` | `agy 1.6.x` 工具更新事件分类与思考区中文进度文案 |
+| `truncateToolDescription` / `sanitizeSchema` / `formatToolSummary` | `:224`, `:262`, `:333` | 工具描述裁剪、JSON Schema 清洗（支持 `const`/可空 `anyOf`/`oneOf`）与 `<harness_tool_update>` 摘要 |
+| `buildBridgeInstructionBody` / `buildBridgeAgentMarkdown` / `isManagedBridgeAgentFile` | `:374`, `:395`, `:424` | 生成与校验托管版 `dsh-bridge.md` |
+| `buildSystemPreamble` / `buildToolRules` / `formatAttachmentHint` / `buildCompactToolInventory` | `:437`, `:442`, `:481`, `:503` | 系统规则、按文件类型分流的附件提示词与 `<harness_tools>` 清单 |
+| `classifySnapshotMessage` / `dedupeDeltaContextMessages` / `compactTranscriptMessages` | `:519`, `:550`, `:610` | `<system-reminder>` 同轮去重、跨轮快照哈希去重与冷回放历史折叠 |
+
+#### 4) [antigravity-acp/deployment.js](../antigravity-acp/deployment.js)（~272 行，本机配置与路线）
+
+| 导出符号 | 行号 | 说明 |
+| --- | --- | --- |
+| `localFilePath` / `readLocalConfig` / `writeLocalConfig` | `:14`, `:18`, `:27` | `~/.dsh/antigravity-acp.local.json`（或 `DSH_AGY_LOCAL_FILE`）原子读写 |
+| `normalizeConfiguredModels` / `routes` | `:68`, `:159` | 路线归一化、显式 `contextWindow`/`contextWindows` 解析、离线模型种子解析、多路线去重命名 |
+| `normalizeDoctorConfig` / `doctorConfig` / `saveDoctorConfig` | `:191`, `:209`, `:236` | Doctor 与 Clash 优先级/屏蔽节点配置读取与持久化 |
+| `normalizeToolsConfig` / `toolsConfig` | `:214`, `:231` | `tools` 配置项（白名单、描述上限、原生进度、快照去重） |
+| `deployment` / `requireSsh` | `:257`, `:267` | 全局 `clientName`/`screenshotDir` 与 SSH 路线校验 |
+
+#### 5) [antigravity-acp/quota.js](../antigravity-acp/quota.js)（~564 行，订阅额度）
+
+| 导出符号 | 行号 | 说明 |
+| --- | --- | --- |
+| `groupsOf` / `publicStatus` | `:46`, `:81` | 额度分组解析（Gemini / Claude·GPT 5h 与周窗口）与对外 JSON 组装 |
+| `parseLocalUsageOutput` / `parseAcpResetTime` / `parseAcpUsageMarkdown` | `:97`, `:137`, `:173` | 解析隔离 ACP `/usage` Markdown（按本地时区安全转换 `CST` 等缩写）及旧版 CLI JSON 兜底 |
+| `collectLocalRoute` / `invalidateQuotaCache` / `applyQuota` | `:259`, `:398`, `:484` | 优先走 `runtime.queryLocalUsage`（零 MCP 启动/零黑框）+ 30 分钟登录态缓存、注册 `/api/agy-subscription/status`（:490）与 `gemini_quota` 工具（:520） |
+
+#### 6) `antigravity-acp/doctor/`（~2236 行，诊断、代理、Clash 与登录）
+
+| 文件与符号 | 行号 | 说明 |
+| --- | --- | --- |
+| [doctor/index.js](../antigravity-acp/doctor/index.js) `classifyRepairableError` | `:37` | 将对话错误归类为可自愈 / 认证 / 不可恢复 |
+| [doctor/index.js](../antigravity-acp/doctor/index.js) `class Doctor` | `:87–713` | L1–L4 `diagnose`（:310）、出错回调 `onTurnFailure`（:277）、状态快照 `getStatus`（:144）、`testClashNodes`（:224）、`selectClashNodeManually`（:248）、`refreshModels`（:667） |
+| [doctor/index.js](../antigravity-acp/doctor/index.js) `applyDoctor` | `:727` | 注册 7 个 `/api/agy-doctor/*` HTTP 接口（:736–765）与 `antigravity_doctor` 工具（:794） |
+| [doctor/clash.js](../antigravity-acp/doctor/clash.js) `discoverController` / `getClashState` | `:165`, `:260` | 自动发现 Clash Verge / Mihomo Party / Nyanpasu / FlClash 命名管道、Unix Socket 与 YAML 配置 |
+| [doctor/clash.js](../antigravity-acp/doctor/clash.js) `testClashNode` / `selectClashNode` / `closeGoogleConnections` | `:363`, `:386`, `:402` | Google 双端点测速、切换节点与清理旧 Google 连接 |
+| [doctor/clash.js](../antigravity-acp/doctor/clash.js) `probeGoogleViaProxy` / `probeGoogleDirect` / `buildFailoverOrder` / `failoverClashNode` | `:542`, `:562`, `:589`, `:631` | 代理/直连双端点探测、优先级排序（排除 `disabledNodes`）与自动故障转移 |
+| [doctor/env.js](../antigravity-acp/doctor/env.js) `discoverActiveProxy` / `readSystemProxy` / `probeCommonProxyPort` | `:207`, `:121`, `:189` | Clash `mixed-port` → 插件配置 → 环境变量 → 系统代理 → TUN → 常见端口逐级发现 |
+| [doctor/env.js](../antigravity-acp/doctor/env.js) `resolveAgyBinary` / `ensureLocalBridgeAgent` / `buildLocalAgySpawnSpec` | `:306`, `:423`, `:489` | Unicode 安全定位 `agy.exe`、自动维护隔离目录 `dsh-bridge.md` 与空 `mcp_config.json`、构造无 Shell 启动参数 |
+| [doctor/auth.js](../antigravity-acp/doctor/auth.js) `classifyAuthOutput` / `checkAgyAuth` | `:28`, `:84` | 只读检查 `agy login --status`（仅提示，不弹浏览器） |
+
+#### 7) [antigravity-acp/client.js](../antigravity-acp/client.js)（~1295 行，浏览器端 UI）
+
+| 区块 / 组件 | 行号 | 说明 |
+| --- | --- | --- |
+| 共享订阅 Store（`refresh` / `useSubscription`） | `:11–132` | `localStorage` 快照缓存（`dsh.agy.subscription.snapshot.v2`）、单飞去重、1 分钟新鲜期与 5 分钟轮询 |
+| `doctorPost` 与格式化/UI 原语 | `:133–329` | Doctor API 调用、`Meter`（:268）、`WindowCard`（:283）、节点排序合并 `mergeOrderedNodes`（:205） |
+| `DoctorSection` | `:331–766` | 代理/Clash 控制面板、节点拖拽排序与屏蔽开关、L1–L4 一键检查与修复按钮 |
+| `Panel` | `:768–1035` | 设置页「Antigravity 订阅」：多路线额度卡片、动态模型来源/档位展示与「刷新模型」按钮、内嵌 `DoctorSection` |
+| `Badge` | `:1036–1259` | 聊天输入框右侧额度角标，按当前模型族动态切换窗口，支持单击强刷与旋转/成功/错误状态反馈 |
+| 插件出口 `apply(ctx)` | `:1261–1293` | 注册 `settings.section`（:1265）与 `conversation.input.right`（:1276）两个前端槽位 |
+
+### 3.4 DSH 集成点索引
+
+| 类型 | 名称 / 路径 | 注册位置 | 作用 |
+| --- | --- | --- | --- |
+| **HTTP API** | `POST /api/agy-subscription/status` | [quota.js:490](../antigravity-acp/quota.js#L490) | 查询/强刷多路线订阅额度（`force: true` 时单会话同步刷新额度与模型目录） |
+| **HTTP API** | `POST /api/agy-doctor/status` | [doctor/index.js:736](../antigravity-acp/doctor/index.js#L736) | 获取代理、Clash、模型目录与最近诊断摘要 |
+| **HTTP API** | `POST /api/agy-doctor/check` | [doctor/index.js:740](../antigravity-acp/doctor/index.js#L740) | 执行只读 L1–L4 诊断 |
+| **HTTP API** | `POST /api/agy-doctor/repair` | [doctor/index.js:744](../antigravity-acp/doctor/index.js#L744) | 执行自动修复（含撤离屏蔽节点、Clash 故障转移、重启 ACP） |
+| **HTTP API** | `POST /api/agy-doctor/config` | [doctor/index.js:748](../antigravity-acp/doctor/index.js#L748) | 保存 Doctor / Clash 优先级与屏蔽列表配置 |
+| **HTTP API** | `POST /api/agy-doctor/clash/select` | [doctor/index.js:755](../antigravity-acp/doctor/index.js#L755) | 手动切换 Clash 节点并清理旧连接 |
+| **HTTP API** | `POST /api/agy-doctor/clash/test` | [doctor/index.js:759](../antigravity-acp/doctor/index.js#L759) | 批量测试候选 Clash 节点对 Google 端点延迟 |
+| **HTTP API** | `POST /api/agy-doctor/models/refresh` | [doctor/index.js:763](../antigravity-acp/doctor/index.js#L763) | 强制探测所有路线的最新模型与思考档位 |
+| **MCP 桥接** | `POST http://127.0.0.1:<port>/mcp/<tenant>` | [index.js:2556](../antigravity-acp/index.js#L2556) | 承接 `agy` 发来的 `tools/list` / `tools/call` 并经 SSE 回传结果与 `list_changed` |
+| **DSH 工具** | `gemini_quota` | [quota.js:520](../antigravity-acp/quota.js#L520) | 供模型查询当前 5h 与周订阅剩余额度 |
+| **DSH 工具** | `antigravity_doctor` | [doctor/index.js:794](../antigravity-acp/doctor/index.js#L794) | 支持 `status`/`check`/`repair`/`test_clash`/`select_node`/`set_priority`/`refresh_models` |
+| **前端槽位** | `settings.section` (`id: agy-subscription`) | [client.js:1265](../antigravity-acp/client.js#L1265) | 设置侧栏「Antigravity 订阅」面板 |
+| **前端槽位** | `conversation.input.right` (`id: agy-subscription-quota`) | [client.js:1276](../antigravity-acp/client.js#L1276) | 输入框右侧可点击强刷的额度角标 |
+| **Cordis 事件** | `ctx.emit('llm/models-updated', provider)` | [index.js:1868](../antigravity-acp/index.js#L1868) | 动态模型目录变更后通知 DSH 刷新模型选择器 |
+
+### 3.5 环境变量索引（`DSH_AGY_*`）
+
+| 分类 | 环境变量与源码定位 |
+| --- | --- |
+| **模型与探测** | `DSH_AGY_DYNAMIC_MODELS`（[index.js:106](../antigravity-acp/index.js#L106)）、`DSH_AGY_MODELS_TTL_MS`（:108）、`DSH_AGY_MODELS_TIMEOUT_MS`（:110）、`DSH_AGY_MODELS_CACHE_FILE`（[models-catalog.js:26](../antigravity-acp/models-catalog.js#L26)）、`DSH_AGY_MODEL_ID` / `DSH_AGY_MODEL_NAME`（[deployment.js:140–141](../antigravity-acp/deployment.js#L140-L141)）、`DSH_AGY_MOCK_CATALOG`（[index.js:112](../antigravity-acp/index.js#L112)）、`DSH_AGY_WARMUP`（:104） |
+| **提示词与上下文** | `DSH_AGY_REPLAY_BYTES`（[index.js:235](../antigravity-acp/index.js#L235)）、`DSH_AGY_REPLAY_FOREIGN_TURNS`（:1554）、`DSH_AGY_META_SYSTEM_PROMPT`（:102）、`DSH_AGY_CONTEXT_WINDOW`（:92，显式上限不被 `usage_update.size` 抬高）、`DSH_AGY_CONTINUATIONS`（:95） |
+| **工具与去重** | `DSH_AGY_ALLOWED_BUILTINS`（[tools-policy.js:53](../antigravity-acp/tools-policy.js#L53)）、`DSH_AGY_TOOL_DESC_MAX`（[index.js:75](../antigravity-acp/index.js#L75)）、`DSH_AGY_NATIVE_PROGRESS`（:77）、`DSH_AGY_DEDUPE_CONTEXT`（:79）、`DSH_AGY_RELAY_AFTER_MS`（:118） |
+| **会话与超时** | `DSH_AGY_SESSION_STORE`（[index.js:223](../antigravity-acp/index.js#L223)）、`DSH_AGY_SESSION_STORE_MAX`（:323）、`DSH_AGY_RESUME`（:163）、`DSH_AGY_SESSION_REPAIRS`（:171）、`DSH_AGY_MAX_SESSIONS`（:154）、`DSH_AGY_MAX_SESSIONS_HARD`（:156）、`DSH_AGY_IDLE_MS`（:137）、`DSH_AGY_SWEEP_MS`（:147）、`DSH_AGY_PROMPT_TIMEOUT_MS`（:126）、`DSH_AGY_IDLE_TIMEOUT_MS`（:133）、`DSH_AGY_WORK_IDLE_TIMEOUT_MS`（:134）、`DSH_AGY_WATCHDOG_TICK_MS`（:135）、`DSH_AGY_QUIET_MS` / `DSH_AGY_QUIET_MAX_MS`（:144–145） |
+| **启动、代理与 SSH** | `DSH_AGY_LOCAL_FILE`（[deployment.js:15](../antigravity-acp/deployment.js#L15)）、`DSH_AGY_MODE`（:139）、`DSH_AGY_BINARY`（:149）、`DSH_AGY_LOCAL_HOME`（[doctor/env.js:410](../antigravity-acp/doctor/env.js#L410)）、`DSH_AGY_HOME`（[deployment.js:152](../antigravity-acp/deployment.js#L152)）、`DSH_AGY_CWD`（[index.js:222](../antigravity-acp/index.js#L222)）、`DSH_AGY_ACP_COMMAND`（:257）、`DSH_AGY_PROXY`（[doctor/env.js:246](../antigravity-acp/doctor/env.js#L246)）、`DSH_AGY_SSH_HOST` / `DSH_AGY_SSH_KEY`（[deployment.js:146–147](../antigravity-acp/deployment.js#L146-L147)）、`DSH_AGY_MCP_PORT`（:117）、`DSH_AGY_NO_TUNNEL`（[index.js:259](../antigravity-acp/index.js#L259)）、`DSH_AGY_TUNNEL_PORTS` / `DSH_AGY_TUNNEL_SPAWNS`（:198, :205） |
+| **Doctor、Clash 与额度** | `DSH_AGY_DOCTOR`（[doctor/index.js:278](../antigravity-acp/doctor/index.js#L278)）、`DSH_AGY_CLASH_API` / `DSH_AGY_CLASH_SECRET`（[doctor/clash.js:166–167](../antigravity-acp/doctor/clash.js#L166-L167)）、`DSH_AGY_QUOTA_URL` / `DSH_AGY_QUOTA_CREDENTIAL`（[deployment.js:153–154](../antigravity-acp/deployment.js#L153-L154)）、`DSH_AGY_CLIENT_NAME` / `DSH_AGY_SCREENSHOT_DIR`（:263–264） |
+
+### 3.6 测试文件索引（`antigravity-acp/test/`）
+
+| 测试文件 | 行数 | 覆盖主题 |
+| --- | ---: | --- |
+| [mock-agy-acp.mjs](../antigravity-acp/test/mock-agy-acp.mjs) | 517 | 离线 stdio Mock ACP 服务器（支持延迟、故障注入、`MOCK_PROMPT_CAPTURE`、多步 `turnUsage` 与软错误模拟） |
+| [flaky-acp.sh](../antigravity-acp/test/flaky-acp.sh) | 13 | 前 N 次启动失败的故障包装脚本（供 `recovery.test.mjs` 使用） |
+| [adapter.test.mjs](../antigravity-acp/test/adapter.test.mjs) | 303 | 适配器端到端主流程、并发、工具调用与错误边界 |
+| [capacity.test.mjs](../antigravity-acp/test/capacity.test.mjs) | 186 | 会话软/硬上限、空闲回收、跨会话隔离与拒绝文案 |
+| [recovery.test.mjs](../antigravity-acp/test/recovery.test.mjs) | 195 | 启动失败不锁死 provider、单会话崩溃隔离恢复 |
+| [model-switch.test.mjs](../antigravity-acp/test/model-switch.test.mjs) | 167 | 切换模型/思考档位、空闲恢复与外部插话重放 |
+| [turn-fence.test.mjs](../antigravity-acp/test/turn-fence.test.mjs) | 159 | 轮次围栏：防止上一轮延迟尾部 chunk 串入下一轮 |
+| [features.test.mjs](../antigravity-acp/test/features.test.mjs) | 128 | 带内工具增量、`dsh_call_tool` 逃生舱、长输出续写 |
+| [file-attachment.test.mjs](../antigravity-acp/test/file-attachment.test.mjs) | 130 | 图片 base64、文件绝对路径、冷回放保留与全模态分流 |
+| [context-window.test.mjs](../antigravity-acp/test/context-window.test.mjs) | 70 | `usage_update` 动态上下文窗口采纳与单轮 token usage |
+| [front-stale.test.mjs](../antigravity-acp/test/front-stale.test.mjs) | 83 | `agy` 自更新后旧二进制 `.old` 报错触发前台自动替换 |
+| [session-lost-wording.test.mjs](../antigravity-acp/test/session-lost-wording.test.mjs) | 80 | 多版本 `agy` 会话丢失报错文案（`-32002` / `trajectory not found`）识别 |
+| [session-lost.test.mjs](../antigravity-acp/test/session-lost.test.mjs) | 153 | worker 丢失或前台重启后自动清理死会话并重建重放 |
+| [session-lost-budget.test.mjs](../antigravity-acp/test/session-lost-budget.test.mjs) | 133 | 连续重试均丢会话时的预算上限与终止保护 |
+| [prompt-shape.test.mjs](../antigravity-acp/test/prompt-shape.test.mjs) | 161 | 多条 user 块与注入消息转发形状回归 |
+| [doctor.test.mjs](../antigravity-acp/test/doctor.test.mjs) | 513 | L1–L4 诊断、Clash 优先级故障转移、屏蔽节点撤离、代理发现与配置持久化 |
+| [tool-injection.test.mjs](../antigravity-acp/test/tool-injection.test.mjs) | 340 | 8000 字工具描述、Schema 清洗、权限精确匹配、去重复注入与 `dsh-bridge.md` 同步 |
+| [native-progress-and-hot-reload.test.mjs](../antigravity-acp/test/native-progress-and-hot-reload.test.mjs) | 376 | 原生工具进度推送、`<system-reminder>` 同轮/跨轮/冷回放去重、MCP `list_changed` 热更新 |
+| [client-badge.test.mjs](../antigravity-acp/test/client-badge.test.mjs) | 436 | `client.js` 输入框额度角标点击强刷、状态机与单飞去重 |
+| [dynamic-models.test.mjs](../antigravity-acp/test/dynamic-models.test.mjs) | 358 | ACP/CLI 模型发现、最长前缀分组、缓存、事件通知、`configure()` 冷启动竞态与静态锁定 |
+| [system-prompt.test.mjs](../antigravity-acp/test/system-prompt.test.mjs) | 224 | 主系统提示词带内 120KB/160KB 预算拟合、旧坏 `_meta` 会话拦截与一次性 `options.system` |
+| [usage-and-compaction.test.mjs](../antigravity-acp/test/usage-and-compaction.test.mjs) | 239 | 显式 512K 窗口上限锁定、多步工具循环逐 step 差分 usage、1.8M 兜底限幅与 429 软错误压缩保护（16 项断言） |
+| [quota-acp.test.mjs](../antigravity-acp/test/quota-acp.test.mjs) | 264 | 隔离 ACP `/usage` 零黑框强刷、本地时区 `CST` 重置时间解析、登录态缓存、会话隔离与全仓 `windowsHide` 静态审计（9 项断言） |
+| [real-host.mjs](../antigravity-acp/test/real-host.mjs)（实机） | 120 | 真实 `agy` 双并发会话 + MCP 工具往返验收（`npm run test:real`） |
+| [real-soak.mjs](../antigravity-acp/test/real-soak.mjs)（实机） | 845 | 长时并发、看护周期、worker/front 强杀与空闲恢复压测（`npm run test:real:soak`） |
 
 ## 4. 架构与数据流
 
@@ -84,10 +267,10 @@ agy worker
 
 ### 4.3 额度链路
 
-- **本机路线**：`quota.js` 直接执行官方 CLI `agy -p "/usage" --output-format json`，解析 Gemini / Claude·GPT 分组与 5h / 周窗口；不再必须部署 HTTP 桥。
+- **本机路线**：`quota.js` 优先复用已隔离（`--gemini-dir` + `--include-default-customizations=false`）的 `runtime.link` 在带内执行 `/usage` 斜杠命令（~250ms、零用户 MCP 启动、零 Windows 闪黑框，并共享登录态缓存）；仅在 ACP 不可用时回退至 `agy --no-server -p "/usage" --output-format json`。
 - **SSH 路线**：仍可使用已配置的 `quotaUrl` / `quotaCredential` HTTP 桥。
 - 设置页与输入框徽章读取同一缓存；超过 1 分钟在后台刷新，点击徽章/设置刷新可强制拉取。
-- 强刷额度时会并发触发对应 Runtime 的 `refreshModels({ force: true })`，让额度分组与最新模型列表同步。
+- 强刷额度时在同一次轻量 ACP 探测会话中同步完成 `/usage` 与 `probeModelsOnSession`，避免重复拉起双探测会话。
 
 ## 5. 动态模型与思考强度发现
 
@@ -240,7 +423,7 @@ v5.9.0 的自动化重点：
 
 ## 11. 历史修改记录
 
-完整条目、测试数量与细节见 [CHANGELOG.md](../CHANGELOG.md)。以下为按时间整理的主线：
+> **更新日志已独立维护**：所有详细版本记录与后续开发变更统一写入仓库根目录的 [CHANGELOG.md](../CHANGELOG.md)（含 `[Unreleased]` 区块与维护约定）。本节仅保留阶段演进主线速览：
 
 | 时间 / 版本 | 主要修改 |
 | --- | --- |

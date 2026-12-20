@@ -392,6 +392,59 @@ export function parseAcpSessionCatalog(sessionResponse) {
 }
 
 /**
+ * Probe exact upstream models & per-model thinking efforts on an already-opened ACP probe
+ * session. Caller owns `session/new` and `session/close`, allowing `/usage` and model refresh
+ * to share one ephemeral session instead of spinning up two.
+ */
+export async function probeModelsOnSession(link, sessionId, created, { probeEfforts = true, timeoutMs = 25_000 } = {}) {
+  if (!link || typeof link.request !== 'function' || !created) return null
+  const snapshot = parseAcpSessionCatalog(created)
+  if (!snapshot || snapshot.models.length === 0) return null
+  const models = snapshot.models.map((m) => ({ ...m, effortLabels: { ...m.effortLabels } }))
+
+  const parsedInit = parseAcpConfigOptions(created?.configOptions)
+  if (probeEfforts && sessionId && parsedInit.hasModelOption && models.length > 1) {
+    for (let i = 0; i < models.length; i += 1) {
+      const entry = models[i]
+      if (entry.id === parsedInit.currentModel) continue
+      try {
+        const res = await link.request(
+          'session/set_config_option',
+          { sessionId, configId: 'model', value: entry.id },
+          Math.min(timeoutMs, 10_000),
+        )
+        const parsed = parseAcpConfigOptions(res?.configOptions)
+        if (!parsed.hasConfigOptions) {
+          // Server does not return updated configOptions on switch (e.g. minimal mock); stop probing.
+          break
+        }
+        if (!parsed.hasThoughtLevel) {
+          models[i] = normalizeModelEntry({ ...entry, efforts: [], effortLabels: {}, defaultEffort: undefined })
+        } else {
+          models[i] = normalizeModelEntry({
+            ...entry,
+            efforts: sortEfforts(parsed.efforts ?? [], parsed.efforts ?? []),
+            effortLabels: { ...entry.effortLabels, ...parsed.effortLabels },
+            defaultEffort: parsed.currentEffort ?? entry.defaultEffort,
+          })
+        }
+      } catch {
+        // Keep availableModels-derived efforts for this entry if a single switch fails.
+      }
+    }
+  }
+
+  return {
+    models,
+    modes: snapshot.modes,
+    tier: snapshot.tier,
+    source: 'live-acp',
+    fetchedAt: Date.now(),
+    agentVersion: link.agentVersion ?? null,
+  }
+}
+
+/**
  * Discover exact upstream models & per-model thinking efforts directly over a live ACP Link.
  * Opens a lightweight probe session (`mcpServers: []`), probes `thought_level` for each model
  * via `session/set_config_option` (~5ms/model), and closes the probe session immediately.
@@ -401,50 +454,7 @@ export async function discoverModelsViaAcp(link, { cwd, probeEfforts = true, tim
   const created = await link.request('session/new', { cwd, mcpServers: [] }, timeoutMs)
   const sessionId = created?.sessionId
   try {
-    const snapshot = parseAcpSessionCatalog(created)
-    if (!snapshot || snapshot.models.length === 0) return null
-    const models = snapshot.models.map((m) => ({ ...m, effortLabels: { ...m.effortLabels } }))
-
-    const parsedInit = parseAcpConfigOptions(created?.configOptions)
-    if (probeEfforts && sessionId && parsedInit.hasModelOption && models.length > 1) {
-      for (let i = 0; i < models.length; i += 1) {
-        const entry = models[i]
-        if (entry.id === parsedInit.currentModel) continue
-        try {
-          const res = await link.request(
-            'session/set_config_option',
-            { sessionId, configId: 'model', value: entry.id },
-            Math.min(timeoutMs, 10_000),
-          )
-          const parsed = parseAcpConfigOptions(res?.configOptions)
-          if (!parsed.hasConfigOptions) {
-            // Server does not return updated configOptions on switch (e.g. minimal mock); stop probing.
-            break
-          }
-          if (!parsed.hasThoughtLevel) {
-            models[i] = normalizeModelEntry({ ...entry, efforts: [], effortLabels: {}, defaultEffort: undefined })
-          } else {
-            models[i] = normalizeModelEntry({
-              ...entry,
-              efforts: sortEfforts(parsed.efforts ?? [], parsed.efforts ?? []),
-              effortLabels: { ...entry.effortLabels, ...parsed.effortLabels },
-              defaultEffort: parsed.currentEffort ?? entry.defaultEffort,
-            })
-          }
-        } catch {
-          // Keep availableModels-derived efforts for this entry if a single switch fails.
-        }
-      }
-    }
-
-    return {
-      models,
-      modes: snapshot.modes,
-      tier: snapshot.tier,
-      source: 'live-acp',
-      fetchedAt: Date.now(),
-      agentVersion: link.agentVersion ?? null,
-    }
+    return await probeModelsOnSession(link, sessionId, created, { probeEfforts, timeoutMs })
   } finally {
     if (sessionId) {
       await link.request('session/close', { sessionId }, 5_000).catch(() => {})

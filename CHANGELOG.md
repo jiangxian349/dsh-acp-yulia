@@ -1,5 +1,44 @@
 # Changelog
 
+> 本文件是 `dsh-antigravity-acp` 的**独立更新日志**。架构说明与精确代码索引见 [docs/project-guide.md](docs/project-guide.md)。
+>
+> **接手开发维护约定**：
+> 1. 日常开发改动先追加到下方 `## [Unreleased]`，按 `新增 / 优化 / 修复 / 文档 / 维护` 分类并注明涉及文件与验证结果。
+> 2. 发版时将 `[Unreleased]` 切换为 `## x.y.z — YYYY-MM-DD`，同步更新根 [package.json](package.json) 与 [antigravity-acp/package.json](antigravity-acp/package.json) 的 `version`，并在需要时更新 [docs/project-guide.md](docs/project-guide.md) 的代码索引。
+
+## 版本总览
+
+| 版本 | 日期 | Git 标记 / 提交 | 核心摘要 |
+| --- | --- | --- | --- |
+| `[Unreleased]` | 2026-12-20 | 工作区 | 修复多步累计 usage 误报 1.8M 与误压缩、显式 512K 窗口被 1M 覆写、429 软错误污染压缩摘要；补齐代码索引与 20 组测试 |
+| `5.9.0` | 2026-12-20 | `e4a54b6` | 动态模型与思考强度发现；主系统提示词带内 160KB/120KB 安全预算与冷启动竞态修复 |
+| `5.8.1` | 2026-12-18 | `v5.8.1` (`2965f95`) | 输入框额度角标单击强刷与单飞状态反馈 |
+| `5.8.0` | 2026-12-18 | `v5.8.0` (`43dcf07`) | 原生工具进度可见、`<system-reminder>` 上下文快照去重、MCP `tools/list_changed` 热更新 |
+| `5.7.1` | 2026-12-18 | `v5.7.1` (`faecd5e`) | 附件按文件类型分流至反重力全模态 `read_file` / DSH 工具 |
+| `5.7.0` | 2026-12-18 | `v5.7.0` (`013daf4`) | 工具注入优化：取消 800 字截断、Schema 清洗、去重复提示、`tools-policy.js` 单一真源 |
+| `5.6.2` | 2026-12-18 | `v5.6.2` (`f8921ca`) | 按官方 `agy 1.6.0` CLI 校准各模型思考档位并移除失效模型 |
+| `5.6.1` | 2026-12-18 | `v5.6.1` (`55ac07b`) | Clash 处于 `disabledNodes` 时修复自动撤离至健康节点 |
+| `5.6.0` | 2026-12-18 | `v5.6.0` (`6d1d12c`) | 零配置本机原生直启、自动代理发现、本机 CLI 实时额度、L1–L4 医生与 Clash 故障转移 |
+| `5.5.14–5.5.18` | 2026-11-17 ～ 12-05 | `7ea843d` 等 | `agy` 自更新旧二进制自愈、孤儿隧道回收、1M 上下文/实时 usage、附件绝对路径、丢会话自愈 |
+| `5.1.0–5.5.13` | 2026-11-08 ～ 11-15 | `f41a425` 等 | 初始 SSH ACP 桥、多路线共享、隧道健康门禁、额度整合、公开包名 `dsh-antigravity-acp` |
+
+---
+
+## [Unreleased]
+
+### 修复
+- **多步工具循环逐 step 精确 `usage` 差分上报（`index.js`）**：实测 `agy 1.6.1` 在一个 `session/prompt` 内多步调用工具时，每步推送 `usage_update { used, size, _meta.antigravity.turnUsage }`（`turnUsage` 与最终 `result.usage` 均为本轮累计总账单），此前直接透传给 DSH 会导致 16 步累计的 ~1.8M 被 `dsh-token-meter` 当成单步上下文占用，界面爆红 `100% ~1.8M / 1M` 并误触发 `compaction/prune` 顺带打穿 ACP 会话缓存。现新增 `normalizeRawUsage()` / `toDshUsageChunk()` 与 `Conversation.takeStepUsage()`，按相邻 `turnUsage` 差分在每一步 `tools` 与 `done` 上报真实单步用量（同时满足 DSH `turn-usage.js` 严格恒等式：`totalTokens === input + cacheRead + cacheWrite + output` 且 `reasoningTokens <= outputTokens`）；针对无 `turnUsage` 的旧版 `agy` 增加 `usage_update.used` 比例限幅兜底。
+- **尊重显式上下文窗口上限并修复模型窗口串写（`deployment.js`、`index.js`）**：新增 `resolveContextWindow()` 与路线配置 `contextWindow` / `contextWindows` 解析；显式配置的 `DSH_AGY_CONTEXT_WINDOW`（如 `512000` 对齐反重力内部 512K Checkpointer 上限）或路线配置上限不再被 `agy` 的 `usage_update.size`（1,048,576）向上覆写（仅当上游真窗口更小时向下收敛）；同时 `onUpdate()` 不再在 `configure()` 确认模型前将初始 `usage_update.size` 误写入默认模型。
+- **拦截 `agy` 429/5xx 软错误横幅，阻止污染 DSH 压缩摘要（`index.js`）**：新增 `detectSoftErrorText()`，当 `agy` 以 `stopReason: end_turn` 仅输出短上游错误横幅（如 `⚠ RESOURCE_EXHAUSTED (code 429): ...`）时主动抛出错误，使流以 `finish.kind = 'error'` 结束，确保 `dsh-compaction-basic` 拒绝提交而不再污染 `compaction/summary`；正常提及 429 的多段正文不受影响。
+- **彻底消除 Windows 点击「刷新额度」闪黑框并大幅提速（`quota.js`、`index.js`、`models-catalog.js`）**：定位此前 `agy -p "/usage"` 不支持 `--include-default-customizations=false` 且触发 `agy` 上游缺陷，每次刷新都会拉起用户全局全部已禁用 MCP 服务（16+ 子进程，含 `cmd.exe`、`windows-mcp.exe`、`vmware-mcp.exe` 及周期性 `--bg-updater`），并在每次点击重复拉起 `agy login --status`。现改为优先复用已隔离的 `runtime.link` 在带内执行 ACP `/usage`（新增 `Runtime.queryLocalUsage()`、`parseAcpUsageMarkdown()`、`parseAcpResetTime()`），并在同一次探测会话共享 `probeModelsOnSession()` 刷新模型；新增 30 分钟登录态缓存（`invalidateQuotaCache()` 时清除）；旧版 CLI 兜底追加 `--no-server`；全仓 `index.js` 所有 `ssh` 子进程补齐 `windowsHide: true`。
+
+### 测试
+- 新增 `test/usage-and-compaction.test.mjs`（16 项断言）与 `test/quota-acp.test.mjs`（9 项断言，含全仓 `windowsHide: true` 静态审计）并扩展 `test/mock-agy-acp.mjs`；隔离 `test/context-window.test.mjs` 对宿主机 `DSH_AGY_CONTEXT_WINDOW` 环境变量的依赖；全量 `npm test` 升级为 **21 组离线测试全部通过**，并在本机实测 `agy 1.6.1` 与运行中 DSH 会话端到端验证通过。
+
+### 文档
+- **建立完整代码索引（`docs/project-guide.md`）**：扩充第 3 节为「目录结构与代码索引」，补齐仓库布局与双 `package.json` 约定、13 类高频改造任务导航表、10 个核心源码文件的类/方法/导出精确行号索引、14 项 DSH 集成点（HTTP API / 工具 / UI 槽位 / Cordis 事件）、49 个 `DSH_AGY_*` 环境变量索引及全部 22 个测试文件索引。
+- **独立规范化更新日志（`CHANGELOG.md`）**：补齐接手开发维护约定、`[Unreleased]` 区块、版本总览速查表，并依据 Git 历史为历史版本补全发布日期。
+
 ## 5.9.0 — 2026-12-20
 
 - **动态模型与思考强度发现（`models-catalog.js`、`deployment.js`、`index.js`）**：
@@ -16,14 +55,14 @@
   - 新增 / 重写 `test/system-prompt.test.mjs`（9 项断言）；mock ACP 支持 `MOCK_PROMPT_CAPTURE` 抓取完整带内提示用于预算断言。
 - **验证**：全量 `npm test` 19 组自动化测试通过；真实 `agy 1.6.1` 实测 114 KB DSH 系统提示带内返回 `OK`、204 KB 旧提示裁剪至 120 KB 返回 `OK`、空模型缓存冷启动返回 `OK`。详细架构、事故复盘、配置与历史见 [docs/project-guide.md](docs/project-guide.md)。
 
-## 5.8.1
+## 5.8.1 — 2026-12-18
 
 - **输入框额度角标单击直接刷新（`client.js`）**：
   - 将聊天输入框右侧的额度角标（如 `5h 34% · 周 4%`）升级为可单击按钮，单击即可直接调用 `/api/agy-subscription/status`（`force: true`）实时拉取最新额度，无需再切去「设置 → Antigravity 订阅」页面刷新。
   - 细节打磨：附带轻量刷新小图标（刷新中旋转、成功后短暂绿色 `✓` 确认、失败时琥珀色提示并保留上次有效额度供单击重试不消失）；单飞防连点去重；`onMouseDown` 阻止抢焦点不影响输入框打字；悬停提示补齐上次更新时间和「单击刷新额度」指引；与设置页共享手动刷新状态。
   - 新增 `test/client-badge.test.mjs`（12 项断言），全量 17 组自动化测试全部通过。
 
-## 5.8.0
+## 5.8.0 — 2026-12-18
 
 - **反重力原生工具实时进度可见 + 修复 `agy 1.6.0` `tool_call` 字段识别（`tools-policy.js` + `index.js`）**：
   - 修复 `Conversation.onUpdate()` 在 `agy 1.6.0` 下未能识别 `update.name`（`mcp_dsh_*` 与白名单原生工具）导致误记入 `builtinCalls` 的 bug。
@@ -36,11 +75,11 @@
   - 经 `agy 1.6.0` 实测验证，桥接 MCP Server 升级声明 `capabilities.tools.listChanged: true` 并下发 `mcp-session-id`；会话中途新增 DSH 工具或变更参数 Schema 时，除当轮通过 `<harness_tool_update>` 立即提供参数签名供 `dsh_call_tool` 调用外，在最近一次 `tools/call` SSE 响应内联推送 `notifications/tools/list_changed`，触发 `agy 1.6.0` 实时重拉 `tools/list`，零重建、零丢缓存将新工具升级为一等原生声明工具。
 - **打包与测试完善**：补齐 `package.json` `files` 中的 `tools-policy.js` 与 `npm test` 完整 16 组测试脚本；新增 `test/native-progress-and-hot-reload.test.mjs`（16 项断言），全量 16 组自动化测试与实机 `agy 1.6.0` 端到端验证全部通过。
 
-## 5.7.1
+## 5.7.1 — 2026-12-18
 
 - **附件按文件类型精准分流全模态工具（`tools-policy.js` + `index.js`）**：修复 `[file name -> path]` 附件提示词与系统全模态策略冲突的问题——PDF / 视频 / 音频 / BMP·HEIC·HEIF·TIFF 附件在放行 `read_file` 时直接引导走反重力原生全模态 `read_file`；常见图片引导走 DSH `read_image`；Office 文档引导走 DSH `office` 技能；其余代码/文本引导走 DSH `read` / `run_code`。
 
-## 5.7.0
+## 5.7.0 — 2026-12-18
 
 - **工具注入核心优化（`tools-policy.js` + `index.js` + `doctor/env.js` + `deployment.js`）**：
   - **移除 800 字符硬截断 & 修复复杂 Schema 失真**：MCP `tools/list` 描述上限由 800 提升至 8000 字符（可通过 `DSH_AGY_TOOL_DESC_MAX` 或本地配置 `tools.descriptionMaxChars` 调整），完整保留 DSH PTC `run_code` 全量使用规范；升级 `sanitizeSchema()`，正确处理 `const`、可空 `anyOf`/`oneOf` 及字面量联合类型，不再误转为 `{ type: "object" }`。
@@ -50,7 +89,7 @@
   - **增强中途工具变更与 Schema 指纹**：`<harness_tool_update>` 附带新增工具的参数签名与简短描述；`toolFingerprint()` 纳入描述与参数 Schema 哈希，确保跨重启感知参数更新。
   - 新增 `test/tool-injection.test.mjs`（20 项断言），全量 15 组自动化测试与实机 `agy 1.6.0` 端到端验证全部通过。
 
-## 5.6.2
+## 5.6.2 — 2026-12-18
 
 - **按官方 `agy 1.6.0` CLI 校准每个模型的思考档位（`deployment.js` + `index.js`）**：
   - `gemini-4-neon`、`gemini-4-hydrogen` 保留 4 档（`low` / `medium` / `high` / `xhigh`）。
@@ -58,11 +97,11 @@
   - 移除 `agy 1.6.0` 已下线且会报 `Unknown model ID` 的 `gemini-4-argon`。
   - `configure()` 对外部传入的 `max`/`xhigh` 保持平滑降级到最高可用档位；新增单元测试验证完整档位矩阵。
 
-## 5.6.1
+## 5.6.1 — 2026-12-18
 
 - **屏蔽节点自动撤离（`doctor/index.js`）**：当 Clash 当前停留在用户 `disabledNodes` 屏蔽列表中的节点（例如 `DIRECT` 或已被屏蔽的间歇性不稳定 Hy2 节点）时，只读检查给出明确告警，执行「诊断并修复」或触发出错自愈时直接按优先级列表切回健康节点，不再因单次短探测偶发通过而继续停留在屏蔽节点上。
 
-## 5.6.0
+## 5.6.0 — 2026-12-18
 
 - **零配置原生本地直启**：未配置 `sshHost` 时默认走本地模式，直接 `spawn(agy.exe, ...)` 启动官方 `agy acp`，彻底摆脱 Windows 下对 `sh.exe` / Git Bash PATH 与硬编码 `DSH_AGY_ACP_COMMAND` 的依赖；原生 Unicode 路径定位 `agy`，完整兼容含中文字符的用户目录（如 `C:\Users\尤海云`），并自动在隔离目录生成 `dsh-bridge.md`（同时放行白名单原生工具 `generate_image` / `search_web` / `read_file`）。
 - **免硬编码代理自动发现（`doctor/env.js`）**：按 Clash 实时 `mixed-port` → 插件配置 → 进程环境变量 → 系统代理（Windows WinInet 注册表 / macOS `scutil`）→ Clash TUN 直连 → 常见代理端口探测自动匹配；若旧 `DSH_AGY_ACP_COMMAND` 写死了过时端口会自动动态重写并给出告警。
@@ -70,98 +109,98 @@
 - **按需 4 层自动诊断与 Clash 节点优先级故障转移（`doctor/` + 设置页 UI）**：对话出错时按 L1（本地代理/MCP 桥）→ L2（Google 双端点连通性）→ L3（`agy` 登录态，仅提示不弹窗）→ L4（ACP 进程）自动排查；支持 Clash Verge / Mihomo Party / Nyanpasu / FlClash 命名管道、Unix Socket 及本地 YAML `external-controller`/`secret` 自动发现，支持自定义节点拖拽排序、单节点屏蔽与自动顺序切换（含单飞防抖与故障节点隔离）；内置 `antigravity_doctor` 工具。
 - **多模型默认目录与稳定性加固**：默认暴露完整 6 模型目录（Gemini 4 Neon / Carbon / Hydrogen / Argon、Claude Opus 5.5 / Sonnet 5.5）并支持 `low|medium|high|xhigh` 思考档位；动态读取 `antigravity-acp.local.json`；补齐 `AcpLink` spawn error 处理、本地模式隧道短路、精准原地剥离工具返回内嵌 base64 而保留周围有效文本；完整 14 组自动化测试全部通过。
 
-## 5.5.18
+## 5.5.18 — 2026-12-02
 
 - agy 自更新后的自愈：前端进程若还在跑被改名的旧二进制，创建会话或切换 model/effort（都会重启 worker）会报
   `starting worker: fork/exec …/agy.<ts>.old: no such file or directory`。插件识别这类错误后重启 ACP 前端
   （MCP 桥不动，会话 id 作废），DSH 的重试落到新二进制上，用户侧一般看不到失败。
 - 新增 `test/front-stale.test.mjs`：模拟「切到 xhigh 触发 worker 重启 → 旧二进制报错 → 换前端 → 重试成功」。
 
-## 5.5.17
+## 5.5.17 — 2026-12-02
 
 - 启动时回收上一条 DSH 进程遗留的隧道 ssh（`-N -R`，同 key 同 host）：被强杀的应用会把隧道子进程留成孤儿，它继续占着远端端口，新进程的每条转发都被拒绝，重试 20 次后整条线路进入 hold-off。
 - 端口被占导致的换端口不再计入 spawn 预算：陈旧转发是环境问题，三次换端口不该把预算烧光（实测重启后 2 秒内即恢复）。
 
-## 5.5.16
+## 5.5.16 — 2026-12-02
 
 - 跟随 agy 1.5.21：默认模型改为 `gemini-4-hydrogen`（"Gemini 4 Hydrogen"），`thought_level` 支持 `xhigh`，上下文窗口默认 1,048,576。
 - 采纳 ACP 的 `usage_update {used, size}`：把 agent 报告的窗口大小作为该路线的真实容量（`resolveModel` 返回它），不再写死 256k。
 - agy 1.5.8 起在 prompt 结果里回传 token usage（input/output/reasoning），旧的 `usageChunk` 映射自动生效——这轮实测拿到 1,440 输入 / 33 输出。
 - 会话恢复加固：`-32002` 与 "trajectory not found" 都视为会话丢失；store 记录 agent 版本，升级后不尝试 resume 旧版本会话（1.5.20 拒绝其它程序创建的会话）。
 
-## 5.5.15
+## 5.5.15 — 2026-11-30
 
 - 文件附件改为把存储路径交给模型（`[file 名称 -> 绝对路径]`），并修掉 replay 路径丢弃 file 块的问题；此前模型只能看到裸文件名，读不到内容。
 
-## 5.5.14
+## 5.5.14 — 2026-11-17
 
 - 会话被宿主丢掉时自愈：prompt 返回 "Session not found" 后清掉死会话并重建，而不是把 5 次重试全部打在同一具尸体上。
 - 关闭时冲刷会话 store；停止过程中启动的隧道子进程直接丢弃。
 - 远端 OAuth token 只在隔离目录里没有可用副本时才播种，避免覆盖 agy 已轮换的 token。
 
-## 5.5.13
+## 5.5.13 — 2026-11-15
 
 - 包名从 `@local/dsh-antigravity-acp` 改为 `dsh-antigravity-acp`，并去掉 `private`。还没有发布到 npm。本机 desktop profile 的依赖名已跟着改。
 
-## 5.5.12
+## 5.5.12 — 2026-11-15
 
 - README 加了两张 Grok Imagine 配图。商店用的位图图标在 `docs/images/icon-180.png`。
 
-## 5.5.11
+## 5.5.11 — 2026-11-15
 
 - 路线可以写 `modelId`。默认仍是 `gemini-3.8-flash`；Antigravity CLI 接受的其他模型 id 用同一条隧道。之前这个 id 写死，只有显示名能改。
 - README 改成这个说法，并加了两张路径图。
 
-## 5.5.10
+## 5.5.10 — 2026-11-15
 
 - 本机额度隧道的看护加了安装脚本和 LaunchAgent 模板（`scripts/install-local-watch.sh`、`scripts/launchd/`），换一台 Mac 不用手写 plist。
 
-## 5.5.9
+## 5.5.9 — 2026-11-15
 
 - 反向隧道换新之前先关掉旧的，并且旧进程退出时不再把「当前隧道」清掉。之前退出回调无条件把 `this.tunnel` 置空，新隧道的引用丢失，旧的 ssh 继续跑，一台机器上会同时留下好几条 `-R`。
 - 拉起新的 `agy` 之前先结束上一份。初始化失败也会把刚拉起的进程杀掉，避免失败重试在远端堆前端。
 - 看护默认只留 1 个 `agy acp` 前端（最新的那个）；sshd 会话超过 3 分钟且没有 TCP 连接就清掉；`gemini-bridge` 没在跑就拉起来。sshd 打开 `ClientAliveInterval 30`。
 - 本机额度隧道加了 `scripts/local-tunnel-watch.sh`：`ssh -L` 进程还在但端口不回答时杀掉它，让 launchd 重连。这就是重启后额度面板 `fetch failed` 的原因，插件重启管不到这条隧道。
 
-## 5.5.8
+## 5.5.8 — 2026-11-15
 
 - 强制重建会话前先给远端发 `session/close`。之前直接丢掉会话 id，旧 ACP 会话连同它的 worker 留在同一台机器上，直到把内存吃光：17:35 到 17:48 从 5 个涨到 9 个、可用内存从 691M 掉到 78M，就是这么来的。
 
-## 5.5.7
+## 5.5.7 — 2026-11-15
 
 - 看护加了 worker 数量上限（`AGY_MAX`，默认 4）：超出时结束最老的几个。泄漏的 ACP 会话父进程仍是正常的 `agy` 前端，靠「父进程已死」抓不到，只能按数量兜底。
 - 内存动作的触发点从 150M 提到 400M。实测从 313M 跌到 78M 只用了 90 秒，等 150M 再动手已经赶不上。
 
-## 5.5.6
+## 5.5.6 — 2026-11-15
 
 - 服务器脚本加内核看门狗（softdog）：用户态完全停住时，systemd 喂不上狗，机器 120 秒后自己重启。上一版只在用户态能跑时才有用，而这次事故恰恰是用户态没了。
 - 不再建议配置任何报警规则。内存、磁盘、孤儿 worker、sshd 卡死、机器冻死都已自动处理。
 
-## 5.5.5
+## 5.5.5 — 2026-11-15
 
 - 服务器看护从「只记录」改成「自动处理」：每分钟一次，回收父进程已消失的 worker，内存不足时结束最大的 worker，磁盘吃紧时收缩日志，sshd 连续两次拿不到 banner 时重启它，内存临界且 sshd 已无应答时重启机器。全部动作写进 `/var/log/antigravity-guard.log` 的 `action=` 行。
 - 不需要人守报警：告警只保留「实例不可达」这一种兜底。
 
-## 5.5.4
+## 5.5.4 — 2026-11-15
 
 - 隧道尝试加了总量预算：每路线每 10 分钟最多 20 次，超出就停手并说明原因，可用 `DSH_AGY_TUNNEL_SPAWNS` 调整。一次事故里同一端口在 15 分钟内被重试了 1336 次，这种风暴会把小内存机器连同 SSH 一起拖死。
 - 退出时先等 `session/close` 发出去（最多 1.5 秒）再拆隧道和链路。之前是先拆链路，正常退出也会在远端留下 worker。
 - 启动时报告远端 worker 数、可用内存和 swap；没有 swap 会提示去跑服务器脚本。
 - 新增 [`scripts/server-guard.sh`](scripts/server-guard.sh) 与 [docs/ops/server.md](docs/ops/server.md)：swap、日志上限、每 5 分钟记录资源并回收无主 worker。
 
-## 5.5.3
+## 5.5.3 — 2026-11-15
 
 - 远端端口不再写死。转发端口被上一次 DSH 留下的会话占着时（特征是端口能连上却永远不应答），自动换一个远端端口重连，并让受影响的会话在下一轮重建，不再报「隧道在但到不了本地工具桥」。最多试 5 个端口，可用 `DSH_AGY_TUNNEL_PORTS` 调整。
 - 能区分「端口被占」和「SSH 根本连不上」：后者不换端口。已有隧道时照常放行这一轮并记一条日志，只有隧道本身不在了才报连不上主机。
 - 新增可选的 `remotePort`（每路线一条），需要把远端端口固定住时用它；不填就由插件自己选。
 
-## 5.5.2
+## 5.5.2 — 2026-11-15
 
 - 工具调用被退回 `unknown tool` 时，不再把那份失效的工具名单带到后面每一轮：下一轮开始前确认反向隧道可通，然后丢掉旧 ACP 会话、重新握手，并把当前对话重放进去。每个会话最多重建两次，可用 `DSH_AGY_SESSION_REPAIRS` 调整。
 - 恢复旧会话时，如果它记录的是一份和当前不同的工具名单，直接新建会话，不再沿用。
 - 重建或重连会话时清空旧会话的工具调用去重缓存，避免新会话拿到上一轮的结果。
 
-## 5.5.1
+## 5.5.1 — 2026-11-15
 
 - 仓库根目录的 `package.json` 指向 `antigravity-acp/`，因此 `github:angusggsimid/dsh-antigravity-acp` 可以直接安装。原来的 `link:` 目录不变，包仍然不发布到 npm。
 

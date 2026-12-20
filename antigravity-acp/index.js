@@ -26,7 +26,7 @@ import { deployment, doctorConfig, requireSsh, routes, toolsConfig } from './dep
 import { getClashState } from './doctor/clash.js'
 import { buildLocalAgySpawnSpec, discoverActiveProxy, isLocalRoute, isMockAcpCommand, resolveAgyBinary } from './doctor/env.js'
 import { applyDoctor, Doctor } from './doctor/index.js'
-import { discoverModelsViaAcp, discoverModelsViaCli, formatEffortLabel, ModelCatalog, parseAcpConfigOptions } from './models-catalog.js'
+import { discoverModelsViaAcp, discoverModelsViaCli, formatEffortLabel, ModelCatalog, parseAcpConfigOptions, probeModelsOnSession } from './models-catalog.js'
 import { applyQuota } from './quota.js'
 import {
   buildBridgeAgentMarkdown,
@@ -79,9 +79,18 @@ const SHOW_NATIVE_PROGRESS = process.env.DSH_AGY_NATIVE_PROGRESS !== '0' && TOOL
 const DEDUPE_CONTEXT = process.env.DSH_AGY_DEDUPE_CONTEXT !== '0' && TOOLS_POLICY.dedupeContext !== false
 /** Corrective rules sent only when retrying an empty turn after a disallowed built-in tool call. */
 const TOOL_RULES = buildToolRules({ allowedTools: [...ALLOWED_BUILTIN_TOOLS] })
-// agy 1.5.21 reports a 1,048,576-token context through `usage_update.size`;
-// older builds used a 256k window, so the env override stays available.
-const CONTEXT_WINDOW = Number(process.env.DSH_AGY_CONTEXT_WINDOW ?? 1_048_576)
+function parsePositiveInt(value) {
+  if (value === undefined || value === null || value === '') return undefined
+  const n = Number(value)
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined
+}
+// agy 1.5.21+ reports raw model capacity (1,048,576 for Gemini, 1,000,000 for Claude)
+// via `usage_update.size`, while agy's internal auto-compaction checkpointer may run
+// at a lower ceiling (e.g. 512,000 for Gemini Neon). Keep an explicit env/config cap
+// authoritative instead of letting `usage_update.size` overwrite it upward.
+const DEFAULT_CONTEXT_WINDOW = 1_048_576
+const EXPLICIT_CONTEXT_WINDOW = parsePositiveInt(process.env.DSH_AGY_CONTEXT_WINDOW)
+const CONTEXT_WINDOW = EXPLICIT_CONTEXT_WINDOW ?? DEFAULT_CONTEXT_WINDOW
 /** Automatic long-decode continuations when the agent stops on `max_tokens`. */
 const MAX_CONTINUATIONS = Number(process.env.DSH_AGY_CONTINUATIONS ?? 3)
 const CONTINUE_PROMPT = 'Continue exactly where your previous output stopped. Do not repeat any earlier text.'
@@ -552,7 +561,7 @@ class Link {
       requireSsh(route)
       this.child = spawn('ssh', [...sshOptions(route), '-T', route.sshHost, '--',
         `export PATH="$HOME/.local/bin:$PATH"; exec agy acp ${flags}`],
-      { stdio: ['pipe', 'pipe', 'pipe'] })
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
     }
     this.child.on('error', (error) => this.#onSpawnError(error, epoch))
     this.child.stdout.on('data', (chunk) => this.#onData(chunk.toString()))
@@ -755,6 +764,8 @@ class Conversation {
     this.text = undefined
     this.reasoning = undefined
     this.reasoningChars = 0
+    /** Accumulated visible assistant text for the active step, used to catch soft upstream error banners. */
+    this.stepText = ''
     this.index = 0
     this.failed = undefined
     /** A tool result proved this session's remote tool list is stale; rebuild next turn. */
@@ -777,6 +788,16 @@ class Conversation {
     this.mcpToolsNotifiedKey = ''
     /** Number of mid-session MCP tool hot-reloads completed in this conversation. */
     this.mcpToolsRefreshes = 0
+    /** Latest live single-step context occupancy (`usage_update.used`) reported by agy. */
+    this.lastUsageUsed = undefined
+    /** Latest cumulative turn usage (`usage_update._meta.antigravity.turnUsage`) in the active prompt. */
+    this.latestTurnUsage = undefined
+    /** Cumulative turn usage already emitted to DSH across earlier tool steps of the active prompt. */
+    this.emittedTurnUsage = undefined
+    /** Initial `usage_update.size` seen before `configure()` identifies this session's active model. */
+    this.pendingReportedWindow = undefined
+    /** Initial server-selected model from `session/new` / `session/resume`, if advertised. */
+    this.initialServerModel = undefined
     /** Outstanding session/prompt, so a cancel can be awaited before the next turn. */
     this.inflight = undefined
     /** JSON-RPC id -> payload, so a client retry of the same tools/call is not re-executed. */
@@ -846,7 +867,27 @@ class Conversation {
     this.text = { index: null, text: '' }
     this.reasoning = { index: null, text: '' }
     this.reasoningChars = 0
+    this.stepText = ''
     this.nativeToolStates = new Map()
+  }
+
+  resetPromptUsage() {
+    this.lastUsageUsed = undefined
+    this.latestTurnUsage = undefined
+    this.emittedTurnUsage = undefined
+  }
+
+  /** Compute the DSH usage chunk for the current step (delta against earlier steps of this prompt). */
+  takeStepUsage(finalUsage = undefined) {
+    const source = finalUsage ?? this.latestTurnUsage
+    if (!source) return undefined
+    const normalized = normalizeRawUsage(source)
+    const chunk = toDshUsageChunk(normalized, {
+      prevCumulative: this.emittedTurnUsage,
+      usedCeiling: this.lastUsageUsed,
+    })
+    if (normalized) this.emittedTurnUsage = normalized
+    return chunk
   }
 
   #open(buf, kind, chunks) {
@@ -861,6 +902,9 @@ class Conversation {
     this.#open(buf, kind, chunks)
     buf.text += delta
     if (kind === 'reasoning' && !synthetic) this.reasoningChars += delta.length
+    if (kind === 'text' && !synthetic && this.stepText.length < 4096) {
+      this.stepText += delta.slice(0, 4096 - this.stepText.length)
+    }
     chunks.push(kind === 'text'
       ? { type: 'text-delta', index: buf.index, text: delta }
       : { type: 'reasoning-delta', index: buf.index, text: delta })
@@ -883,22 +927,35 @@ class Conversation {
 
   onUpdate(update) {
     this.lastUpdateAt = Date.now()
-    // agy reports live context occupancy as `usage_update {used, size}`. The size
-    // is authoritative for the agent build, so adopt it as the route's window
-    // instead of trusting the build-time default (256k used to be right; 1.5.21
-    // reports 1,048,576). resolveModel() then hands DSH the real capacity.
+    // agy reports live context occupancy as `usage_update {used, size, _meta.antigravity.turnUsage}`.
+    // Track single-step `used` and cumulative `turnUsage` so multi-step tool turns emit
+    // per-step deltas instead of feeding the cumulative multi-call total into DSH's context meter.
     if (update?.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
       try { this.onConfigOptions?.(update.configOptions) } catch { /* ignore */ }
     }
     if (update?.sessionUpdate === 'usage_update') {
+      const used = Number(update.used)
+      if (Number.isFinite(used) && used >= 0) {
+        this.lastUsageUsed = Math.round(used)
+      }
+      const turnUsage = update?._meta?.antigravity?.turnUsage
+      if (turnUsage && typeof turnUsage === 'object') {
+        const parsedTurnUsage = normalizeRawUsage(turnUsage)
+        if (parsedTurnUsage) this.latestTurnUsage = parsedTurnUsage
+      }
       const size = Number(update.size)
       if (Number.isFinite(size) && size > 0 && this.route !== undefined) {
-        const modelKey = this.model || this.route.modelId
-        if (!this.route.contextWindows) this.route.contextWindows = {}
-        if (this.route.contextWindows[modelKey] !== size || this.route.contextWindow !== size) {
-          this.route.contextWindows[modelKey] = size
-          this.route.contextWindow = size
-          diag('context.size', { model: modelKey, used: update.used, size })
+        // Only bind a reported size to a model once configure() has confirmed `this.model`;
+        // initial session/new notifications may belong to the server's default model.
+        if (this.model) {
+          if (!this.route.reportedContextWindows) this.route.reportedContextWindows = {}
+          if (this.route.reportedContextWindows[this.model] !== size) {
+            this.route.reportedContextWindows[this.model] = size
+            this.route.reportedContextWindow = size
+            diag('context.size', { model: this.model, used: update.used, size })
+          }
+        } else {
+          this.pendingReportedWindow = size
         }
       }
     }
@@ -1135,6 +1192,7 @@ class Conversation {
     this.waiter = undefined
     this.index = 0
     this.resetBlocks()
+    this.resetPromptUsage()
     this.lastMessageId = undefined
     diag('turn.begin', { epoch: this.epoch })
     return this.epoch
@@ -1221,6 +1279,7 @@ class Conversation {
   async close() {
     const sessionId = this.sessionId
     this.cancelTurn()
+    this.resetPromptUsage()
     if (sessionId !== undefined && this.link?.alive) {
       try { await this.link.request('session/close', { sessionId }, 5_000) } catch { /* best effort */ }
     }
@@ -1596,19 +1655,160 @@ function finishReason(stop) {
   return { kind: 'stop' }
 }
 
-function usageChunk(usage) {
-  if (!usage) return undefined
+function toSafeCount(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return 0
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.round(n))
+}
+
+export function normalizeRawUsage(raw) {
+  if (!raw || typeof raw !== 'object') return undefined
+  const inputTokens = toSafeCount(raw.inputTokens)
+  const outputTokens = toSafeCount(raw.outputTokens)
+  const cacheReadTokens = toSafeCount(raw.cachedReadTokens ?? raw.cacheReadTokens)
+  const cacheWriteTokens = toSafeCount(raw.cachedWriteTokens ?? raw.cacheWriteTokens)
+  const reasoningTokens = toSafeCount(raw.thoughtTokens ?? raw.reasoningTokens)
+  const rawTotal = raw.totalTokens !== undefined ? toSafeCount(raw.totalTokens) : undefined
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    reasoningTokens,
+    ...(rawTotal !== undefined ? { totalTokens: rawTotal } : {}),
+  }
+}
+
+/** Scale prompt-side token buckets proportionally so their sum equals `targetSum`. */
+function scalePromptBuckets(inputTokens, cacheReadTokens, cacheWriteTokens, targetSum) {
+  const sum = inputTokens + cacheReadTokens + cacheWriteTokens
+  if (targetSum <= 0 || sum <= 0) return { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+  const ratio = targetSum / sum
+  const parts = [
+    { key: 'inputTokens', val: Math.floor(inputTokens * ratio), orig: inputTokens },
+    { key: 'cacheReadTokens', val: Math.floor(cacheReadTokens * ratio), orig: cacheReadTokens },
+    { key: 'cacheWriteTokens', val: Math.floor(cacheWriteTokens * ratio), orig: cacheWriteTokens },
+  ]
+  let rem = targetSum - (parts[0].val + parts[1].val + parts[2].val)
+  parts.sort((a, b) => b.orig - a.orig)
+  for (let i = 0; i < parts.length && rem > 0; i += 1) {
+    if (parts[i].orig > 0) { parts[i].val += 1; rem -= 1 }
+  }
+  const out = { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+  for (const p of parts) out[p.key] = p.val
+  return out
+}
+
+/**
+ * Convert an agy usage payload into a DSH single-step `usage` chunk.
+ *
+ * agy's `session/prompt` result and `usage_update._meta.antigravity.turnUsage` report
+ * cumulative totals across every internal tool-call step within the same prompt, whereas
+ * DSH's token meter treats each emitted `usage` chunk as one LLM call (and uses the last
+ * step's `inputTokens + cacheReadTokens + cacheWriteTokens` as live context pressure).
+ * Subtracting the previously emitted cumulative snapshot yields exact per-step counts;
+ * when no prior snapshot exists, `usedCeiling` (from `usage_update.used`) bounds prompt
+ * pressure so multi-step billing totals never trigger false 100% overflow/compaction.
+ */
+export function toDshUsageChunk(raw, { prevCumulative = undefined, usedCeiling = undefined } = {}) {
+  const cur = normalizeRawUsage(raw)
+  if (!cur) return undefined
+  let inputTokens = cur.inputTokens
+  let outputTokens = cur.outputTokens
+  let cacheReadTokens = cur.cacheReadTokens
+  let cacheWriteTokens = cur.cacheWriteTokens
+  let reasoningTokens = cur.reasoningTokens
+  if (prevCumulative) {
+    const prev = normalizeRawUsage(prevCumulative)
+    if (prev) {
+      const monotonic = cur.inputTokens >= prev.inputTokens
+        && cur.outputTokens >= prev.outputTokens
+        && cur.cacheReadTokens >= prev.cacheReadTokens
+        && cur.cacheWriteTokens >= prev.cacheWriteTokens
+      if (monotonic) {
+        inputTokens = cur.inputTokens - prev.inputTokens
+        outputTokens = cur.outputTokens - prev.outputTokens
+        cacheReadTokens = cur.cacheReadTokens - prev.cacheReadTokens
+        cacheWriteTokens = cur.cacheWriteTokens - prev.cacheWriteTokens
+        reasoningTokens = Math.max(0, cur.reasoningTokens - prev.reasoningTokens)
+        if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheWriteTokens === 0) {
+          return undefined
+        }
+      }
+    }
+  }
+  const promptSum = inputTokens + cacheReadTokens + cacheWriteTokens
+  const ceiling = Number.isFinite(usedCeiling) && usedCeiling > 0 ? Math.round(usedCeiling) : undefined
+  if (ceiling !== undefined && promptSum > ceiling) {
+    const targetPrompt = ceiling > outputTokens ? ceiling - outputTokens : ceiling
+    const scaled = scalePromptBuckets(inputTokens, cacheReadTokens, cacheWriteTokens, targetPrompt)
+    inputTokens = scaled.inputTokens
+    cacheReadTokens = scaled.cacheReadTokens
+    cacheWriteTokens = scaled.cacheWriteTokens
+  }
+  // DSH turn-usage validation requires reasoningTokens <= outputTokens and exact totalTokens.
+  if (reasoningTokens > outputTokens) reasoningTokens = outputTokens
+  const totalTokens = inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens
   return {
     type: 'usage',
     usage: {
-      inputTokens: usage.inputTokens ?? 0,
-      outputTokens: usage.outputTokens ?? 0,
-      totalTokens: usage.totalTokens,
-      cacheReadTokens: usage.cachedReadTokens ?? usage.cacheReadTokens ?? 0,
-      cacheWriteTokens: usage.cachedWriteTokens ?? usage.cacheWriteTokens ?? 0,
-      reasoningTokens: usage.thoughtTokens ?? usage.reasoningTokens ?? 0,
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      reasoningTokens,
     },
   }
+}
+
+/**
+ * Resolve the effective context window exposed to DSH for a route/model.
+ * Explicit user overrides (route config or `DSH_AGY_CONTEXT_WINDOW`) act as an
+ * authoritative ceiling that `usage_update.size` cannot raise (e.g. keeping a 512K
+ * compaction-aligned ceiling even when agy advertises a 1M raw window), while still
+ * clamping downward if the agent reports an even smaller true capacity.
+ */
+export function resolveContextWindow(route, modelId, options = {}) {
+  const explicitEnv = Object.hasOwn(options, 'explicitEnv') ? options.explicitEnv : EXPLICIT_CONTEXT_WINDOW
+  const key = String(modelId || route?.modelId || '').trim()
+  const explicit = parsePositiveInt(route?.configuredContextWindows?.[key])
+    ?? parsePositiveInt(route?.configuredContextWindow)
+    ?? parsePositiveInt(explicitEnv)
+  const reported = parsePositiveInt(route?.reportedContextWindows?.[key])
+    ?? parsePositiveInt(route?.reportedContextWindow)
+    ?? parsePositiveInt(route?.contextWindows?.[key])
+    ?? parsePositiveInt(route?.contextWindow)
+  if (explicit !== undefined) {
+    return reported !== undefined ? Math.min(explicit, reported) : explicit
+  }
+  return reported ?? DEFAULT_CONTEXT_WINDOW
+}
+
+const SOFT_ERROR_CODES = /\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|OVERLOADED|MODEL_CAPACITY_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED)\b/i
+const SOFT_ERROR_HTTP = /\b(?:code\s*(?:429|500|502|503|504)|HTTP\s*(?:429|500|502|503|504))\b/i
+
+/**
+ * Detect when agy finished a turn with `stopReason: end_turn` whose entire visible
+ * output is just a short upstream error banner (e.g. `⚠ RESOURCE_EXHAUSTED (code 429)`).
+ * Turning these into real stream errors prevents DSH compaction from committing an
+ * error banner as a durable `compaction/summary` over hundreds of conversation turns.
+ */
+export function detectSoftErrorText(text) {
+  const trimmed = String(text ?? '').trim()
+  if (!trimmed || trimmed.length > 600) return null
+  const lines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0)
+  if (lines.length === 0 || lines.length > 8) return null
+  const first = lines[0].trim()
+  const looksLikeWarningBanner = /^⚠/u.test(first) && (SOFT_ERROR_CODES.test(trimmed) || SOFT_ERROR_HTTP.test(trimmed))
+  const looksLikeBareApiError = /^(?:(?:API|Upstream|HTTP)\s+)?Error\s*[:：]\s*(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|429\b|50[0234]\b)/i.test(first)
+  const looksLikeBareStatusCode = /^(?:RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED)\s*(?:\(\s*code\s*\d+\s*\)|[:：])/i.test(first)
+  if (!looksLikeWarningBanner && !looksLikeBareApiError && !looksLikeBareStatusCode) return null
+  const lower = trimmed.toLowerCase()
+  const code = lower.includes('resource_exhausted') || lower.includes('quota') ? 'QUOTA'
+    : lower.includes('429') || lower.includes('rate_limit') ? 'RATE_LIMIT'
+      : 'UPSTREAM_ERROR'
+  return { code, message: trimmed }
 }
 
 class Runtime {
@@ -1656,6 +1856,7 @@ class Runtime {
       onChanged: (diff) => this.#onModelsChanged(diff),
     })
     this.modelsRefreshInFlight = undefined
+    this.usageProbeInFlight = undefined
   }
 
   #onModelsChanged(diff) {
@@ -1743,6 +1944,125 @@ class Runtime {
       }
     })()
     this.modelsRefreshInFlight = run
+    return run
+  }
+
+  /**
+   * Query real-time account quota over the isolated `agy acp` Link (`/usage` slash command).
+   * Runs inside the isolated `--gemini-dir` + `--include-default-customizations=false` ACP
+   * server, avoiding standalone `agy -p /usage` (which loads user MCP servers and flashes
+   * console windows on Windows). When `refreshModels: true`, reuses the same probe session
+   * to refresh model efforts so manual refresh only opens one ephemeral session.
+   */
+  async queryLocalUsage({ refreshModels = false, timeoutMs = 20_000 } = {}) {
+    if (this.usageProbeInFlight) return this.usageProbeInFlight
+    const run = (async () => {
+      let sessionId
+      let modelsRefreshed = false
+      let releaseModelLock
+      let modelPromise
+      if (refreshModels && !this.catalog.staticModels && !this.modelsRefreshInFlight) {
+        modelPromise = new Promise((resolve) => { releaseModelLock = resolve })
+        this.modelsRefreshInFlight = modelPromise
+      }
+      try {
+        if (this.ready) {
+          try { await this.ready } catch { /* link may still start cleanly below */ }
+        }
+        if (!this.link) this.link = new Link(this.ctx, this)
+        await this.#prepareRemoteHome()
+        await this.link.start()
+        const created = await this.link.request(
+          'session/new',
+          { cwd: this.#probeWorkspace(), mcpServers: [] },
+          timeoutMs,
+        )
+        sessionId = created?.sessionId
+        if (!sessionId) throw new Error('ACP session/new returned no sessionId')
+
+        let text = ''
+        const listener = {
+          refusals: [],
+          onUpdate(update) {
+            if (
+              update?.sessionUpdate === 'agent_message_chunk'
+              && update.content?.type === 'text'
+              && typeof update.content.text === 'string'
+            ) {
+              text += update.content.text
+            }
+          },
+        }
+        this.link.register(sessionId, listener)
+        try {
+          await this.link.request(
+            'session/prompt',
+            { sessionId, prompt: [{ type: 'text', text: '/usage' }] },
+            timeoutMs,
+          )
+        } finally {
+          this.link?.unregister(sessionId)
+        }
+
+        if (!this.catalog.staticModels) {
+          if (refreshModels && modelPromise) {
+            const probed = await probeModelsOnSession(this.link, sessionId, created, {
+              probeEfforts: true,
+              timeoutMs,
+            })
+            if (probed && probed.models.length > 0) {
+              const diff = this.catalog.applySnapshot(probed.models, {
+                source: probed.source,
+                fetchedAt: probed.fetchedAt,
+                agentVersion: probed.agentVersion,
+                modes: probed.modes,
+                tier: probed.tier,
+              })
+              modelsRefreshed = true
+              releaseModelLock?.({
+                ok: true,
+                models: this.catalog.list(),
+                meta: this.catalog.summary(),
+                changed: diff.changed,
+                diff,
+              })
+              releaseModelLock = undefined
+            }
+          } else {
+            this.catalog.ingestAcpSession(created, {
+              agentVersion: this.link?.agentVersion,
+              isResume: false,
+            })
+          }
+        }
+
+        return { ok: true, text, modelsRefreshed }
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          modelsRefreshed,
+        }
+      } finally {
+        if (sessionId) {
+          this.link?.unregister(sessionId)
+          await this.link?.request('session/close', { sessionId }, 5_000).catch(() => {})
+        }
+        if (releaseModelLock) {
+          releaseModelLock({
+            ok: false,
+            models: this.catalog.list(),
+            meta: this.catalog.summary(),
+            changed: false,
+          })
+        }
+        if (modelPromise && this.modelsRefreshInFlight === modelPromise) {
+          this.modelsRefreshInFlight = undefined
+        }
+        if (this.usageProbeInFlight === run) this.usageProbeInFlight = undefined
+      }
+    })()
+    this.usageProbeInFlight = run
     return run
   }
 
@@ -1937,7 +2257,7 @@ class Runtime {
       const text = await new Promise((resolve) => {
         let out = ''
         const child = spawn('ssh', [...sshOptions(this.route), '-T', this.route.sshHost, '--',
-          'free -m; pgrep -fc "[a]gy acp" || echo 0'], { stdio: ['ignore', 'pipe', 'ignore'] })
+          'free -m; pgrep -fc "[a]gy acp" || echo 0'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
         const timer = setTimeout(() => { try { child.kill('SIGTERM') } catch { /* gone */ } resolve(out) }, 15_000)
         timer.unref?.()
         child.stdout.on('data', (chunk) => { out += chunk.toString() })
@@ -1991,7 +2311,7 @@ class Runtime {
       ].join('\n')
       requireSsh(this.route)
       await new Promise((resolve) => {
-        const child = spawn('ssh', [...sshOptions(this.route), '-T', this.route.sshHost, '--', script], { stdio: ['ignore', 'ignore', 'pipe'] })
+        const child = spawn('ssh', [...sshOptions(this.route), '-T', this.route.sshHost, '--', script], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
         let err = ''
         child.stderr.on('data', (chunk) => { err = (err + chunk.toString()).slice(-600) })
         child.on('exit', (code) => {
@@ -2094,7 +2414,7 @@ class Runtime {
     this.tunnelVerified = false
     this.tunnelStderr = ''
     const child = spawn('ssh', [...sshOptions(this.route), '-o', 'ExitOnForwardFailure=yes', '-N',
-      '-R', `127.0.0.1:${this.remotePort}:127.0.0.1:${this.port}`, this.route.sshHost], { stdio: ['ignore', 'ignore', 'pipe'] })
+      '-R', `127.0.0.1:${this.remotePort}:127.0.0.1:${this.port}`, this.route.sshHost], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
     this.tunnel = child
     // stop() may have run while this spawn was in flight, in which case its own
     // teardown already passed: assigning here would leave a connected ssh holding
@@ -2242,7 +2562,7 @@ class Runtime {
       ].join(' ')
       // A refused session must surface quickly: the caller then keeps the live
       // tunnel instead of spending the whole verify budget on dead connects.
-      const child = spawn('ssh', [...sshOptions(this.route), '-o', 'ConnectTimeout=5', '-T', this.route.sshHost, '--', script], { stdio: ['ignore', 'ignore', 'pipe'] })
+      const child = spawn('ssh', [...sshOptions(this.route), '-o', 'ConnectTimeout=5', '-T', this.route.sshHost, '--', script], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
       let stderr = ''
       child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-600) })
       this.probeStderr = stderr
@@ -2603,6 +2923,10 @@ class Runtime {
           )
           conversation.model = undefined
           conversation.effort = undefined
+          conversation.pendingReportedWindow = undefined
+          conversation.initialServerModel = Array.isArray(resumed?.configOptions)
+            ? (parseAcpConfigOptions(resumed.configOptions).currentModel || undefined)
+            : undefined
           conversation.needsRepair = false
           conversation.repairReason = undefined
           // A different ACP session starts its own tool-call ids, so the dedupe
@@ -2636,6 +2960,10 @@ class Runtime {
     conversation.system = (META_SYSTEM_PROMPT && system && system.length > 0) ? system : undefined
     conversation.model = undefined
     conversation.effort = undefined
+    conversation.pendingReportedWindow = undefined
+    conversation.initialServerModel = Array.isArray(created?.configOptions)
+      ? (parseAcpConfigOptions(created.configOptions).currentModel || undefined)
+      : undefined
     conversation.needsRepair = false
     conversation.repairReason = undefined
     // Same reason as the resume path: tool-call ids belong to the session that
@@ -2719,7 +3047,19 @@ class Runtime {
         configId: 'model',
         value: targetModel,
       })
+      const matchedInitial = !conversation.initialServerModel || conversation.initialServerModel === targetModel
       conversation.model = targetModel
+      if (matchedInitial && conversation.pendingReportedWindow !== undefined) {
+        const pendingSize = conversation.pendingReportedWindow
+        if (!this.route.reportedContextWindows) this.route.reportedContextWindows = {}
+        if (this.route.reportedContextWindows[targetModel] === undefined) {
+          this.route.reportedContextWindows[targetModel] = pendingSize
+          this.route.reportedContextWindow = pendingSize
+          diag('context.size', { model: targetModel, used: conversation.lastUsageUsed ?? 0, size: pendingSize })
+        }
+      }
+      conversation.pendingReportedWindow = undefined
+      conversation.initialServerModel = undefined
       if (Array.isArray(res?.configOptions)) {
         this.catalog.ingestConfigOptions(res.configOptions, { modelId: targetModel, updateDefaultEffort: true })
         liveParsed = parseAcpConfigOptions(res.configOptions)
@@ -2934,6 +3274,7 @@ class Runtime {
 
     /** Ask the same ACP session for one more turn on the current step. */
     const promptAgain = (prompt) => {
+      conversation.resetPromptUsage()
       const generation = conversation.generation
       const epoch = conversation.epoch
       conversation.activeTurn = epoch
@@ -2960,6 +3301,7 @@ class Runtime {
     }
 
     const dispatchPrompt = (prompt) => {
+      conversation.resetPromptUsage()
       conversation.baseline = snapshotOf(messages)
       this.store.set(this.persistedKey(conversation.key), {
         sessionId: conversation.sessionId,
@@ -3147,9 +3489,20 @@ class Runtime {
           index += 1
         }
         conversation.index = index
+        const stepUsage = conversation.takeStepUsage()
+        if (stepUsage) yield stepUsage
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
         return
       } else if (event.kind === 'done') {
+        const softError = detectSoftErrorText(conversation.stepText)
+        if (softError) {
+          log(this.ctx, `soft upstream error intercepted (purpose=${options.purpose ?? 'main'}): ${softError.message}`)
+          diag('turn.soft_error', { purpose: options.purpose ?? 'main', code: softError.code, message: softError.message.slice(0, 240) })
+          const err = new Error(softError.message)
+          err.code = softError.code
+          err.softUpstreamError = true
+          throw err
+        }
         if (!emitted && !retried) {
           // agy ended the turn without a single answer block, almost always because
           // the agent reached for one of its own built-in tools, which this bridge
@@ -3176,7 +3529,7 @@ class Runtime {
           promptAgain([{ type: 'text', text: CONTINUE_PROMPT }])
           continue
         }
-        const usage = usageChunk(event.result?.usage)
+        const usage = conversation.takeStepUsage(event.result?.usage)
         if (usage) yield usage
         if (!emitted) {
           // agy ended the turn without a single answer block. Never hand the user
@@ -3240,7 +3593,7 @@ function createAdapter(runtime) {
         entry = runtime.catalog.get(model)
       }
       const efforts = Array.isArray(entry.efforts) ? entry.efforts : []
-      const contextWindow = route.contextWindows?.[entry.id] ?? route.contextWindow ?? CONTEXT_WINDOW
+      const contextWindow = resolveContextWindow(route, entry.id)
       return {
         provider,
         id: model,

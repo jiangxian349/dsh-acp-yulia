@@ -25,6 +25,7 @@ import {
 
 const FRESH_OK_MS = 60_000
 const FRESH_ERR_MS = 5_000
+const AUTH_CACHE_MS = 30 * 60_000
 const LOCAL_USAGE_TIMEOUT_MS = 25_000
 
 async function bridgeJson(credentials, route, path, timeoutMs = 120_000) {
@@ -126,13 +127,110 @@ export function parseLocalUsageOutput({ code = 0, stdout = '', stderr = '', spaw
   return { ok: false, kind: 'unknown', error: errText.slice(0, 160) }
 }
 
+/**
+ * Convert reset timestamps emitted by `agy acp` `/usage` (e.g. `2026-12-20 23:25 CST`,
+ * `2026-12-20 15:25 UTC`, `2026-12-20T15:25:24Z`, or `2026-12-20 23:25 +08:00`) into ISO UTC.
+ * Note: local `agy` uses Go `time.Local.Format("2006-01-02 15:04 MST")`, where `CST` on
+ * Asia/Shanghai machines means UTC+8 rather than V8's US Central Time (UTC-6), so bare
+ * non-UTC abbreviations are parsed in the local system timezone.
+ */
+export function parseAcpResetTime(raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  if (/^\d{4}-\d{2}-\d{2}T/.test(text)) {
+    const ms = Date.parse(text)
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : text
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?(?:\s+(.+))?$/.exec(text)
+  if (!m) return text
+  const year = Number(m[1])
+  const month = Number(m[2])
+  const day = Number(m[3])
+  const hour = Number(m[4])
+  const minute = Number(m[5])
+  const second = m[6] ? Number(m[6]) : 0
+  const tz = (m[7] ?? '').trim()
+  if (tz === 'UTC' || tz === 'GMT' || tz === 'Z') {
+    return new Date(Date.UTC(year, month - 1, day, hour, minute, second)).toISOString()
+  }
+  const off = /^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$/i.exec(tz)
+  if (off) {
+    const sign = off[1] === '-' ? -1 : 1
+    const oh = Number(off[2])
+    const om = off[3] ? Number(off[3]) : 0
+    const utcMs = Date.UTC(year, month - 1, day, hour, minute, second) - sign * (oh * 60 + om) * 60_000
+    return new Date(utcMs).toISOString()
+  }
+  // Local Go abbreviation (e.g. CST/JST/PDT) or omitted tz: interpret in local system timezone.
+  const local = new Date(year, month - 1, day, hour, minute, second)
+  return Number.isFinite(local.getTime()) ? local.toISOString() : text
+}
+
+/**
+ * Parse the structured markdown emitted by `agy acp` `/usage` into the same `usage` object
+ * shape produced by `agy -p /usage --output-format json`.
+ */
+export function parseAcpUsageMarkdown(text) {
+  const raw = String(text ?? '').trim()
+  if (!raw) {
+    return { ok: false, kind: 'unparsed', error: 'empty ACP /usage output' }
+  }
+  if (/not signed in|not logged in|invalid_grant|unauthenticated|authentication required|agy login/i.test(raw)) {
+    return { ok: false, kind: 'auth', error: 'agy 登录态已失效，请在终端运行 agy login 重新登录后刷新额度' }
+  }
+  const quotaHeading = /^###\s*Quota\b/im.exec(raw)
+  const section = quotaHeading ? raw.slice(quotaHeading.index + quotaHeading[0].length) : raw
+  const groups = []
+  let current = null
+  for (const line of section.split(/\r?\n/)) {
+    if (quotaHeading && /^###\s+/.test(line.trim())) break
+    const groupMatch = /^\s*[-*]\s+\*\*(.+?)\*\*\s*$/.exec(line)
+    if (groupMatch) {
+      current = { name: groupMatch[1].trim(), description: '', buckets: [] }
+      groups.push(current)
+      continue
+    }
+    if (!current) continue
+    const bucketMatch = /^\s*[-*]\s+([^:]+):\s*(\d+(?:\.\d+)?)%(?:\s*\(\s*resets?\s+([^)]+)\))?/i.exec(line)
+    if (!bucketMatch) continue
+    const label = bucketMatch[1].trim()
+    const pct = Number(bucketMatch[2])
+    const resetRaw = bucketMatch[3] ? bucketMatch[3].trim() : ''
+    const window = /five\s*hour|5\s*h/i.test(label)
+      ? '5h'
+      : /week/i.test(label)
+        ? 'weekly'
+        : label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')
+    current.buckets.push({
+      id: `${current.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${window}`,
+      name: label,
+      description: '',
+      window,
+      remaining_fraction: Math.max(0, Math.min(1, pct / 100)),
+      reset_time: resetRaw ? parseAcpResetTime(resetRaw) : null,
+    })
+  }
+  const nonEmpty = groups.filter((g) => g.buckets.length > 0)
+  if (nonEmpty.length === 0) {
+    return { ok: false, kind: 'unparsed', error: raw.slice(0, 160) }
+  }
+  return {
+    ok: true,
+    usage: {
+      status: 'SUCCESS',
+      command: { name: 'usage', data: { groups: nonEmpty } },
+    },
+  }
+}
+
 function runLocalUsageCli({ agyBinary, proxyUrl = '', timeoutMs = LOCAL_USAGE_TIMEOUT_MS, execFn = null }) {
   if (typeof execFn === 'function') {
     return Promise.resolve(execFn({ agyBinary, proxyUrl, timeoutMs })).then(parseLocalUsageOutput)
   }
   const env = buildProxyEnv(proxyUrl)
   return new Promise((resolve) => {
-    execFile(agyBinary, ['-p', '/usage', '--output-format', 'json'], {
+    // `--no-server` keeps the legacy fallback from spawning a detached shared `agy` server.
+    execFile(agyBinary, ['--no-server', '-p', '/usage', '--output-format', 'json'], {
       env,
       timeout: timeoutMs,
       windowsHide: true,
@@ -149,37 +247,117 @@ function runLocalUsageCli({ agyBinary, proxyUrl = '', timeoutMs = LOCAL_USAGE_TI
   })
 }
 
-/** Collect real-time subscription quota directly from local `agy` CLI (no HTTP quota bridge needed). */
+/** Cached signed-in email per route so repeated quota refreshes do not re-spawn `agy login --status`. */
+const authCache = new Map()
+
+/**
+ * Collect real-time subscription quota for a local route (no HTTP quota bridge needed).
+ * Prefers in-band `agy acp` `/usage` on the isolated `runtime.link` (zero MCP spawns, zero
+ * Windows console flash, ~250ms); falls back to standalone `agy --no-server -p /usage` only
+ * when ACP is unavailable or `deps.execUsage` is injected.
+ */
 export async function collectLocalRoute(route, deps = {}) {
   const label = { id: route.id, provider: route.provider, name: route.providerName }
-  if (!deps.execUsage && !deps.checkAuth && isMockAcpCommand()) {
+  const allowMockQuota = Boolean(deps.allowMockAcp || process.env.DSH_AGY_ALLOW_MOCK_QUOTA === '1')
+  if (!deps.execUsage && !deps.checkAuth && !deps.queryAcpUsage && !allowMockQuota && isMockAcpCommand()) {
     return { ...label, ok: false, error: '当前处于测试桩模式（跳过本机额度查询）' }
   }
 
   const readClash = deps.getClashState ?? getClashState
   const findProxy = deps.discoverActiveProxy ?? discoverActiveProxy
-  const runAuth = deps.checkAuth ?? checkAgyAuth
   const runUsage = deps.execUsage
     ? (opts) => runLocalUsageCli({ ...opts, execFn: deps.execUsage })
     : runLocalUsageCli
 
-  let proxyUrl = ''
-  try {
-    const cfg = doctorConfig()
-    const clash = await readClash(cfg.clash).catch(() => null)
-    const proxy = await findProxy({ clashState: clash, route, doctorCfg: cfg })
-    proxyUrl = proxy.url || ''
-  } catch { /* fall back to process env */ }
+  let proxyPromise
+  const resolveProxyUrl = () => {
+    if (!proxyPromise) {
+      proxyPromise = (async () => {
+        try {
+          const cfg = doctorConfig()
+          const clash = await readClash(cfg.clash).catch(() => null)
+          const proxy = await findProxy({ clashState: clash, route, doctorCfg: cfg })
+          return proxy.url || ''
+        } catch {
+          return ''
+        }
+      })()
+    }
+    return proxyPromise
+  }
 
   const agyBinary = deps.agyBinary ?? resolveAgyBinary({ configured: route.agyBinary })
-  const refreshModelsTask = deps.force && typeof deps.runtime?.refreshModels === 'function'
-    ? deps.runtime.refreshModels({ force: true, reason: 'quota-refresh' }).catch(() => null)
-    : Promise.resolve(null)
-  const [usageRes, authRes] = await Promise.all([
-    runUsage({ agyBinary, proxyUrl }),
-    runAuth({ agyBinary, proxyUrl, timeoutMs: 10_000 }).catch(() => ({ status: 'unknown', ok: false, email: null })),
-    refreshModelsTask,
-  ])
+  const authKey = String(route.id || route.provider || 'primary')
+  const useAuthCache = deps.useAuthCache ?? !deps.checkAuth
+  const cachedAuthEntry = useAuthCache ? authCache.get(authKey) : undefined
+  const hasFreshAuth = Boolean(
+    cachedAuthEntry
+    && cachedAuthEntry.res?.status === 'signed_in'
+    && Date.now() - cachedAuthEntry.at < AUTH_CACHE_MS,
+  )
+  const fetchAuth = async () => {
+    if (hasFreshAuth) return cachedAuthEntry.res
+    if (!deps.checkAuth && isMockAcpCommand()) {
+      return { status: 'signed_in', ok: true, email: null }
+    }
+    const proxyUrl = await resolveProxyUrl()
+    const runAuth = deps.checkAuth ?? checkAgyAuth
+    const res = await runAuth({ agyBinary, proxyUrl, timeoutMs: 10_000 })
+      .catch(() => ({ status: 'unknown', ok: false, email: null }))
+    if (useAuthCache && res?.status === 'signed_in') {
+      authCache.set(authKey, { at: Date.now(), res })
+    }
+    return res
+  }
+
+  const acpQueryFn = !deps.execUsage
+    ? (typeof deps.queryAcpUsage === 'function'
+      ? deps.queryAcpUsage
+      : (typeof deps.runtime?.queryLocalUsage === 'function'
+        ? (opts) => deps.runtime.queryLocalUsage(opts)
+        : null))
+    : null
+
+  let usageRes = null
+  let authRes = null
+  let modelsRefreshedByAcp = false
+
+  if (acpQueryFn) {
+    const [acpRaw, authOut] = await Promise.all([
+      Promise.resolve(acpQueryFn({ refreshModels: Boolean(deps.force) }))
+        .catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) })),
+      fetchAuth(),
+    ])
+    authRes = authOut
+    modelsRefreshedByAcp = Boolean(acpRaw?.modelsRefreshed)
+    if (acpRaw?.ok) {
+      const parsed = parseAcpUsageMarkdown(acpRaw.text)
+      if (parsed.ok) {
+        usageRes = parsed
+      } else if (parsed.kind === 'auth') {
+        authCache.delete(authKey)
+        usageRes = parsed
+      }
+    } else if (acpRaw?.error && /not signed in|not logged in|invalid_grant|unauthenticated|authentication required|agy login/i.test(String(acpRaw.error))) {
+      authCache.delete(authKey)
+      usageRes = { ok: false, kind: 'auth', error: 'agy 登录态已失效，请在终端运行 agy login 重新登录后刷新额度' }
+    }
+  }
+
+  if (!usageRes) {
+    const proxyUrl = await resolveProxyUrl()
+    const refreshModelsTask = deps.force && !modelsRefreshedByAcp && typeof deps.runtime?.refreshModels === 'function'
+      ? deps.runtime.refreshModels({ force: true, reason: 'quota-refresh' }).catch(() => null)
+      : Promise.resolve(null)
+    const [cliUsage, authOut] = await Promise.all([
+      runUsage({ agyBinary, proxyUrl }),
+      authRes ? Promise.resolve(authRes) : fetchAuth(),
+      refreshModelsTask,
+    ])
+    usageRes = cliUsage
+    authRes = authOut
+    if (usageRes?.kind === 'auth') authCache.delete(authKey)
+  }
 
   if (!usageRes.ok) {
     return {
@@ -208,7 +386,7 @@ export async function collectLocalRoute(route, deps = {}) {
   }))
   const account = {
     email: authRes?.email ?? null,
-    auth: authRes?.status === 'signed_in' ? 'google-oauth' : null,
+    auth: authRes?.status === 'signed_in' ? 'google-oauth' : (acpQueryFn ? 'google-oauth' : null),
   }
   return { ...label, ...publicStatus(account, usageRes.usage, models, 'local') }
 }
@@ -220,6 +398,7 @@ const cache = { at: 0, payload: undefined, inFlight: undefined }
 export function invalidateQuotaCache() {
   cache.at = 0
   cache.payload = undefined
+  authCache.clear()
 }
 
 function runtimeForRoute(runtimes, route) {
