@@ -1,6 +1,6 @@
 # dsh-acp-yulia 项目文档
 
-> 版本：**5.10.0**（2026-12-21）· 基于上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）衍生维护
+> 版本：**5.10.1**（2026-12-21）· 基于上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）衍生维护
 >
 > 适用：DeepSeek Harness（DSH）桌面版 / Host 插件；官方 Antigravity CLI（本文实机验证基于 `agy 1.6.1`）。
 > 本文是当前版本的权威说明与**代码索引**（精确到源码文件与行号），覆盖架构、模块符号索引、集成接口、环境变量、模型发现、提示词投递、配置、排障与测试。独立更新日志维护于 [CHANGELOG.md](../CHANGELOG.md)；早期 SSH 阶段设计稿见 [architecture.md](architecture.md)、[configuration.md](configuration.md)、[decisions.md](decisions.md)，冲突处以本文和 `CHANGELOG.md` 为准。

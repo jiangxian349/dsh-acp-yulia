@@ -190,6 +190,14 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
     }
   }
 
+  // 1b. Fail-closed empty response from auxiliary calls (e.g., DSH compaction)
+  if (error?.code === 'EMPTY_RESPONSE' || error?.emptyAuxiliaryResponse) {
+    return {
+      code: 'SERVER',
+      message: trimmed || formatEmptyTurnMessage(),
+    }
+  }
+
   // 2. Doctor proved proxy/network failure as the root cause (takes priority over misleading 401/EOF)
   if (diagRoot === 'proxy_down') {
     const detail = diagnosis?.layers?.l1_infra?.detail || '未检测到运行中的本地代理端口'

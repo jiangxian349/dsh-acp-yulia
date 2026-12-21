@@ -351,6 +351,28 @@ async function handlePrompt(id, params) {
     return
   }
 
+  if (text.includes('KW_EMPTY_ALWAYS') || config.__emptyAlways) {
+    config.__emptyAlways = true
+    chunkText(sessionId, 'agent_thought_chunk', 'Thinking silently with no visible answer...')
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20, thoughtTokens: 20, totalTokens: 100 } } })
+    return
+  }
+
+  if (text.includes('KW_EMPTY_ONCE') && !config.__emptyOnceDone) {
+    config.__emptyOnceDone = true
+    config.__awaitingEmptyNudge = true
+    chunkText(sessionId, 'agent_thought_chunk', 'First attempt silent thought...')
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 20, thoughtTokens: 20, totalTokens: 100 } } })
+    return
+  }
+
+  if (config.__awaitingEmptyNudge) {
+    config.__awaitingEmptyNudge = false
+    chunkText(sessionId, 'agent_message_chunk', `RECOVERED_NUDGE:${text.slice(0, 140)}`)
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 40, outputTokens: 30, totalTokens: 70 } } })
+    return
+  }
+
   if (text.includes('KW_DISCUSS_429')) {
     chunkText(sessionId, 'agent_message_chunk', '根据排查日志，之前出现 ⚠ RESOURCE_EXHAUSTED (code 429) 是因为超大系统提示进入了 _meta 通道，现在改为带内预算后已经恢复正常。')
     send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 45, totalTokens: 165 } } })

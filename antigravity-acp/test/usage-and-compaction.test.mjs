@@ -5,7 +5,7 @@
  */
 import { tmpdir } from 'node:os'
 import { join as joinPath } from 'node:path'
-import { writeFileSync, rmSync } from 'node:fs'
+import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const MOCK_LOG = joinPath(tmpdir(), 'mock-acp-usage-compact.log')
@@ -31,7 +31,10 @@ const {
   resolveContextWindow,
   toDshUsageChunk,
   detectSoftErrorText,
+  isCompactionCheckpointMessage,
+  hasHistoryCompaction,
 } = await import('../index.js')
+const { classifyRepairableError } = await import('../doctor/index.js')
 
 let adapter
 apply({
@@ -229,6 +232,154 @@ async function collectStream(options) {
     'e2e normal answer mentioning 429 finishes cleanly with kind=stop',
     finish?.reason?.kind === 'stop',
     JSON.stringify(finish?.reason),
+  )
+}
+
+// 5) Compaction checkpoint detection & 1-for-1 checkpoint replacement detection
+{
+  const preamble = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.'
+  const sys1 = { role: 'system', content: [{ type: 'text', text: 'System v1' }] }
+  const sys2 = { role: 'system', content: [{ type: 'text', text: 'System v2 (skill catalog updated)' }] }
+  const u1 = { role: 'user', id: 'u-1', content: [{ type: 'text', text: 'do task' }] }
+  const a1 = { role: 'assistant', id: 'a-1', content: [{ type: 'tool-call', id: 'c1', name: 'echo', arguments: '{}' }] }
+  const t1 = { role: 'tool', id: 't-1', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] }
+  const cp1 = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'cp-1' }, content: [{ type: 'text', text: `${preamble}\n\n<compacted-summary>Summary v1</compacted-summary>` }] }
+  const cp2 = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'cp-2' }, content: [{ type: 'text', text: `${preamble}\n\n<compacted-summary>Summary v2</compacted-summary>` }] }
+  const cpNoId1 = { role: 'user', content: [{ type: 'text', text: `${preamble}\n\n<compacted-summary>Summary alpha</compacted-summary>` }] }
+  const cpNoId2 = { role: 'user', content: [{ type: 'text', text: `${preamble}\n\n<compacted-summary>Summary beta</compacted-summary>` }] }
+  record(
+    'isCompactionCheckpointMessage recognizes compact-checkpoint source and <compacted-summary> tags',
+    isCompactionCheckpointMessage(cp1) && isCompactionCheckpointMessage(cpNoId1) && !isCompactionCheckpointMessage(u1),
+  )
+  const baseNormal = [{ role: 'system', id: '', call: '', text: 'System v1', n: 1, hash: 'h1' }, { role: 'user', id: 'u-1', call: '', text: 'do task', n: 1 }]
+  record(
+    'hasHistoryCompaction ignores normal tool continuation and system-only prompt refresh',
+    !hasHistoryCompaction(baseNormal, [sys1, u1, a1, t1]) && !hasHistoryCompaction(baseNormal, [sys2, u1, a1, t1]),
+  )
+  record(
+    'hasHistoryCompaction detects leading history replaced by compaction checkpoint during tool step',
+    hasHistoryCompaction(baseNormal, [sys2, cp1, a1, t1]),
+  )
+  const baseCp1 = [{ role: 'system', id: '', call: '', text: 'System v1', n: 1, hash: 'h1' }, { role: 'user', id: '', call: '', text: preamble.slice(0, 160), n: 1, checkpoint: 'cp-1' }]
+  record(
+    'hasHistoryCompaction detects 1-for-1 compaction checkpoint replacement despite identical 206-char preamble',
+    hasHistoryCompaction(baseCp1, [sys1, cp2]) && hasHistoryCompaction(baseCp1, [sys1, cpNoId2]),
+  )
+  const emptyErr = Object.assign(new Error('empty'), { code: 'EMPTY_RESPONSE', emptyAuxiliaryResponse: true })
+  const classified = classifyRepairableError(emptyErr)
+  record(
+    'classifyRepairableError skips auto-repair and ACP restart on EMPTY_RESPONSE',
+    classified.repairable === false && classified.category === 'empty_response',
+    JSON.stringify(classified),
+  )
+}
+
+// 6) E2E: compaction persistent empty turn must fail closed (never commit error banner as summary)
+{
+  const logBefore = readFileSync(MOCK_LOG, 'utf8').length
+  const chunks = await collectStream({
+    provider: 'antigravity', model: 'gemini-4-neon',
+    tools: [{ name: 'echo', description: 'echo', parameters: { type: 'object', properties: {} } }],
+    messages: [{ role: 'user', id: 'u-empty-c', content: [{ type: 'text', text: 'KW_EMPTY_ALWAYS summarize this' }] }],
+    sessionId: 'compact-empty-fail:compaction', purpose: 'compaction', reasoningEffort: 'medium',
+  })
+  const logDelta = readFileSync(MOCK_LOG, 'utf8').slice(logBefore)
+  const finish = chunks.find((c) => c.type === 'finish')
+  const textDeltas = chunks.filter((c) => c.type === 'text-delta')
+  record(
+    'e2e compaction empty turn fails closed with finish.kind=error, zero text chunks, no tool inventory, clean compaction nudge, and closes ephemeral session',
+    finish?.reason?.kind === 'error'
+      && textDeltas.length === 0
+      && (finish.reason.failure?.message ?? '').includes('本轮未收到模型输出')
+      && !logDelta.includes('<harness_tools>')
+      && logDelta.includes('Output ONLY the plain-text handoff checkpoint summary')
+      && !logDelta.includes('你刚才调用了被禁用的内置工具')
+      && logDelta.includes('session/close'),
+    `kind=${finish?.reason?.kind} textDeltas=${textDeltas.length} close=${logDelta.includes('session/close')}`,
+  )
+}
+
+// 7) E2E: compaction empty turn once recovers cleanly on text-only nudge
+{
+  const chunks = await collectStream({
+    provider: 'antigravity', model: 'gemini-4-neon', tools: [],
+    messages: [{ role: 'user', id: 'u-empty-once', content: [{ type: 'text', text: 'KW_EMPTY_ONCE summarize this' }] }],
+    sessionId: 'compact-empty-recover:compaction', purpose: 'compaction', reasoningEffort: 'medium',
+  })
+  const finish = chunks.find((c) => c.type === 'finish')
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  record(
+    'e2e compaction recovers on single text-only retry nudge without tool accusation',
+    finish?.reason?.kind === 'stop' && text.includes('RECOVERED_NUDGE:Your previous response produced no text'),
+    `kind=${finish?.reason?.kind} text=${text.slice(0, 90)}`,
+  )
+}
+
+// 8) E2E: main turn persistent empty response remains backward-compatible (emits Chinese notice + stop)
+{
+  const chunks = await collectStream({
+    provider: 'antigravity', model: 'gemini-4-neon', tools: [],
+    messages: [{ role: 'user', id: 'u-empty-main', content: [{ type: 'text', text: 'KW_EMPTY_ALWAYS hello' }] }],
+    sessionId: 'main-empty-notice:main', reasoningEffort: 'medium',
+  })
+  const finish = chunks.find((c) => c.type === 'finish')
+  const text = chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  record(
+    'e2e main turn empty response still surfaces user-friendly Chinese notice and stops cleanly',
+    finish?.reason?.kind === 'stop' && text.includes('【本轮未收到模型输出】'),
+    `kind=${finish?.reason?.kind} text=${text.slice(0, 60)}`,
+  )
+}
+
+// 9) E2E: mid-turn DSH compaction between tool steps MUST rebuild lightweight ACP session instead of continuing bloated session
+{
+  const echoTool = { name: 'echo', description: 'echo', parameters: { type: 'object', properties: { probe: { type: 'boolean' } } } }
+  const sysMsg = { role: 'system', content: [{ type: 'text', text: 'Main DSH system prompt' }] }
+  const oldUser = { role: 'user', id: 'old-u1', content: [{ type: 'text', text: 'KW_TOOL:mcp_dsh_echo run echo tool' }] }
+  const logStart = readFileSync(MOCK_LOG, 'utf8').length
+  const step1 = await collectStream({
+    provider: 'antigravity', model: 'gemini-4-neon', tools: [echoTool],
+    messages: [sysMsg, oldUser],
+    sessionId: 'midturn-compact:main', reasoningEffort: 'medium',
+  })
+  const step1Finish = step1.find((c) => c.type === 'finish')
+  const tc = step1.find((c) => c.type === 'block-end' && c.block?.type === 'tool-call')?.block
+  const logAfterStep1 = readFileSync(MOCK_LOG, 'utf8').slice(logStart)
+  const newCount1 = (logAfterStep1.match(/session\/new ->/g) ?? []).length
+
+  // Simulate DSH pre-step compaction replacing oldUser with a compact-checkpoint before delivering the tool result
+  const checkpoint = {
+    role: 'user',
+    source: { kind: 'compact-checkpoint', compactionId: 'cp-midturn-1' },
+    content: [{
+      type: 'text',
+      text: 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context.\n\n<compacted-summary>Earlier 136 turns summarized cleanly.</compacted-summary>',
+    }],
+  }
+  const compactedMessages = [
+    { role: 'system', content: [{ type: 'text', text: 'Main DSH system prompt (post-compaction)' }] },
+    checkpoint,
+    { role: 'assistant', id: 'a-mid', content: [{ type: 'tool-call', id: tc?.id, name: tc?.name, arguments: tc?.arguments }] },
+    { role: 'tool', id: 't-mid', toolCallId: tc?.id, name: tc?.name, content: [{ type: 'text', text: 'echo:compacted-ok' }] },
+  ]
+  const logBeforeStep2 = readFileSync(MOCK_LOG, 'utf8').length
+  const step2 = await collectStream({
+    provider: 'antigravity', model: 'gemini-4-neon', tools: [echoTool],
+    messages: compactedMessages,
+    sessionId: 'midturn-compact:main', reasoningEffort: 'medium',
+  })
+  const logDelta2 = readFileSync(MOCK_LOG, 'utf8').slice(logBeforeStep2)
+  const newCount2 = (logDelta2.match(/session\/new ->/g) ?? []).length
+  const step2Finish = step2.find((c) => c.type === 'finish')
+  record(
+    'e2e mid-turn compaction closes bloated ACP session, opens fresh session, replays checkpoint+tool result with continuation footer',
+    step1Finish?.reason?.kind === 'tool-calls' && Boolean(tc) && newCount1 === 1
+      && newCount2 === 1 && step2Finish?.reason?.kind === 'stop'
+      && logDelta2.includes('Earlier 136 turns summarized cleanly.')
+      && logDelta2.includes('echo:compacted-ok')
+      && logDelta2.includes('ending with the latest tool result(s)')
+      && !logDelta2.includes('Answer ONLY the newest user message: "This is an automatically generated checkpoint'),
+    `new1=${newCount1} new2=${newCount2} finish2=${step2Finish?.reason?.kind}`,
   )
 }
 

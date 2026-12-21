@@ -44,6 +44,9 @@ export function classifyRepairableError(error) {
   const rpcCode = error?.rpcCode
 
   // Non-repairable or already handled cleanly by index.js core recovery:
+  if (error?.code === 'EMPTY_RESPONSE' || error?.emptyAuxiliaryResponse) {
+    return { repairable: false, category: 'empty_response', message }
+  }
   if (message === 'aborted' || text.includes('abort')) {
     return { repairable: false, category: 'aborted', message }
   }

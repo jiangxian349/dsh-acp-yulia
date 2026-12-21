@@ -10,7 +10,8 @@
 
 | 版本 | 日期 | Git 标记 / 提交 | 核心摘要 |
 | --- | --- | --- | --- |
-| `5.10.0` | 2026-12-21 | 本次发版 | 插件更名为 `dsh-acp-yulia` 并补充上游 MIT 声明；全面加固 Windows 换机便携性（`.cmd` 无 `EINVAL`、协议校验代理探测、自建管道隔离、Doctor L3 `agyBinary`、本地真实 `workspace`、自定义 Clash 路径反查与 BOM 清洗、认证代理探测）；含独立代理与消息无响应自动修复；27 组离线测试全通过 |
+| `5.10.1` | 2026-12-21 | 本次发版 | 修复工具步间压缩后 ACP 会话未重建导致的连环重复压缩，以及压缩/辅助调用空回复被当正文写入 `<compacted-summary>` 污染摘要的问题；强化 1-for-1 摘要替换哈希检测、压缩纯文本重试与临时会话回收；27 组离线测试全通过 |
+| `5.10.0` | 2026-12-21 | `v5.10.0` (`d0d8ea9`) | 插件更名为 `dsh-acp-yulia` 并补充上游 MIT 声明；全面加固 Windows 换机便携性（`.cmd` 无 `EINVAL`、协议校验代理探测、自建管道隔离、Doctor L3 `agyBinary`、本地真实 `workspace`、自定义 Clash 路径反查与 BOM 清洗、认证代理探测）；含独立代理与消息无响应自动修复；27 组离线测试全通过 |
 | `5.9.0` | 2026-12-20 | `e4a54b6` | 动态模型与思考强度发现；主系统提示词带内 160KB/120KB 安全预算与冷启动竞态修复 |
 | `5.8.1` | 2026-12-18 | `v5.8.1` (`2965f95`) | 输入框额度角标单击强刷与单飞状态反馈 |
 | `5.8.0` | 2026-12-18 | `v5.8.0` (`43dcf07`) | 原生工具进度可见、`<system-reminder>` 上下文快照去重、MCP `tools/list_changed` 热更新 |
@@ -23,6 +24,15 @@
 | `5.1.0–5.5.13` | 2026-11-08 ～ 11-15 | `f41a425` 等 | 初始 SSH ACP 桥、多路线共享、隧道健康门禁、额度整合、公开包名 `dsh-antigravity-acp` |
 
 ---
+
+## 5.10.1 — 2026-12-21
+
+### 修复与加固
+- **根治工具步间压缩连环重复触发与空回复污染上下文摘要（`index.js`、`errors.js`、`doctor/index.js`、`test/usage-and-compaction.test.mjs`、`test/mock-agy-acp.mjs`）**：
+  - **工具续航阶段检测 DSH 历史压缩并重建轻量化 ACP 会话**：新增 `isCompactionCheckpointMessage()` 与 `hasHistoryCompaction()`，并在 `snapshotOf()` 中为 `<compacted-summary>` 摘要记录独立 `checkpoint` 标识（解决 206 字符固定前言导致 1-for-1 摘要替换在前缀前 160 字截断下无法区分的盲区）。当 DSH 在 `agent/pre-step` 完成历史压缩后，即使当前步处于工具结果续航，插件也会关闭旧的高占用 ACP 会话并重置占用/快照缓存，使用压缩后的短历史重建新 ACP 会话（`renderTranscript()` 同步保留 `[tool-call]` 摘要并使用工具续接尾注），彻底消除“压完占用没降 → 连环二次压缩”的雪崩。
+  - **辅助调用（含 `purpose: "compaction"`）空回复 fail-closed 拦截**：对 `purpose !== "main"` 的调用遇到持续空响应时，不再输出 `【本轮未收到模型输出】` 普通正文，而是抛出 `EMPTY_RESPONSE` 错误中断压缩，让 DSH 安全放弃失败压缩并完整保留既有上下文与旧摘要；`classifyRepairableError()` 跳过对该错误的自动修复，避免触发 L4 共享 ACP 进程重启。
+  - **压缩请求专项优化**：`purpose: "compaction"` 跳过 `<harness_tools>` 清单注入并清空 MCP 工具表；空回复单次重试改发纯文本摘要提示词而非误报“调用被禁用内置工具”；首响应看门狗自动放宽至至少 90s（或用户设置 2 倍，封顶 `IDLE_TIMEOUT_MS`）以减少长摘要深度思考误杀；压缩结束后立即关闭并清理临时 `:compaction` ACP 会话。
+  - **回归验证**：`test/usage-and-compaction.test.mjs` 扩充至 25 项用例，全量 27 组离线测试 100% 通过。
 
 ## 5.10.0 — 2026-12-21
 

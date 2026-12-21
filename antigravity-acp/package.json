@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-yulia",
-  "version": "5.10.0",
+  "version": "5.10.1",
   "license": "MIT",
   "type": "module",
   "description": "Windows-first DeepSeek Harness plugin for Gemini & Claude via official Antigravity ACP (agy acp). Forked from angusggsimid/dsh-antigravity-acp with zero-config local launch, standalone isolated Mihomo/custom proxy, stall & error auto-repair, dynamic model discovery, ACP /usage quota, and Windows portability hardening.",

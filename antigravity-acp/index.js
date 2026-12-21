@@ -1379,15 +1379,26 @@ function fingerprint(tools) {
   return toolFingerprint(tools)
 }
 
+export function isCompactionCheckpointMessage(message) {
+  if (message?.role !== 'user') return false
+  if (message.source?.kind === 'compact-checkpoint') return true
+  const text = textOf(message)
+  return text.includes('<compacted-summary>') && text.includes('</compacted-summary>')
+}
+
 function snapshotOf(messages) {
-  return messages.map((message) => ({
-    role: message.role,
-    id: message.id ?? '',
-    call: toolCallIdOf(message),
-    text: textOf(message).slice(0, 160),
-    n: Array.isArray(message.content) ? message.content.length : 0,
-    ...(message.role === 'system' ? { hash: hashText(systemTextOf(message)) } : {}),
-  }))
+  return (messages ?? []).map((message) => {
+    const isCheckpoint = isCompactionCheckpointMessage(message)
+    return {
+      role: message.role,
+      id: message.id ?? '',
+      call: toolCallIdOf(message),
+      text: textOf(message).slice(0, 160),
+      n: Array.isArray(message.content) ? message.content.length : 0,
+      ...(message.role === 'system' ? { hash: hashText(systemTextOf(message)) } : {}),
+      ...(isCheckpoint ? { checkpoint: String(message.source?.compactionId || hashText(textOf(message))) } : {}),
+    }
+  })
 }
 
 /** True when `previous` is a message-for-message prefix of `messages`. */
@@ -1398,6 +1409,37 @@ function samePrefix(previous, messages) {
     if (JSON.stringify(current[index]) !== JSON.stringify(previous[index])) return false
   }
   return true
+}
+
+/**
+ * True when DSH rewrote or compacted the non-system conversation history since `baseline`
+ * (for example, between tool steps in `agent/pre-step`). Unlike a system-prompt refresh,
+ * history compaction shrinks or replaces earlier messages and MUST rebuild the stateful ACP
+ * session so `agy` drops its bloated pre-compaction context instead of reporting the old
+ * 400K+ occupancy and triggering back-to-back compaction loops.
+ */
+export function hasHistoryCompaction(baseline, messages) {
+  if (!Array.isArray(baseline) || baseline.length === 0) return false
+  const prevNonSys = baseline.filter((entry) => entry?.role !== 'system')
+  const currNonSys = snapshotOf(messages).filter((entry) => entry?.role !== 'system')
+  if (prevNonSys.length > 0) {
+    if (currNonSys.length < prevNonSys.length) return true
+    for (let index = 0; index < prevNonSys.length; index += 1) {
+      const prev = prevNonSys[index]
+      const curr = currNonSys[index]
+      if (
+        curr.role !== prev.role ||
+        curr.call !== prev.call ||
+        curr.text !== prev.text ||
+        (curr.checkpoint ?? '') !== (prev.checkpoint ?? '')
+      ) return true
+    }
+  }
+  const prevCheckpoints = new Set(prevNonSys.map((entry) => entry.checkpoint).filter(Boolean))
+  for (const entry of currNonSys) {
+    if (entry.checkpoint && !prevCheckpoints.has(entry.checkpoint)) return true
+  }
+  return false
 }
 
 function continuationResults(messages, conversation) {
@@ -1542,7 +1584,7 @@ function latestUserRequest(messages, scope = messages) {
   for (const list of [scope, messages]) {
     for (let index = list.length - 1; index >= 0; index -= 1) {
       const message = list[index]
-      if (message?.role === 'user' && !isInjectedUserMessage(message)) return message
+      if (message?.role === 'user' && !isInjectedUserMessage(message) && !isCompactionCheckpointMessage(message)) return message
     }
   }
   return undefined
@@ -1580,16 +1622,31 @@ async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT
     // Old transcripts may still carry a base64 payload the agent pasted before
     // the guard existed; replaying it re-teaches the wrong behaviour.
     if (message.role === 'tool') lines.push(`[tool ${toolCallIdOf(message)}]\n${sanitizeToolText(body)}`)
+    else if (message.role === 'assistant') {
+      const toolCalls = (Array.isArray(message.content) ? message.content : []).filter((b) => b?.type === 'tool-call')
+      const callSummary = toolCalls.length > 0
+        ? toolCalls.map((tc) => `[tool-call ${tc.name || 'tool'} (${tc.id || ''})]`).join('\n')
+        : ''
+      const combined = [body, callSummary].filter(Boolean).join('\n')
+      if (combined) lines.push(`[assistant]\n${combined}`)
+    }
     else if (body) lines.push(`[${message.role}]\n${body}`)
   }
-  const lastUser = latestUserRequest(messages) ?? [...messages].reverse().find((message) => message.role === 'user')
-  const newest = textOf(lastUser).trim().slice(0, 120)
+  const nonTimestamp = source.filter((m) => !(m.role === 'user' && isTurnTimestampReminder(m)))
+  const tailMessage = nonTimestamp[nonTimestamp.length - 1]
+  const lastUser = latestUserRequest(messages)
+  const newest = lastUser ? textOf(lastUser).trim().slice(0, 120) : ''
   const body = tailByBytes(lines.join('\n\n'), maxBytes)
   // After a replay the model sees many turns at once and happily answers the most
   // interesting one. State which message is the actual request.
-  const footer = newest
-    ? `\n\n[The transcript above is context. Answer ONLY the newest user message: "${newest}"]`
-    : ''
+  let footer = ''
+  if (tailMessage?.role === 'tool') {
+    footer = '\n\n[The transcript above is compacted/replayed context ending with the latest tool result(s). Continue the task directly from those tool results without repeating completed steps.]'
+  } else if (newest) {
+    footer = `\n\n[The transcript above is context. Answer ONLY the newest user message: "${newest}"]`
+  } else if (messages.some(isCompactionCheckpointMessage)) {
+    footer = '\n\n[The transcript above contains a compacted checkpoint and recent context. Continue the task directly without acknowledging the checkpoint.]'
+  }
   const blocks = [{ type: 'text', text: (body || '(empty)') + footer }]
   // Preserve file attachments (5.5.15) from recent user turns as absolute-path text blocks.
   const recentUsers = messages.filter((message) => message.role === 'user').slice(-MAX_TRANSCRIPT_IMAGES)
@@ -3202,7 +3259,7 @@ class Runtime {
     if (!applied) conversation.effort = undefined
   }
 
-  #stallTimeoutMs() {
+  #stallTimeoutMs({ isCompaction = false } = {}) {
     const envRaw = process.env.DSH_AGY_STALL_TIMEOUT_MS
     if (envRaw !== undefined && envRaw !== '') {
       const n = Number(envRaw)
@@ -3211,7 +3268,9 @@ class Runtime {
     const cfg = this.doctor?.getConfig?.() ?? doctorConfig()
     const sec = Number(cfg?.stallTimeoutSec ?? DEFAULT_STALL_TIMEOUT_SEC)
     if (!Number.isFinite(sec) || sec <= 0) return 0
-    return Math.round(sec * 1000)
+    const baseMs = Math.round(sec * 1000)
+    if (isCompaction) return Math.min(IDLE_TIMEOUT_MS, Math.max(90_000, baseMs * 2))
+    return baseMs
   }
 
   async *stream(options) {
@@ -3402,17 +3461,32 @@ class Runtime {
         conversation.streaming = false
         conversation.opening = false
         conversation.lastUsed = Date.now()
+        if (options.purpose === 'compaction') {
+          this.conversations.delete(conversation.key)
+          this.tenants.delete(conversation.tenant)
+          this.store.delete(this.persistedKey(conversation.key))
+          await conversation.close().catch(() => {})
+        }
       }
       if (release) release()
     }
   }
 
   async *#streamLocked(conversation, options, { startBlockIndex = 0, forceNewSession = false } = {}) {
-    const tools = options.tools ?? []
+    const isAuxiliary = Boolean(options.purpose && options.purpose !== 'main')
+    const isCompaction = options.purpose === 'compaction'
+    const tools = isCompaction ? [] : (options.tools ?? [])
     const messages = options.messages ?? []
-    const stallTimeoutMs = this.#stallTimeoutMs()
+    const stallTimeoutMs = this.#stallTimeoutMs({ isCompaction })
     conversation.stallTimeoutMs = stallTimeoutMs
-    const continued = continuationResults(messages, conversation)
+    const liveAtEntry = conversation.sessionId !== undefined
+    const historyCompacted = liveAtEntry && hasHistoryCompaction(conversation.baseline, messages)
+    const rawContinued = continuationResults(messages, conversation)
+    const continued = historyCompacted ? undefined : rawContinued
+    if (historyCompacted && rawContinued) {
+      log(this.ctx, `${conversation.key}: DSH compacted history mid-turn; rebuilding lightweight ACP session instead of continuing bloated session`)
+      diag('session.compacted_rebuild', { key: conversation.key, droppedOpenCalls: conversation.openCalls.size })
+    }
     // A new user turn re-probes the tunnel; a tool-result continuation only needs
     // the ssh process to be alive. A 70-step turn must not pay 70 probes.
     await this.ensureReachable({ verify: !continued })
@@ -3434,11 +3508,18 @@ class Runtime {
       // and resend the full input instead.
       const foreignFresh = REPLAY_FOREIGN_TURNS && freshSlice.some((message) => message?.role === 'assistant' && message.source?.provider !== undefined && message.source.provider !== this.route.provider)
       let forceNew = Boolean(forceNewSession)
-      if (live && (!prefixOk || foreignFresh)) {
+      if (live && (!prefixOk || foreignFresh || historyCompacted)) {
         await this.#closeSession(conversation)
         conversation.sessionId = undefined
         conversation.toolKey = ''
         conversation.baseline = []
+        conversation.resetPromptUsage()
+        conversation.lastUsedTokens = undefined
+        conversation.lastContextSize = undefined
+        conversation.advertisedInventoryKey = ''
+        conversation.system = ''
+        conversation.lastSnapshots.clear()
+        conversation.recent.clear()
         forceNew = true
         this.store.delete(this.persistedKey(conversation.key))
       }
@@ -3693,18 +3774,20 @@ class Runtime {
       }
       conversation.tools = tools ?? []
       conversation.toolNames = new Set(conversation.tools.map((tool) => tool.name))
-      const toolDelta = this.toolDelta(conversation, tools)
-      const inventoryKey = [...conversation.toolNames].sort().join('\n')
-      if (toolDelta !== '') {
-        prompt = [{ type: 'text', text: toolDelta }, ...prompt]
-        conversation.advertisedInventoryKey = inventoryKey
-      } else if (conversation.advertisedInventoryKey !== inventoryKey) {
-        // Inject a compact, newline-delimited inventory only when the session starts,
-        // resumes, or changes its tool list — zero repetitive prefix noise on steady turns.
-        const exposed = [...conversation.toolNames].map(exposedName)
-        exposed.push(AWAIT_TOOL, CALL_TOOL)
-        prompt = [{ type: 'text', text: buildCompactToolInventory({ harnessTools: exposed, allowedTools: [...ALLOWED_BUILTIN_TOOLS] }) }, ...prompt]
-        conversation.advertisedInventoryKey = inventoryKey
+      if (!isCompaction) {
+        const toolDelta = this.toolDelta(conversation, tools)
+        const inventoryKey = [...conversation.toolNames].sort().join('\n')
+        if (toolDelta !== '') {
+          prompt = [{ type: 'text', text: toolDelta }, ...prompt]
+          conversation.advertisedInventoryKey = inventoryKey
+        } else if (conversation.advertisedInventoryKey !== inventoryKey) {
+          // Inject a compact, newline-delimited inventory only when the session starts,
+          // resumes, or changes its tool list — zero repetitive prefix noise on steady turns.
+          const exposed = [...conversation.toolNames].map(exposedName)
+          exposed.push(AWAIT_TOOL, CALL_TOOL)
+          prompt = [{ type: 'text', text: buildCompactToolInventory({ harnessTools: exposed, allowedTools: [...ALLOWED_BUILTIN_TOOLS] }) }, ...prompt]
+          conversation.advertisedInventoryKey = inventoryKey
+        }
       }
       dispatchPrompt(prompt)
     }
@@ -3745,14 +3828,21 @@ class Runtime {
           // the agent reached for one of its own built-in tools, which this bridge
           // refuses. Nudge it once onto the harness tools instead of showing nothing.
           const tried = [...conversation.builtinCalls, ...conversation.refusals]
-          log(this.ctx, `empty turn, retrying once; tried=${tried.join(',') || 'none'}`)
-          diag('turn.empty', { stopReason: event.result?.stopReason, tried, retrying: true })
+          log(this.ctx, `empty turn (purpose=${options.purpose ?? 'main'}), retrying once; tried=${tried.join(',') || 'none'}`)
+          diag('turn.empty', { purpose: options.purpose ?? 'main', stopReason: event.result?.stopReason, tried, retrying: true })
           retried = true
           conversation.builtinCalls = []
           conversation.refusals = []
           conversation.resetBlocks()
           conversation.index = Math.max(conversation.index, startBlockIndex)
-          promptAgain([{ type: 'text', text: `${TOOL_RULES}\n\n你刚才调用了被禁用的内置工具，那一轮没有任何回答。请改用上面的工具重做这一步；不需要工具就直接用文字回答。` }])
+          const nudge = isCompaction
+            ? 'Your previous response produced no text. Output ONLY the plain-text handoff checkpoint summary requested above, with no tool calls.'
+            : isAuxiliary
+              ? 'Your previous response produced no visible text. Output ONLY the requested plain-text response directly, without calling any tools.'
+              : tried.length > 0
+                ? `${TOOL_RULES}\n\n你刚才调用了被禁用的内置工具，那一轮没有任何回答。请改用上面的工具重做这一步；不需要工具就直接用文字回答。`
+                : '上一轮未返回可见内容。请直接给出回答，或调用所需工具继续完成当前任务。'
+          promptAgain([{ type: 'text', text: nudge }])
           continue
         }
         // The agent stopped on the output cap: continue in the same ACP session
@@ -3769,13 +3859,22 @@ class Runtime {
         const usage = conversation.takeStepUsage(event.result?.usage)
         if (usage) yield usage
         if (!emitted) {
-          // agy ended the turn without a single answer block. Never hand the user
-          // an empty turn: say what the agent tried and refused.
           const stop = event.result?.stopReason ?? 'unknown'
           const tried = [...conversation.builtinCalls, ...conversation.refusals]
-          log(this.ctx, `empty turn: stopReason=${stop} tried=${tried.join(',') || 'none'} reasoning=${conversation.reasoningChars}`)
-          const index = conversation.index
+          log(this.ctx, `empty turn (purpose=${options.purpose ?? 'main'}): stopReason=${stop} tried=${tried.join(',') || 'none'} reasoning=${conversation.reasoningChars}`)
           const text = formatEmptyTurnMessage({ stopReason: stop, tried, reasoningChars: conversation.reasoningChars })
+          // Auxiliary callers (especially DSH compaction) MUST fail closed on empty output:
+          // emitting a synthetic Chinese notice as normal text causes DSH to commit that error
+          // banner as a durable `<compacted-summary>`, wiping out hundreds of summarized turns.
+          if (isAuxiliary) {
+            diag('turn.empty_auxiliary_error', { purpose: options.purpose, stopReason: stop, tried, reasoningChars: conversation.reasoningChars })
+            const err = new Error(text)
+            err.code = 'EMPTY_RESPONSE'
+            err.emptyAuxiliaryResponse = true
+            throw err
+          }
+          // Main chat turn: never hand the user a blank turn; surface structured guidance.
+          const index = conversation.index
           yield { type: 'block-start', index, blockType: 'text' }
           yield { type: 'text-delta', index, text }
           yield { type: 'block-end', index, block: { type: 'text', text } }

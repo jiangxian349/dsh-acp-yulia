@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-> **Updated 2026-12-21 (v5.10.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).
+> **Updated 2026-12-21 (v5.10.1):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).
 >
 > **Upstream Attribution:** `dsh-acp-yulia` is a Windows-first fork of [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp) (MIT License, branched from commit `7ea843d`). Original MIT copyright and commit history are preserved. Major additions include zero-config native Windows `agy` launch, standalone isolated Mihomo/custom proxy with zero-restart hot switching, first-response stall watchdog & L1–L4 auto-repair, dynamic model/effort discovery, per-step usage diffing, in-band ACP `/usage` quota, Chinese UI/errors, and cross-machine Windows portability hardening.
 

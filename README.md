@@ -4,7 +4,7 @@
 
 面向 Windows 开箱即用的 DeepSeek Harness（DSH）插件，通过官方 Antigravity CLI（`agy acp`）将 Gemini / Claude 模型接入 DSH。模型请求由官方进程持有登录态发出；读文件、写文件、运行代码等工具仍在运行 DSH 的本机执行。
 
-> 当前版本 **5.10.0**（2026-12-21）。完整的架构、动态模型发现、独立代理、自动诊断修复、提示词预算、缓存、排障与版本演进见 [docs/project-guide.md](docs/project-guide.md)。
+> 当前版本 **5.10.1**（2026-12-21）。完整的架构、动态模型发现、独立代理、自动诊断修复、提示词预算、缓存、排障与版本演进见 [docs/project-guide.md](docs/project-guide.md)。
 
 ## 上游声明与致谢
 
