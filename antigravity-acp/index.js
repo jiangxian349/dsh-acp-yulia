@@ -90,12 +90,14 @@ function parsePositiveInt(value) {
   return Number.isSafeInteger(n) && n > 0 ? n : undefined
 }
 // agy 1.5.21+ reports raw model capacity (1,048,576 for Gemini, 1,000,000 for Claude)
-// via `usage_update.size`, while agy's internal auto-compaction checkpointer may run
-// at a lower ceiling (e.g. 512,000 for Gemini Neon). Keep an explicit env/config cap
-// authoritative instead of letting `usage_update.size` overwrite it upward.
+// via `usage_update.size`, while agy's internal auto-compaction checkpointer runs at
+// ~512,000 for Gemini models. Default Gemini models to a 512,000 ceiling out of the box
+// so DSH preempts agy's hidden internal compaction on every machine (zero env config),
+// while keeping explicit user overrides (`contextWindows`, `contextWindow`, or
+// `DSH_AGY_CONTEXT_WINDOW`) authoritative.
 const DEFAULT_CONTEXT_WINDOW = 1_048_576
+export const DEFAULT_GEMINI_CONTEXT_WINDOW = 512_000
 const EXPLICIT_CONTEXT_WINDOW = parsePositiveInt(process.env.DSH_AGY_CONTEXT_WINDOW)
-const CONTEXT_WINDOW = EXPLICIT_CONTEXT_WINDOW ?? DEFAULT_CONTEXT_WINDOW
 /** Automatic long-decode continuations when the agent stops on `max_tokens`. */
 const MAX_CONTINUATIONS = Number(process.env.DSH_AGY_CONTINUATIONS ?? 3)
 const CONTINUE_PROMPT = 'Continue exactly where your previous output stopped. Do not repeat any earlier text.'
@@ -1878,12 +1880,26 @@ export function toDshUsageChunk(raw, { prevCumulative = undefined, usedCeiling =
   }
 }
 
+/** True when `modelId` belongs to the Gemini model family (e.g. `gemini-4-neon`, `gemini-helium`). */
+export function isGeminiModel(modelId) {
+  const key = String(modelId || '').trim()
+  return /(?:^|[\s/_-])gemini(?=$|[\s/_-]|[0-9])/i.test(key)
+}
+
 /**
  * Resolve the effective context window exposed to DSH for a route/model.
- * Explicit user overrides (route config or `DSH_AGY_CONTEXT_WINDOW`) act as an
- * authoritative ceiling that `usage_update.size` cannot raise (e.g. keeping a 512K
- * compaction-aligned ceiling even when agy advertises a 1M raw window), while still
- * clamping downward if the agent reports an even smaller true capacity.
+ *
+ * Precedence:
+ * 1. Explicit user override (`route.configuredContextWindows[model]` >
+ *    `route.configuredContextWindow` > `DSH_AGY_CONTEXT_WINDOW`) — authoritative
+ *    ceiling (clamps downward if the agent reports a smaller true capacity, and
+ *    allows power users to opt a Gemini model above 512K explicitly).
+ * 2. Built-in Gemini default (`DEFAULT_GEMINI_CONTEXT_WINDOW = 512_000`) — keeps
+ *    DSH ahead of agy's internal ~512K auto-compaction checkpointer out of the box
+ *    on every machine without requiring env vars, while clamping downward if agy
+ *    reports an even smaller window.
+ * 3. Non-Gemini models (e.g. Claude) — adopt `usage_update.size` when reported,
+ *    otherwise fall back to `DEFAULT_CONTEXT_WINDOW` (1,048,576).
  */
 export function resolveContextWindow(route, modelId, options = {}) {
   const explicitEnv = Object.hasOwn(options, 'explicitEnv') ? options.explicitEnv : EXPLICIT_CONTEXT_WINDOW
@@ -1897,6 +1913,9 @@ export function resolveContextWindow(route, modelId, options = {}) {
     ?? parsePositiveInt(route?.contextWindow)
   if (explicit !== undefined) {
     return reported !== undefined ? Math.min(explicit, reported) : explicit
+  }
+  if (isGeminiModel(key)) {
+    return reported !== undefined ? Math.min(DEFAULT_GEMINI_CONTEXT_WINDOW, reported) : DEFAULT_GEMINI_CONTEXT_WINDOW
   }
   return reported ?? DEFAULT_CONTEXT_WINDOW
 }

@@ -28,6 +28,7 @@ Object.assign(process.env, {
 
 const {
   apply,
+  isGeminiModel,
   resolveContextWindow,
   toDshUsageChunk,
   detectSoftErrorText,
@@ -61,6 +62,26 @@ function validDshUsage(u) {
 
 // --- Unit assertions: resolveContextWindow ---
 {
+  record(
+    'isGeminiModel identifies Gemini family models without matching Claude/GPT/empty',
+    isGeminiModel('gemini-4-neon') && isGeminiModel('gemini-4-carbon') && isGeminiModel('gemini-4-hydrogen')
+      && isGeminiModel('gemini-helium') && isGeminiModel('gemini-pro-orchestrator-neon')
+      && isGeminiModel('google/gemini-2.5-pro')
+      && !isGeminiModel('claude-opus-5-5') && !isGeminiModel('claude-sonnet-5-5') && !isGeminiModel('gpt-5') && !isGeminiModel(''),
+  )
+
+  const w0 = resolveContextWindow({}, 'gemini-4-neon', { explicitEnv: undefined })
+  record('zero-config Gemini defaults to 512K before any usage_update', w0 === 512_000, String(w0))
+
+  const w0b = resolveContextWindow({ reportedContextWindows: { 'gemini-4-neon': 1_048_576 } }, 'gemini-4-neon', { explicitEnv: undefined })
+  record('zero-config Gemini stays capped at 512K when agent reports 1M', w0b === 512_000, String(w0b))
+
+  const w0c = resolveContextWindow({ reportedContextWindows: { 'gemini-tiny': 128_000 } }, 'gemini-tiny', { explicitEnv: undefined })
+  record('zero-config Gemini still clamps down when agent reports smaller window', w0c === 128_000, String(w0c))
+
+  const w0d = resolveContextWindow({ configuredContextWindows: { 'gemini-4-neon': 1_048_576 }, reportedContextWindows: { 'gemini-4-neon': 1_048_576 } }, 'gemini-4-neon', { explicitEnv: undefined })
+  record('explicit route config can intentionally raise Gemini above built-in 512K default', w0d === 1_048_576, String(w0d))
+
   const w1 = resolveContextWindow({ reportedContextWindows: { 'gemini-4-neon': 1_048_576 } }, 'gemini-4-neon', { explicitEnv: 512_000 })
   record('explicit env 512K ceiling is NOT raised by 1M usage_update.size', w1 === 512_000, String(w1))
 
@@ -70,8 +91,8 @@ function validDshUsage(u) {
   const w3 = resolveContextWindow({ configuredContextWindows: { 'gemini-4-neon': 400_000 }, reportedContextWindows: { 'gemini-4-neon': 1_048_576 } }, 'gemini-4-neon', { explicitEnv: 512_000 })
   record('per-model route config overrides env ceiling', w3 === 400_000, String(w3))
 
-  const w4 = resolveContextWindow({ reportedContextWindows: { 'gemini-4-neon': 2_097_152 } }, 'gemini-4-neon', { explicitEnv: undefined })
-  record('without explicit override, reported agent size is adopted', w4 === 2_097_152, String(w4))
+  const w4 = resolveContextWindow({ reportedContextWindows: { 'claude-opus-5-5': 2_097_152 } }, 'claude-opus-5-5', { explicitEnv: undefined })
+  record('without explicit override, non-Gemini adopts reported agent size', w4 === 2_097_152, String(w4))
 }
 
 // --- Unit assertions: toDshUsageChunk ---

@@ -4,9 +4,10 @@ import { join as joinPath } from 'node:path'
  * Context-window adoption.
  *
  * agy ≥1.5.21 streams `usage_update {used, size}` for the live session and returns
- * per-turn token usage in the prompt result. The adapter must report the size the
- * agent states (1,048,576 on 1.5.21, not the old 256k default) so DSH computes
- * context occupancy against the real window, and must forward the token usage.
+ * per-turn token usage in the prompt result. Gemini models default out of the box
+ * to a 512,000 ceiling (matching agy's internal checkpointer so DSH preempts hidden
+ * compaction on every machine without env vars), while non-Gemini models default to
+ * 1M and adopt the agent-reported `usage_update.size`. Token usage must be forwarded.
  */
 import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -43,8 +44,11 @@ const record = (name, ok, detail) => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  — ${detail}` : ''}`)
 }
 
-const before = await adapter.resolveModel('antigravity', 'gemini-4-hydrogen')
-record('default context window is 1M', before.context?.contextWindow === 1_048_576, String(before.context?.contextWindow))
+const beforeGemini = await adapter.resolveModel('antigravity', 'gemini-4-hydrogen')
+record('Gemini default context window is 512K with zero config', beforeGemini.context?.contextWindow === 512_000, String(beforeGemini.context?.contextWindow))
+
+const beforeClaude = await adapter.resolveModel('antigravity', 'claude-opus-5-5')
+record('non-Gemini default context window is 1M', beforeClaude.context?.contextWindow === 1_048_576, String(beforeClaude.context?.contextWindow))
 
 const controller = new AbortController()
 const timer = setTimeout(() => controller.abort(), 25_000)
@@ -60,8 +64,22 @@ try {
 
 record('token usage is forwarded', usage !== undefined && usage.inputTokens > 0, JSON.stringify(usage))
 
-const after = await adapter.resolveModel('antigravity', 'gemini-4-hydrogen')
-record('adopts the size the agent reports', after.context?.contextWindow === 2097152, String(after.context?.contextWindow))
+const afterGemini = await adapter.resolveModel('antigravity', 'gemini-4-hydrogen')
+record('Gemini stays capped at 512K even when agent reports 2M', afterGemini.context?.contextWindow === 512_000, String(afterGemini.context?.contextWindow))
+
+const controller2 = new AbortController()
+const timer2 = setTimeout(() => controller2.abort(), 25_000)
+try {
+  const stream2 = adapter.stream({
+    provider: 'antigravity', model: 'claude-opus-5-5',
+    messages: [{ role: 'user', id: 'u2', content: [{ type: 'text', text: 'hello claude' }] }],
+    tools: [], sessionId: 'context-claude:main', reasoningEffort: 'medium', signal: controller2.signal,
+  })
+  for await (const _chunk of stream2) { /* drain */ }
+} finally { clearTimeout(timer2) }
+
+const afterClaude = await adapter.resolveModel('antigravity', 'claude-opus-5-5')
+record('non-Gemini adopts the size the agent reports', afterClaude.context?.contextWindow === 2097152, String(afterClaude.context?.contextWindow))
 
 const failed = results.filter((r) => !r.ok)
 console.log(`\n${results.length - failed.length}/${results.length} passed`)

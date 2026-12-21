@@ -10,7 +10,8 @@
 
 | 版本 | 日期 | Git 标记 / 提交 | 核心摘要 |
 | --- | --- | --- | --- |
-| `5.10.1` | 2026-12-21 | 本次发版 | 修复工具步间压缩后 ACP 会话未重建导致的连环重复压缩，以及压缩/辅助调用空回复被当正文写入 `<compacted-summary>` 污染摘要的问题；强化 1-for-1 摘要替换哈希检测、压缩纯文本重试与临时会话回收；27 组离线测试全通过 |
+| `5.10.2` | 2026-12-21 | 本次发版 | 内置 Gemini 系列模型默认 512K 上下文窗口上限（`DEFAULT_GEMINI_CONTEXT_WINDOW = 512_000`），换机零配置即可让 DSH 抢先接管压缩，同时保持 Claude 等非 Gemini 模型采用上游窗口并保留显式配置覆盖能力；27 组离线测试全通过 |
+| `5.10.1` | 2026-12-21 | `v5.10.1` (`f9a9d52`) | 修复工具步间压缩后 ACP 会话未重建导致的连环重复压缩，以及压缩/辅助调用空回复被当正文写入 `<compacted-summary>` 污染摘要的问题；强化 1-for-1 摘要替换哈希检测、压缩纯文本重试与临时会话回收；27 组离线测试全通过 |
 | `5.10.0` | 2026-12-21 | `v5.10.0` (`d0d8ea9`) | 插件更名为 `dsh-acp-yulia` 并补充上游 MIT 声明；全面加固 Windows 换机便携性（`.cmd` 无 `EINVAL`、协议校验代理探测、自建管道隔离、Doctor L3 `agyBinary`、本地真实 `workspace`、自定义 Clash 路径反查与 BOM 清洗、认证代理探测）；含独立代理与消息无响应自动修复；27 组离线测试全通过 |
 | `5.9.0` | 2026-12-20 | `e4a54b6` | 动态模型与思考强度发现；主系统提示词带内 160KB/120KB 安全预算与冷启动竞态修复 |
 | `5.8.1` | 2026-12-18 | `v5.8.1` (`2965f95`) | 输入框额度角标单击强刷与单飞状态反馈 |
@@ -24,6 +25,15 @@
 | `5.1.0–5.5.13` | 2026-11-08 ～ 11-15 | `f41a425` 等 | 初始 SSH ACP 桥、多路线共享、隧道健康门禁、额度整合、公开包名 `dsh-antigravity-acp` |
 
 ---
+
+## 5.10.2 — 2026-12-21
+
+### 修复与优化
+- **内置 Gemini 系列默认 512K 上下文上限（`index.js`、`test/context-window.test.mjs`、`test/usage-and-compaction.test.mjs`）**：
+  - 新增 `DEFAULT_GEMINI_CONTEXT_WINDOW = 512_000` 与 `isGeminiModel()`，并在 `resolveContextWindow()` 中将 Gemini 系列模型（`gemini-*`）在零配置情况下默认锁定为 `512,000` 上限（若上游报告更小窗口仍向下收敛），消除新机器未手动配置 `DSH_AGY_CONTEXT_WINDOW=512000` 环境变量时 Gemini 退回 1M 窗口、被底层 `agy` 在 ~512K 偷偷内部压缩的换机漏洞。
+  - 非 Gemini 模型（如 `claude-opus-5-5`、`claude-sonnet-5-5`）不受影响，仍默认 1M 并采纳上游 `usage_update.size`。
+  - 保留显式配置优先权：用户在 `antigravity-acp.local.json` 的 `contextWindow` / `contextWindows` 或 `DSH_AGY_CONTEXT_WINDOW` 中显式指定数值时，仍可按需调低或主动调高（如显式启用 1M）。
+  - 更新 `test/context-window.test.mjs`（5/5 通过）并扩充 `test/usage-and-compaction.test.mjs`（30/30 通过），全量 27 组离线测试全部通过。
 
 ## 5.10.1 — 2026-12-21
 
