@@ -1,29 +1,46 @@
-# dsh-acp-yulia（Antigravity ACP）
+# dsh-acp-yulia
 
-[English](README.en.md) · [完整项目文档](docs/project-guide.md) · [CHANGELOG](CHANGELOG.md)
+[![Release](https://img.shields.io/github/v/release/jiangxian349/dsh-acp-yulia?label=release)](https://github.com/jiangxian349/dsh-acp-yulia/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/platform-Windows%20%7C%20SSH-0078D6)
 
-面向 Windows 开箱即用的 DeepSeek Harness（DSH）插件，通过官方 Antigravity CLI（`agy acp`）将 Gemini / Claude 模型接入 DSH。模型请求由官方进程持有登录态发出；读文件、写文件、运行代码等工具仍在运行 DSH 的本机执行。
+[快速安装](#快速安装) · [核心亮点](#核心亮点) · [可选配置](#可选配置) · [常见问题](#常见问题) · [完整技术文档](docs/project-guide.md) · [更新日志](CHANGELOG.md) · [English](README.en.md)
 
-> 当前版本 **5.10.2**（2026-12-21）。完整的架构、动态模型发现、独立代理、自动诊断修复、提示词预算、缓存、排障与版本演进见 [docs/project-guide.md](docs/project-guide.md)。
+> **把官方 Antigravity CLI（`agy`）里的 Gemini / Claude 模型直接接入 DeepSeek Harness（DSH），Windows 零配置开箱即用。**  
+> 模型请求由官方进程发出，文件读写、终端与代码工具全部留在你自己的电脑上运行。
 
-## 上游声明与致谢
+---
 
-- **上游项目**：本插件（`dsh-acp-yulia`）基于开源项目 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT License，基线提交 `7ea843d` / v5.5.x）衍生并持续维护，完整保留上游 MIT 版权与历史提交记录。
-- **本衍生版主要增强（Windows 优先）**：零配置 Windows 本机原生直启 `agy`（含 `.cmd` / 中文空格路径 / 自定义安装目录兼容）、免开系统代理的插件独立代理（独享隔离 Mihomo 内核 / 借用 Clash / 自定义 HTTP & SOCKS5 / 直连热切换）、消息无响应看门狗与 L1–L4 自动诊断修复、动态模型与思考强度发现、逐 step 用量差分与上下文窗口锁定、ACP 原生 `/usage` 零弹窗额度读取、中文化设置页与报错指引，以及全链路换机可移植性加固。
-- **协议与架构参考**：独立代理模块为零依赖自研，实现思路参考了 [`apify/proxy-chain`](https://github.com/apify/proxy-chain)（Apache-2.0）、[`oyyd/http-proxy-to-socks`](https://github.com/oyyd/http-proxy-to-socks)（MIT）、[`yuaotian/antigravity-proxy`](https://github.com/yuaotian/antigravity-proxy)（BSD-2-Clause）与 [`Rain-kl/PoolX`](https://github.com/Rain-kl/PoolX)（MIT），对应出处已在源码文件头注明。
+## 快速安装
 
-## 核心能力
+### 安装前准备
 
-- **动态模型与思考强度**：不再硬编码模型列表或每模型档位。启动时从官方 `agy` 的 ACP 能力实时探测，并用磁盘缓存加速后续启动；运行中被动吸收上游变化，设置页可一键刷新模型。某条路线也可通过 `staticModels: true` 固定为本地配置。
-- **Windows 零配置本机直启（兼容 SSH）**：默认零配置本机原生直启 `agy.exe` / `agy.cmd`（无需 Git Bash、兼容中文与空格路径、支持自定义 `agyBinary`）；也保留远端 SSH 路线支持。隔离 `--gemini-dir` 与 `dsh-bridge` agent，不干扰系统原有 CLI 配置。
-- **工具仍在本机**：插件启动 MCP 桥，`agy` 通过回环或反向隧道调用 DSH 工具。支持工具列表热更新、原生工具实时进度、附件按类型分流和精确白名单权限。
-- **独立代理、自动诊断与额度**：内置本地中转网关支持 4 档独立代理模式（独享 Mihomo 节点 / 借用后台 Clash / 自定义 HTTP & SOCKS5 / 直连）零重启热切换，免开 Windows 系统代理；默认 45 秒首响应无输出看门狗 + 报错触发 L1–L4 自动诊断修复与单次无感重试；优先通过常驻 ACP `/usage`（零弹窗）显示五小时/周额度，点击输入框徽章可强刷。
-- **会话恢复与上下文保护**：DSH 会话映射到独立 ACP 会话，空闲回收后优先 `session/resume` 零重放恢复；逐 step 差分上报 token 用量并锁定上下文窗口上限，拦截 429/5xx 软错误避免破坏摘要压缩。
-- **安全提示词预算**：DSH 主系统提示词以普通带内消息发送，不塞进大块未公开 `_meta`（实测大块注入会触发 EOF/HTTP 429）。系统提示上限 120 KB，与历史共享约 160 KB 总预算；超长时保留开头 Timeline/memory 与结尾说明，中段省略。
+1. 已安装并登录官方 Antigravity CLI（在终端运行 `agy login` 完成 Google 登录）。
+2. 已安装 DeepSeek Harness（Node.js `>= 20.12.0`）。
 
-## 安装
+### 方式一：一键命令安装（推荐）
 
-在 DSH profile 的 `package.json` 中把插件加入 `dependencies` 与 `dsh.profile.bundles`：
+在终端运行以下命令即可安装到 DSH 桌面版（默认 profile 为 `desktop`）：
+
+```bash
+dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia
+```
+
+如需安装指定 Release 版本：
+
+```bash
+dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v5.10.2
+```
+
+> 如果你使用的是其他 profile，把命令里的 `desktop` 替换成你的 profile 名称即可。
+
+### 方式二：在 DSH 桌面端安装
+
+- 打开 DSH **设置 → 插件（Plugins）→ 添加插件（Add plugin）**，填入 `github:jiangxian349/dsh-acp-yulia`（或从 [Releases](https://github.com/jiangxian349/dsh-acp-yulia/releases) 下载压缩包解压后选择本地目录）。
+- 也可以直接在 DSH 对话框中让 AI 助手帮你安装：`帮我安装插件 github:jiangxian349/dsh-acp-yulia`。
+
+<details>
+<summary>方式三：手动编辑 profile 的 package.json（可选）</summary>
+
+在你的 DSH profile 目录的 `package.json` 中加入：
 
 ```json
 {
@@ -38,15 +55,34 @@
 }
 ```
 
-命令行等价于 `dsh plugin --profile <profile> add github:jiangxian349/dsh-acp-yulia`。桌面版 profile 名是 `desktop`。装完或更新 Host 侧插件后需要重新加载 DSH；只刷新页面不够。
+</details>
 
-本机开发可把依赖 `link:` 指向仓库根目录或 `antigravity-acp/`。插件与上游沿用同一份本机私有配置文件 `~/.dsh/antigravity-acp.local.json` 与缓存目录 `~/.dsh/cache/antigravity-acp/`，旧用户切换过来无需重新配置。
+### 生效方式
 
-## 配置
+安装或更新完成后，**完全重新加载 / 重启 DSH**（仅刷新网页不够）。重启后无需任何额外配置，直接在模型下拉菜单中选择 Gemini / Claude 即可开始对话。
 
-复制 [`antigravity-acp.local.example.json`](antigravity-acp.local.example.json) 为 `~/.dsh/antigravity-acp.local.json` 后按需修改；不要提交个人主机、密钥或令牌。多路线写在 `routes` 数组中。
+---
 
-本机零配置示例（有官方 `agy` 登录即可，模型由上游动态发现）：
+## 核心亮点
+
+| 特性 | 说明 |
+| --- | --- |
+| **Windows 开箱即用** | 自动识别本机 `agy.exe` / `agy.cmd`，兼容中文与空格路径，无需 Git Bash，零配置直连；同时也保留远端 SSH 路线。 |
+| **独立代理，免开系统代理** | 内置本地代理网关，支持 **独享 Mihomo 节点 / 借用后台 Clash / 自定义 HTTP & SOCKS5 / 直连** 4 种模式，设置页零重启热切换，不影响电脑其他软件。 |
+| **卡死与报错自动修复** | 发消息后默认 45 秒无输出或遇到网络/地区/节点错误时，自动触发诊断修复、切换节点并无感重试，告别干等。 |
+| **模型与思考强度自动同步** | 启动时自动向官方 `agy` 探测最新可用模型与思考档位，无需手动维护列表，设置页可一键刷新。 |
+| **实时额度显示** | 输入框旁实时显示 5 小时与每周订阅额度，点击徽章即可强制刷新，全程无弹窗打扰。 |
+| **长对话更稳** | 默认锁定安全上下文窗口（Gemini 默认 512K 阈值），空闲回收后自动恢复原会话，文件与代码工具始终在本机执行。 |
+
+---
+
+## 可选配置
+
+**默认情况不需要任何配置文件。**
+
+只有当你需要配置多账号/多路线、指定自定义 `agy` 路径、固定静态模型列表，或连接远端 SSH 主机时，才需要复制 [`antigravity-acp.local.example.json`](antigravity-acp.local.example.json) 为 `~/.dsh/antigravity-acp.local.json` 并按需修改（请勿提交个人主机、密钥或令牌）。
+
+最简本机配置示例：
 
 ```json
 {
@@ -61,39 +97,55 @@
 }
 ```
 
-常用开关：
+<details>
+<summary>展开查看常用环境变量与进阶开关</summary>
 
 | 配置 / 环境变量 | 说明 |
 | --- | --- |
-| `DSH_AGY_DYNAMIC_MODELS=0` 或路线 `staticModels: true` | 关闭动态发现，只使用 `models` / `modelId` 静态配置 |
-| `DSH_AGY_MODELS_TTL_MS` | 模型目录 TTL，默认 300000 ms；到期只在查询模型时后台刷新 |
-| `DSH_AGY_REPLAY_BYTES` | 带内提示词预算基准，默认 160000 字节；系统提示封顶 120000 |
-| `DSH_AGY_META_SYSTEM_PROMPT=0` | 不发送短的一次性 `options.system` 到 `_meta`；主系统提示词始终带内 |
+| `DSH_AGY_DYNAMIC_MODELS=0` 或路线 `staticModels: true` | 关闭动态模型发现，仅使用本地静态 `models` / `modelId` |
+| `DSH_AGY_MODELS_TTL_MS` | 模型目录缓存 TTL，默认 `300000` ms |
+| `DSH_AGY_STALL_TIMEOUT_MS` | 首响应卡死看门狗超时，默认 `45000` ms（也可在设置页直接调整） |
+| `DSH_AGY_REPLAY_BYTES` | 带内提示词预算基准，默认 `160000` 字节（系统提示封顶 `120000`） |
+| `DSH_AGY_META_SYSTEM_PROMPT=0` | 禁止向 `_meta` 发送短的 `options.system` |
 
-完整字段、环境变量与缓存路径见 [docs/project-guide.md](docs/project-guide.md)；历史 SSH 阶段字段另见 [docs/configuration.md](docs/configuration.md)。
+完整字段、缓存路径与架构细节见 [docs/project-guide.md](docs/project-guide.md)。
 
-## 开发与测试
+</details>
+
+---
+
+## 常见问题
+
+- **安装后模型列表里看不到 Gemini / Claude？**  
+  请确认已**重启 DSH**（仅刷新页面不会加载 Host 侧插件），并在终端执行过 `agy login`。
+- **不想开 Windows 系统代理，怎么让插件走代理？**  
+  打开 DSH 设置中的插件面板，直接选择「独享 Mihomo」「借用 Clash」或填写自定义 HTTP / SOCKS5 代理地址，即时生效无需重启。
+- **之前用过上游 `dsh-antigravity-acp`，切过来需要重新配置吗？**  
+  不需要。本插件沿用同一份 `~/.dsh/antigravity-acp.local.json` 与 `~/.dsh/cache/antigravity-acp/`，旧用户可无缝切换。
+
+---
+
+## 开发与文档
+
+本地开发可将 profile 依赖通过 `link:` 指向仓库根目录或 [`antigravity-acp/`](antigravity-acp/)。
 
 ```bash
 cd antigravity-acp
-npm test                # 离线 mock，27 组；不连官网、不消耗额度
-npm run test:real       # 真实 agy：双会话 + MCP 工具往返
-npm run test:real:soak  # 真实环境长时/并发/恢复测试
+npm test                # 离线 mock 单元测试（不连官网、不消耗额度）
+npm run test:real       # 真实 agy 联调：双会话 + MCP 工具往返
+npm run test:real:soak  # 真实环境长时/并发/恢复压测
 ```
 
-## 文档
-
-| 文档 | 内容 |
+| 文档 | 说明 |
 | --- | --- |
-| [docs/project-guide.md](docs/project-guide.md) | **v5.10.0 项目文档**：架构、模块、动态模型、独立代理、自愈诊断、提示词预算、缓存、排障与测试 |
-| [CHANGELOG.md](CHANGELOG.md) | 全部版本修改记录（最新 5.10.2） |
-| [docs/architecture.md](docs/architecture.md) | 早期 SSH 阶段架构记录（部分已被当前实现取代） |
-| [docs/configuration.md](docs/configuration.md) | 早期配置字段；新模型/提示词选项以项目文档为准 |
-| [docs/decisions.md](docs/decisions.md) | 早期设计取舍；系统提示路线等已更新，以项目文档为准 |
-| [docs/setup.md](docs/setup.md) / [docs/setup.en.md](docs/setup.en.md) | 早期路线复现步骤 |
-| [docs/publishing.md](docs/publishing.md) | 公开仓库边界 |
-| [docs/history/migration-plan.md](docs/history/migration-plan.md) | 最初改造计划 |
+| [docs/project-guide.md](docs/project-guide.md) | 完整项目技术文档（架构、代理、诊断修复、上下文与排障） |
+| [CHANGELOG.md](CHANGELOG.md) | 全部版本更新记录（当前 **v5.10.2**） |
+| [docs/publishing.md](docs/publishing.md) | 公开仓库边界与发布说明 |
 
-## 许可证
+---
 
-[MIT](LICENSE)
+## 致谢与许可证
+
+- **上游项目**：本插件（`dsh-acp-yulia`）基于开源项目 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT License，基线提交 `7ea843d`）衍生并面向 Windows 持续维护，完整保留上游 MIT 版权与历史提交记录。
+- **架构参考**：独立代理模块为零依赖自研，实现思路参考了 [`apify/proxy-chain`](https://github.com/apify/proxy-chain)（Apache-2.0）、[`oyyd/http-proxy-to-socks`](https://github.com/oyyd/http-proxy-to-socks)（MIT）、[`yuaotian/antigravity-proxy`](https://github.com/yuaotian/antigravity-proxy)（BSD-2-Clause）与 [`Rain-kl/PoolX`](https://github.com/Rain-kl/PoolX)（MIT）。
+- **开源协议**：[MIT License](LICENSE)
