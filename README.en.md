@@ -1,8 +1,10 @@
-# Antigravity ACP
+# dsh-acp-yulia (Antigravity ACP)
 
 [中文](README.md)
 
-> **Updated 2026-12-20 (v5.9.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md). The overview below predates some local-mode and dynamic-catalog additions.
+> **Updated 2026-12-21 (v5.10.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).
+>
+> **Upstream Attribution:** `dsh-acp-yulia` is a Windows-first fork of [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp) (MIT License, branched from commit `7ea843d`). Original MIT copyright and commit history are preserved. Major additions include zero-config native Windows `agy` launch, standalone isolated Mihomo/custom proxy with zero-restart hot switching, first-response stall watchdog & L1–L4 auto-repair, dynamic model/effort discovery, per-step usage diffing, in-band ACP `/usage` quota, Chinese UI/errors, and cross-machine Windows portability hardening.
 
 A DeepSeek Harness plugin that runs Gemini through the official Antigravity CLI (`agy acp`). Google only sees that official process. File and command tools still run on the machine where DeepSeek Harness is running.
 
@@ -48,7 +50,7 @@ Routes live in the local config file, not in the repository. Chat, tool transpor
 - It does not impersonate another client, and it does not reimplement the Gemini HTTP API.
 - It does not read the 5-hour or weekly quota from the ACP session. ACP reports tokens for the current turn only. Those windows come from a separate local HTTP bridge. Chat still works without that bridge.
 - It does not manage the cloud account. Sign-in stays inside `agy` on the remote host.
-- The package name is `dsh-antigravity-acp` and `private` is no longer set, but it is not published to npm yet. Installing from the GitHub URL does not need npm.
+- The package name is `dsh-acp-yulia` (forked from `dsh-antigravity-acp`) and `private` is not set. Installing from the GitHub URL does not need npm.
 
 ## Requirements
 
@@ -59,13 +61,13 @@ Routes live in the local config file, not in the repository. Chat, tool transpor
 
 ## Install
 
-Install from the repository URL. Add this dependency, and add `dsh-antigravity-acp` to `dsh.profile.bundles`:
+Install from the repository URL. Add this dependency, and add `dsh-acp-yulia` to `dsh.profile.bundles`:
 
 ```json
-"dsh-antigravity-acp": "github:angusggsimid/dsh-antigravity-acp"
+"dsh-acp-yulia": "github:jiangxian349/dsh-acp-yulia"
 ```
 
-The same spec is `dsh plugin --profile <profile> add github:angusggsimid/dsh-antigravity-acp`. The desktop profile is named `desktop`, not `web`. Reload DeepSeek Harness after installing. A page refresh is not enough for host-side changes.
+The same spec is `dsh plugin --profile <profile> add github:jiangxian349/dsh-acp-yulia`. The desktop profile is named `desktop`, not `web`. Reload DeepSeek Harness after installing. A page refresh is not enough for host-side changes.
 
 While changing the code locally, point the dependency at the cloned `antigravity-acp/` directory:
 
@@ -73,11 +75,11 @@ While changing the code locally, point the dependency at the cloned `antigravity
 {
   "dsh": {
     "profile": {
-      "bundles": ["dsh-antigravity-acp"]
+      "bundles": ["dsh-acp-yulia"]
     }
   },
   "dependencies": {
-    "dsh-antigravity-acp": "link:/absolute/path/to/dsh-antigravity-acp/antigravity-acp"
+    "dsh-acp-yulia": "link:/absolute/path/to/dsh-acp-yulia/antigravity-acp"
   }
 }
 ```

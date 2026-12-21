@@ -112,8 +112,8 @@ function routeFrom(raw, index) {
     sshHost: String(source.sshHost || ''),
     sshKey: String(source.sshKey || ''),
     proxyUrl: String(source.proxyUrl || ''),
-    agyBinary: String(source.agyBinary || ''),
-    agyHome: String(source.agyHome || ''),
+    agyBinary: String(source.agyBinary || (index === 0 ? process.env.DSH_AGY_BINARY : '') || ''),
+    agyHome: String(source.agyHome || (index === 0 ? process.env.DSH_AGY_LOCAL_HOME : '') || ''),
     mcpPort: Number((index === 0 ? process.env.DSH_AGY_MCP_PORT : '') || source.mcpPort || 0) || 0,
     /**
      * The port the remote host dials. Left at 0 the plugin moves it itself when

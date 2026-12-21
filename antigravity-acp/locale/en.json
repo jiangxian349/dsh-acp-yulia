@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Antigravity ACP",
-    "description": "Runs Gemini and Claude models through the official Antigravity ACP server (agy acp). Supports zero-config native local launch and SSH remote mode, automatic proxy port discovery, Clash priority failover, and live subscription quota display."
+    "title": "Antigravity ACP (Yulia)",
+    "description": "Windows-first Antigravity ACP plugin (dsh-acp-yulia) running Gemini and Claude models via official agy acp. Supports zero-config native local launch, standalone isolated Mihomo or custom proxy with hot switching, stall and runtime error auto-repair, dynamic model discovery, and live subscription quota display."
   }
 }

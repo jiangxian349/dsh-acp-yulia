@@ -1,13 +1,13 @@
-# dsh-antigravity-acp 项目文档
+# dsh-acp-yulia 项目文档
 
-> 版本：**5.9.0**（2026-12-20）
+> 版本：**5.10.0**（2026-12-21）· 基于上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）衍生维护
 >
 > 适用：DeepSeek Harness（DSH）桌面版 / Host 插件；官方 Antigravity CLI（本文实机验证基于 `agy 1.6.1`）。
 > 本文是当前版本的权威说明与**代码索引**（精确到源码文件与行号），覆盖架构、模块符号索引、集成接口、环境变量、模型发现、提示词投递、配置、排障与测试。独立更新日志维护于 [CHANGELOG.md](../CHANGELOG.md)；早期 SSH 阶段设计稿见 [architecture.md](architecture.md)、[configuration.md](configuration.md)、[decisions.md](decisions.md)，冲突处以本文和 `CHANGELOG.md` 为准。
 
 ## 1. 项目是什么
 
-`dsh-antigravity-acp` 把官方 Antigravity CLI 的 ACP 服务接入 DeepSeek Harness，让 DSH 的会话、系统提示词、工具调用与额度 UI 可以使用 Antigravity 提供的 Gemini / Claude 模型。
+`dsh-acp-yulia`（衍生自 `angusggsimid/dsh-antigravity-acp`）把官方 Antigravity CLI 的 ACP 服务接入 DeepSeek Harness，面向 Windows 提供开箱即用体验，让 DSH 的会话、系统提示词、工具调用与额度 UI 可以使用 Antigravity 提供的 Gemini / Claude 模型。
 
 它的核心边界：
 
@@ -28,6 +28,7 @@
 | 工具桥 | 每会话 tenant + bearer；MCP 工具列表 `list_changed` 热更新；原生白名单工具进度显示与权限精确匹配 |
 | 上下文 | 重复 `<system-reminder>` 同轮去重、跨轮快照去重；冷回放只裁剪历史，保留关键系统规则 |
 | 额度 | 本机直接调用 `agy -p "/usage" --output-format json`；设置页、输入框徽章共享缓存；支持点击强刷 |
+| 换机便携性 | 支持 `agy.cmd`/`.exe` 无弹窗直启、协议校验兜底代理探测、自建管道隔离、本地真实 Windows workspace、运行中 Clash 进程反查与 UTF-8 BOM 清洗 |
 | 可观测性 | `diag.jsonl`、`models-cache.json`、`sessions.json`、`antigravity_doctor` 工具、设置页模型来源与档位展示 |
 
 ## 3. 目录结构与代码索引
@@ -37,7 +38,7 @@
 ### 3.1 仓库布局与运行入口
 
 ```text
-dsh-antigravity-acp/
+dsh-acp-yulia/
 ├─ package.json                   仓库入口包（github: 安装入口；npm test 转发到子包）
 ├─ antigravity-acp.local.example.json  本机私有配置示例（运行态读 ~/.dsh/antigravity-acp.local.json）
 ├─ CHANGELOG.md                   独立更新日志（接手后所有变更统一记录于此）
@@ -63,17 +64,17 @@ dsh-antigravity-acp/
 │  │  └─ manager.js      (~320L)  4 档插件独立代理编排与零重启热切换控制器
 │  ├─ locale/{zh,en}.json         插件中英文元信息
 │  ├─ icon.svg                    插件图标
-│  └─ test/                       mock ACP、25 组离线单测与 2 组真实主机脚本
+│  └─ test/                       mock ACP、27 组离线单测与 2 组真实主机脚本
 ├─ specs/                         功能规划、开源调研与任务拆解文档（如 isolated-proxy/）
 └─ docs/
-   ├─ project-guide.md            本文：v5.9.0 权威文档 + 代码索引
+   ├─ project-guide.md            本文：v5.10.0 权威文档 + 代码索引
    ├─ publishing.md               公开发布边界与双 package.json 维护说明
    ├─ setup.md / setup.en.md      部署与配置指南
    ├─ testing/                    功能级 TDD 验证与实测证据报告
    └─ architecture.md / configuration.md / decisions.md / history/  早期 SSH 阶段设计记录
 ```
 
-- **双 `package.json` 约定**：外部 `github:angusggsimid/dsh-antigravity-acp` 读根 [package.json](../package.json)，子包清单在 [antigravity-acp/package.json](../antigravity-acp/package.json)；升级版本号、增减源文件或调整 `exports`/`dsh` 字段时须两处同步。
+- **双 `package.json` 约定**：外部 `github:jiangxian349/dsh-acp-yulia` 读根 [package.json](../package.json)，子包清单在 [antigravity-acp/package.json](../antigravity-acp/package.json)；升级版本号、增减源文件或调整 `exports`/`dsh` 字段时须两处同步。
 - **零外部依赖**：纯 Node ESM，运行期依赖由 Cordis 通过 `export const inject = ['llm', 'credentials', 'connection', 'tools']`（[index.js:50](../antigravity-acp/index.js#L50)）注入。
 
 ### 3.2 高频改造任务导航（改什么去哪找）

@@ -123,7 +123,7 @@ export class ProxyManager {
         clashConfigPath: iso.clashConfigPath,
         preferredNode: iso.node,
         nodePriority: iso.nodePriority?.length ? iso.nodePriority : docCfg?.clash?.nodePriority,
-        disabledNodes: iso.disabledNodes?.length ? iso.disabledNodes : docCfg?.clash?.disabledNodes,
+        disabledNodes: Array.isArray(iso.disabledNodes) ? iso.disabledNodes : docCfg?.clash?.disabledNodes,
       })
       if (started.ok && started.port > 0) {
         const url = `http://127.0.0.1:${started.port}`
@@ -304,7 +304,7 @@ export class ProxyManager {
         clashConfigPath: iso.clashConfigPath,
         preferredNode: iso.node,
         nodePriority: iso.nodePriority?.length ? iso.nodePriority : docCfg?.clash?.nodePriority,
-        disabledNodes: iso.disabledNodes?.length ? iso.disabledNodes : docCfg?.clash?.disabledNodes,
+        disabledNodes: Array.isArray(iso.disabledNodes) ? iso.disabledNodes : docCfg?.clash?.disabledNodes,
       })
       if (started.ok) {
         return this.sidecar.getClashState()
@@ -325,9 +325,11 @@ export class ProxyManager {
     const docCfg = this.getDoctorConfig()
     const res = await this.sidecar.syncConfig({
       force,
+      mihomoBinary: iso.mihomoBinary,
+      clashConfigPath: iso.clashConfigPath,
       preferredNode: iso.node,
       nodePriority: iso.nodePriority?.length ? iso.nodePriority : docCfg?.clash?.nodePriority,
-      disabledNodes: iso.disabledNodes?.length ? iso.disabledNodes : docCfg?.clash?.disabledNodes,
+      disabledNodes: Array.isArray(iso.disabledNodes) ? iso.disabledNodes : docCfg?.clash?.disabledNodes,
     })
     if (res.ok && res.reloaded) {
       this.gateway.resetActiveTunnels('sidecar-sync')

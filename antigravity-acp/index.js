@@ -24,7 +24,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_STALL_TIMEOUT_SEC, deployment, doctorConfig, proxyConfig, requireSsh, routes, toolsConfig } from './deployment.js'
 import { getClashState } from './doctor/clash.js'
-import { buildLocalAgySpawnSpec, discoverActiveProxy, isLocalRoute, isMockAcpCommand, resolveAgyBinary } from './doctor/env.js'
+import { buildLocalAgySpawnSpec, defaultAgyHome, discoverActiveProxy, isLocalRoute, isMockAcpCommand, resolveAgyBinary } from './doctor/env.js'
 import { applyDoctor, Doctor } from './doctor/index.js'
 import { formatChatFailure, formatEmptyTurnMessage } from './errors.js'
 import { discoverModelsViaAcp, discoverModelsViaCli, formatEffortLabel, ModelCatalog, parseAcpConfigOptions, probeModelsOnSession } from './models-catalog.js'
@@ -61,7 +61,10 @@ function killProcessTree(child) {
   if (!child || child.exitCode != null) return
   if (process.platform === 'win32' && typeof child.pid === 'number' && child.pid > 0) {
     try {
-      const killer = execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
+      const systemRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+      const sysTaskkill = join(systemRoot, 'System32', 'taskkill.exe')
+      const taskkillBin = existsSync(sysTaskkill) ? sysTaskkill : 'taskkill'
+      const killer = execFile(taskkillBin, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
       killer.unref?.()
     } catch { /* fall through */ }
   }
@@ -583,6 +586,7 @@ class Link {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: spec.env,
         windowsHide: true,
+        windowsVerbatimArguments: Boolean(spec.windowsVerbatimArguments),
       })
     } else {
       this.launchKind = 'ssh'
@@ -3082,6 +3086,12 @@ class Runtime {
   /** Every session runs in the isolated, empty workspace. */
   workspace() {
     if (CWD) return CWD
+    if (this.isLocal) {
+      const base = this.link?.agyHome || defaultAgyHome(this.route)
+      const dir = join(base, 'workspace')
+      try { mkdirSync(dir, { recursive: true }) } catch { /* best effort */ }
+      return existsSync(dir) ? dir : (existsSync(base) ? base : homedir())
+    }
     return `${this.home}/workspace`
   }
 

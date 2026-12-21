@@ -24,6 +24,7 @@ export const GOOGLE_PROBE_URLS = {
 const GOOGLE_HOST_PATTERN = /(?:^|\.)(?:googleapis\.com|google\.com|gstatic\.com|antigravity\.google)$/i
 const SPECIAL_NON_PROXY_TYPES = new Set(['Direct', 'Reject', 'RejectDrop', 'Compatible', 'Pass'])
 const PREFERRED_GROUP_PATTERN = /^(?:proxy|proxies|节点选择|🚀\s*节点选择|🔰\s*节点选择|手动切换|select|main)$/i
+const OWN_SIDECAR_PIPE_PATTERN = /^dsh-agy-mihomo-/i
 
 /** Perform an HTTP request over either a Windows named pipe / Unix socket or TCP host:port. */
 export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined, timeoutMs = 5000 } = {}) {
@@ -88,12 +89,13 @@ function parseHttpController(urlString, secret = '') {
  * without requiring a third-party YAML parser.
  */
 export function parseControllerFromYaml(yamlText) {
-  if (!yamlText) return null
-  const secretMatch = /^\s*secret\s*:\s*['"]?([^'"#\r\n]*)['"]?/m.exec(yamlText)
+  const cleaned = String(yamlText || '').replace(/^\uFEFF/, '')
+  if (!cleaned) return null
+  const secretMatch = /^\s*secret\s*:\s*['"]?([^'"#\r\n]*)['"]?/m.exec(cleaned)
   const secret = secretMatch ? secretMatch[1].trim() : ''
 
-  const pipeMatch = /^\s*external-controller-(?:pipe|unix)\s*:\s*['"]?([^'"#\r\n]+)['"]?/m.exec(yamlText)
-  const ctrlMatch = /^\s*external-controller\s*:\s*['"]?([^'"#\r\n]+)['"]?/m.exec(yamlText)
+  const pipeMatch = /^\s*external-controller-(?:pipe|unix)\s*:\s*['"]?([^'"#\r\n]+)['"]?/m.exec(cleaned)
+  const ctrlMatch = /^\s*external-controller\s*:\s*['"]?([^'"#\r\n]+)['"]?/m.exec(cleaned)
   const out = []
 
   if (pipeMatch && pipeMatch[1].trim()) {
@@ -119,6 +121,7 @@ function candidateClashConfigFiles() {
       join(appData, 'io.github.clash-verge-rev.clash-verge-rev', 'clash-verge.yaml'),
       join(appData, 'io.github.clash-verge-rev.clash-verge-rev', 'config.yaml'),
       join(appData, 'clash-verge', 'clash-verge.yaml'),
+      join(appData, 'mihomo-party', 'work', 'config.yaml'),
       join(appData, 'mihomo-party', 'mihomo.yaml'),
       join(appData, 'mihomo-party', 'config.yaml'),
       join(appData, 'clash-nyanpasu', 'clash-config.yaml'),
@@ -146,6 +149,17 @@ function candidateClashConfigFiles() {
     )
   }
   return files
+}
+
+/** Filter Windows named pipe entries to real user Clash/Mihomo clients, excluding our own isolated sidecar. */
+export function filterMainClashPipeNames(pipeNames = []) {
+  return [...pipeNames]
+    .filter((name) => /mihomo|clash|nyanpasu|flclash/i.test(name) && !OWN_SIDECAR_PIPE_PATTERN.test(name))
+    .sort((a, b) => {
+      const aScore = /^verge-mihomo/i.test(a) ? 0 : /mihomo/i.test(a) ? 1 : 2
+      const bScore = /^verge-mihomo/i.test(b) ? 0 : /mihomo/i.test(b) ? 1 : 2
+      return aScore - bScore || a.localeCompare(b)
+    })
 }
 
 /** Verify that a candidate Mihomo endpoint actually speaks the Mihomo /version API. */
@@ -192,13 +206,8 @@ export async function discoverController(clashCfg = {}) {
   if (process.platform === 'win32') {
     let pipeNames = []
     try {
-      pipeNames = readdirSync('\\\\.\\pipe\\').filter((name) => /mihomo|clash|nyanpasu|flclash/i.test(name))
+      pipeNames = filterMainClashPipeNames(readdirSync('\\\\.\\pipe\\'))
     } catch { pipeNames = [] }
-    pipeNames.sort((a, b) => {
-      const aScore = /^verge-mihomo/i.test(a) ? 0 : /mihomo/i.test(a) ? 1 : 2
-      const bScore = /^verge-mihomo/i.test(b) ? 0 : /mihomo/i.test(b) ? 1 : 2
-      return aScore - bScore || a.localeCompare(b)
-    })
     for (const name of pipeNames) {
       const verified = await tryCandidate({ transport: 'pipe', target: `\\\\.\\pipe\\${name}`, secret }, 1500)
       if (verified) return verified

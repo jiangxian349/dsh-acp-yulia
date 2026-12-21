@@ -1,5 +1,5 @@
 /**
- * Zero-hardcoding runtime environment discovery for dsh-antigravity-acp.
+ * Zero-hardcoding runtime environment discovery for dsh-acp-yulia.
  *
  * Automatically resolves:
  * - Local vs SSH mode (zero-config local mode works out of the box when sshHost is absent)
@@ -17,7 +17,7 @@ import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { buildBridgeAgentMarkdown, DEFAULT_ALLOWED_BUILTIN_TOOLS, isManagedBridgeAgentFile } from '../tools-policy.js'
 
-const COMMON_PROXY_PORTS = [7897, 7890, 7898, 10809, 10808, 2080, 1081, 8080]
+const COMMON_PROXY_PORTS = [7897, 7890, 7898, 10809, 10808, 2080, 1081]
 const SYSTEM_PROXY_CACHE_MS = 15_000
 let systemProxyCache = { at: 0, value: null }
 
@@ -172,27 +172,118 @@ export async function readSystemProxy({ bypassCache = false, platform = process.
   return result
 }
 
-function quickPortOpen(port, host = '127.0.0.1', timeoutMs = 300) {
+function rawLoopbackProbe(port, payload, host = '127.0.0.1', timeoutMs = 350) {
   return new Promise((resolve) => {
     let done = false
-    const finish = (ok) => {
+    let buf = Buffer.alloc(0)
+    let settleTimer = null
+    const finish = (res) => {
       if (done) return
       done = true
-      resolve(ok)
+      if (settleTimer) clearTimeout(settleTimer)
+      sock.destroy()
+      resolve(res)
     }
     const sock = net.createConnection({ host, port })
     sock.setTimeout(timeoutMs)
-    sock.once('connect', () => { sock.destroy(); finish(true) })
-    sock.once('timeout', () => { sock.destroy(); finish(false) })
-    sock.once('error', () => { sock.destroy(); finish(false) })
+    sock.once('connect', () => {
+      if (payload) sock.write(payload)
+    })
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      if (buf.length >= 2 && !settleTimer) {
+        settleTimer = setTimeout(() => finish({ connected: true, data: buf }), 25)
+        settleTimer.unref?.()
+      }
+    })
+    sock.once('end', () => finish({ connected: true, eof: true, data: buf }))
+    sock.once('timeout', () => finish({ connected: true, timeout: true, data: buf }))
+    sock.once('error', () => finish({ connected: false, data: buf }))
   })
 }
 
-/** Fast loopback scan for common local proxy ports as a last-resort fallback. */
-export async function probeCommonProxyPort(ports = COMMON_PROXY_PORTS, checkFn = quickPortOpen) {
-  const checks = await Promise.all(ports.map(async (port) => ({ port, ok: await checkFn(port) })))
-  const hit = checks.find((item) => item.ok)
-  return hit ? `http://127.0.0.1:${hit.port}` : ''
+function looksLikeHttpProxyConnectReply(buf) {
+  const text = buf.toString('latin1')
+  const match = /^HTTP\/1\.[01]\s+(\d{3})(?:\s+([^\r\n]*))?/i.exec(text)
+  if (!match) return false
+  const status = Number(match[1])
+  const reason = String(match[2] || '')
+  // Ordinary web servers reject CONNECT with 400/404/405/501/3xx or serve HTML.
+  if (status === 407 || status === 502 || status === 503) return true
+  if (status === 200) {
+    if (/connection\s+established/i.test(reason)) return true
+    return !/content-type\s*:\s*text\/html/i.test(text)
+  }
+  if (status === 403 || status === 500) {
+    return !/content-type\s*:\s*text\/html/i.test(text)
+  }
+  return false
+}
+
+/**
+ * Verify whether a local loopback port actually speaks HTTP CONNECT proxy or SOCKS5
+ * (preventing non-proxy local web servers from being hijacked as proxies, and
+ * returning `socks5` rather than `http` for pure SOCKS5 ports like v2rayN 10808).
+ */
+export async function detectLoopbackProxyProtocol(port, host = '127.0.0.1', timeoutMs = 350) {
+  const socksRes = await rawLoopbackProbe(port, Buffer.from([0x05, 0x01, 0x00]), host, timeoutMs)
+  if (!socksRes.connected) return ''
+  const isSocks5 = socksRes.data.length >= 2 && socksRes.data[0] === 0x05 && socksRes.data[1] !== 0xff
+  const httpRes = await rawLoopbackProbe(
+    port,
+    Buffer.from('CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n'),
+    host,
+    timeoutMs,
+  )
+  if (httpRes.connected && looksLikeHttpProxyConnectReply(httpRes.data)) {
+    return 'http'
+  }
+  return isSocks5 ? 'socks5' : ''
+}
+
+/** Fast protocol-verified loopback scan for common local proxy ports as a last-resort fallback. */
+export async function probeCommonProxyPort(ports = COMMON_PROXY_PORTS, checkFn = null) {
+  const probe = typeof checkFn === 'function'
+    ? async (port) => {
+      const res = await checkFn(port)
+      if (res === 'http' || res === 'https' || res === 'socks5') return res
+      return res ? 'http' : ''
+    }
+    : (port) => detectLoopbackProxyProtocol(port)
+  const checks = await Promise.all(ports.map(async (port) => ({ port, protocol: await probe(port) })))
+  const hit = checks.find((item) => Boolean(item.protocol))
+  return hit ? `${hit.protocol}://127.0.0.1:${hit.port}` : ''
+}
+
+/** True when `binaryPath` is a Windows batch wrapper (`.cmd` / `.bat`). */
+export function isWindowsBatchFile(binaryPath, platform = process.platform) {
+  return platform === 'win32' && /\.(?:cmd|bat)$/i.test(String(binaryPath || '').trim())
+}
+
+function quoteCmdToken(token) {
+  return `"${String(token ?? '').replaceAll('"', '""')}"`
+}
+
+/**
+ * Build a Node `spawn` / `execFile` invocation spec safe on Windows Node 20.12+/22+/24+.
+ * Native `.exe` binaries run directly without a shell; `.cmd`/`.bat` shims run through
+ * `cmd.exe /d /s /c` with `windowsVerbatimArguments` to avoid `spawn EINVAL` and DEP0190.
+ */
+export function buildExecSpec(binaryPath, args = [], { platform = process.platform, env = process.env } = {}) {
+  const cleanBin = String(binaryPath || '').trim()
+  const list = Array.isArray(args) ? args.map((a) => String(a ?? '')) : []
+  if (!isWindowsBatchFile(cleanBin, platform)) {
+    return { command: cleanBin, args: list, windowsVerbatimArguments: false }
+  }
+  const systemRoot = env.SystemRoot || env.windir || 'C:\\Windows'
+  const defaultComSpec = join(systemRoot, 'System32', 'cmd.exe')
+  const comspec = env.ComSpec || (existsSync(defaultComSpec) ? defaultComSpec : 'cmd.exe')
+  const cmdLine = `"${[quoteCmdToken(cleanBin), ...list.map(quoteCmdToken)].join(' ')}"`
+  return {
+    command: comspec,
+    args: ['/d', '/s', '/c', cmdLine],
+    windowsVerbatimArguments: true,
+  }
 }
 
 /**
@@ -313,32 +404,38 @@ export function resolveAgyBinary({
   platform = process.platform,
   existsFn = existsSync,
 } = {}) {
-  if (configured) {
-    const norm = normalizePathString(configured)
+  const explicitBin = String(configured || env.DSH_AGY_BINARY || '').trim()
+  if (explicitBin) {
+    const norm = normalizePathString(explicitBin)
     if (norm && existsFn(norm)) return norm
   }
 
   if (acpCommand) {
-    const quoted = /"([^"]*\bagy(?:\.exe)?)"|'([^']*\bagy(?:\.exe)?)'/i.exec(acpCommand)
+    const quoted = /"([^"]*\bagy(?:\.(?:exe|cmd|bat))?)"|'([^']*\bagy(?:\.(?:exe|cmd|bat))?)'/i.exec(acpCommand)
     if (quoted) {
       const candidate = normalizePathString(quoted[1] || quoted[2])
       if (candidate && existsFn(candidate)) return candidate
     }
-    const bare = /(?:^|\s)([^\s"']*\bagy(?:\.exe)?)(?:\s|$)/i.exec(acpCommand)
+    const bare = /(?:^|\s)([^\s"']*\bagy(?:\.(?:exe|cmd|bat))?)(?:\s|$)/i.exec(acpCommand)
     if (bare) {
       const candidate = normalizePathString(bare[1])
-      if (candidate && (candidate === 'agy' || candidate === 'agy.exe' || existsFn(candidate))) return candidate
+      if (candidate && (candidate === 'agy' || candidate === 'agy.exe' || candidate === 'agy.cmd' || existsFn(candidate))) return candidate
     }
   }
 
-  const home = homedir()
+  const home = env.USERPROFILE || env.HOME || homedir()
   const candidates = []
   if (platform === 'win32') {
     const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local')
+    const appData = env.APPDATA || join(home, 'AppData', 'Roaming')
     candidates.push(
       join(localAppData, 'agy', 'bin', 'agy.exe'),
       join(home, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
+      join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.exe'),
+      join(home, '.antigravity', 'bin', 'agy.exe'),
       join(home, '.local', 'bin', 'agy.exe'),
+      join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
+      join(appData, 'npm', 'agy.cmd'),
     )
   } else {
     candidates.push(
@@ -386,7 +483,7 @@ export function resolveShellBinary({ env = process.env, platform = process.platf
   // 2. Standard Git Bash locations (handles machines where only Git\cmd is on PATH)
   const pf = env.ProgramFiles || 'C:\\Program Files'
   const pf86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'
-  const localAppData = env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
+  const localAppData = env.LOCALAPPDATA || join(env.USERPROFILE || env.HOME || homedir(), 'AppData', 'Local')
   const gitCandidates = [
     join(pf, 'Git', 'bin', 'sh.exe'),
     join(pf, 'Git', 'usr', 'bin', 'sh.exe'),
@@ -414,7 +511,7 @@ export function defaultAgyHome(route = null, env = process.env) {
   if (fromEnv) return normalizePathString(fromEnv)
   const fromRoute = String(route?.agyHome || '').trim()
   if (fromRoute && !fromRoute.startsWith('$HOME')) return normalizePathString(fromRoute)
-  return join(homedir(), '.dsh', 'cache', 'antigravity-acp', 'agy-home')
+  return join(env.USERPROFILE || env.HOME || homedir(), '.dsh', 'cache', 'antigravity-acp', 'agy-home')
 }
 
 /**
@@ -545,6 +642,7 @@ export function buildLocalAgySpawnSpec({
       command: shBin,
       args: ['-c', rewritten],
       env: spawnEnv,
+      windowsVerbatimArguments: false,
       agyBinary: resolveAgyBinary({ acpCommand: rewritten, configured: route.agyBinary, env, platform }),
       proxyUrl,
     }
@@ -570,11 +668,13 @@ export function buildLocalAgySpawnSpec({
     '--agent',
     agentName,
   ]
+  const execSpec = buildExecSpec(agyBinary, args, { platform, env })
 
   return {
     launchKind: 'native-local',
-    command: agyBinary,
-    args,
+    command: execSpec.command,
+    args: execSpec.args,
+    windowsVerbatimArguments: execSpec.windowsVerbatimArguments,
     env: spawnEnv,
     agyBinary,
     agyHome,

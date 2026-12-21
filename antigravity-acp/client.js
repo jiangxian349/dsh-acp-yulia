@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-antigravity-acp',
+  id: 'dsh-acp-yulia',
   factory(require) {
     const React = require('react')
     const h = React.createElement

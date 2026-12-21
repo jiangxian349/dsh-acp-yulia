@@ -1,6 +1,6 @@
 # Changelog
 
-> 本文件是 `dsh-antigravity-acp` 的**独立更新日志**。架构说明与精确代码索引见 [docs/project-guide.md](docs/project-guide.md)。
+> 本文件是 `dsh-acp-yulia`（基于上游 `angusggsimid/dsh-antigravity-acp` MIT 衍生维护）的**独立更新日志**。架构说明与精确代码索引见 [docs/project-guide.md](docs/project-guide.md)。
 >
 > **接手开发维护约定**：
 > 1. 日常开发改动先追加到下方 `## [Unreleased]`，按 `新增 / 优化 / 修复 / 文档 / 维护` 分类并注明涉及文件与验证结果。
@@ -10,7 +10,7 @@
 
 | 版本 | 日期 | Git 标记 / 提交 | 核心摘要 |
 | --- | --- | --- | --- |
-| `[Unreleased]` | 2026-12-21 | 工作区 | 新增消息长时间无响应与报错自动诊断修复（默认 45 秒首响应卡死看门狗、推理流实时反馈、单次自动修复与无感重试、设置页可调时长）；新增插件独立代理与精简中文设置页；26 组测试全通过 |
+| `5.10.0` | 2026-12-21 | 本次发版 | 插件更名为 `dsh-acp-yulia` 并补充上游 MIT 声明；全面加固 Windows 换机便携性（`.cmd` 无 `EINVAL`、协议校验代理探测、自建管道隔离、Doctor L3 `agyBinary`、本地真实 `workspace`、自定义 Clash 路径反查与 BOM 清洗、认证代理探测）；含独立代理与消息无响应自动修复；27 组离线测试全通过 |
 | `5.9.0` | 2026-12-20 | `e4a54b6` | 动态模型与思考强度发现；主系统提示词带内 160KB/120KB 安全预算与冷启动竞态修复 |
 | `5.8.1` | 2026-12-18 | `v5.8.1` (`2965f95`) | 输入框额度角标单击强刷与单飞状态反馈 |
 | `5.8.0` | 2026-12-18 | `v5.8.0` (`43dcf07`) | 原生工具进度可见、`<system-reminder>` 上下文快照去重、MCP `tools/list_changed` 热更新 |
@@ -24,9 +24,17 @@
 
 ---
 
-## [Unreleased]
+## 5.10.0 — 2026-12-21
 
 ### 优化与新增
+- **插件更名为 `dsh-acp-yulia` 并补充上游声明（`package.json`、`antigravity-acp/package.json`、`cordis.patch.yml`、`client.js`、`tools-policy.js`、`LICENSE`、`README*.md`、`docs/`）**：
+  - 正式更名为 `dsh-acp-yulia` 并指向独立维护仓库 `github:jiangxian349/dsh-acp-yulia`，补充 `"engines": { "node": ">=20.12.0" }`；在 `LICENSE`、中英文 `README` 与文档中如实保留上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）版权与衍生说明；配置文件、缓存目录与 `dsh-bridge.md` 托管标记均向后兼容。
+- **Windows 换机可移植性全面加固（`doctor/env.js`、`doctor/auth.js`、`doctor/clash.js`、`doctor/index.js`、`proxy/mihomo-sidecar.js`、`proxy/manager.js`、`deployment.js`、`index.js`、`quota.js`、`models-catalog.js`、`test/windows-portability.test.mjs`）**：
+  - **修复 Windows `.cmd`/`.bat` 执行 `spawn EINVAL`**：新增 `buildExecSpec()`，对 `.exe` 仍零 shell 直启，对 `.cmd`/`.bat` 包装脚本改由 `cmd.exe /d /s /c` + `windowsVerbatimArguments` 安全调用，覆盖 ACP 启动、登录检查、CLI 额度与 CLI 模型发现，并扩展常见 Windows `agy` 候选安装路径。
+  - **协议校验兜底代理探测**：移除 `COMMON_PROXY_PORTS` 中易误伤本地 Web 服务的 `8080`，新增 `detectLoopbackProxyProtocol()` 实测 SOCKS5 握手与 HTTP `CONNECT` 响应，杜绝劫持本地开发服务器并正确识别纯 SOCKS5 端口（如 v2rayN `10808` 返回 `socks5://`）。
+  - **修复 Doctor L3 自定义 `agyBinary` 失效与命名管道冲突**：`doctor/auth.js` 与 `doctor/index.js` L3 透传 `route.agyBinary` / `DSH_AGY_BINARY`；`deployment.js` 存在 `routes` 数组时首路线亦兜底读取 `DSH_AGY_BINARY` / `DSH_AGY_LOCAL_HOME`；`doctor/clash.js` 扫描 Windows 命名管道时通过 `filterMainClashPipeNames()` 排除插件自建的 `dsh-agy-mihomo-*` 管道。
+  - **本地真实工作区、独享内核自定义安装发现与 BOM 清洗**：`Runtime.workspace()` 在本机模式返回真实绝对目录（不再向 `session/new` 传入字面量 `$HOME/.dsh-antigravity/workspace`）；`mihomo-sidecar.js` 新增 UTF-8 BOM 剥离、统一各 Clash 客户端 YAML 候选列表、并在标准目录未命中时自动从运行中 Mihomo/Clash 进程反查非默认盘符/便携版安装路径；`ProxyManager.syncIsolatedNodes()` 透传 `mihomoBinary` / `clashConfigPath` 并保留用户显式清空的 `disabledNodes: []`。
+  - **认证代理与直连文案修复、系统路径加固与脱敏**：`auto` 模式下带账密 HTTP 代理走 `probeGoogleViaProxyUrl`；纯直连无代理电脑在 L1 准确展示「直连模式（未检测到本地代理）」；`killProcessTree` 优先定位 `%SystemRoot%\System32\taskkill.exe`；清理测试与日志中的个人姓名与本机节点名示例。
 - **消息长时间无响应或报错时自动运行一次诊断修复（`index.js`、`doctor/index.js`、`deployment.js`、`errors.js`、`client.js`、`test/auto-repair-stall.test.mjs`）**：
   - **首响应卡死看门狗 & 收敛 RPC 超时**：不再默认盲等 10 分钟（`IDLE_TIMEOUT_MS` 600s→180s）或 3 分钟配置卡死（`session/set_config_option` 180s→25s）；发出消息后默认 **45 秒**（`doctor.stallTimeoutSec` / `DSH_AGY_STALL_TIMEOUT_MS`，设置页下拉实时生效且无需重启）未收到任何模型输出时自动中断盲等并触发一次诊断修复；本地 MCP 工具运行期间仍受 `WORK_IDLE_TIMEOUT_MS` 保护，且 `deliverResults()` 会重置静音计时避免长工具误报。
   - **全面覆盖运行期报错与分层修复**：`classifyRepairableError` 新增覆盖 403/地区受限（主动切换优先节点）、`DEADLINE_EXCEEDED`/408/504、500/`INTERNAL`/`UNAVAILABLE`/`-32603`、`ENOTFOUND`/管道断开以及兜底未知通道错误（仍跳过用户中止、配额/429、上下文超限、安全拦截、未知模型、参数错误、丢会话与旧二进制）；L1 修复支持自动重建异常退出的独享 Mihomo 侧车，L2/L3 保持先校验登录态再对同一节点连续卡死或高延迟（≥3s）执行切节点，L4 重启前主动清理本地中转隧道与 Clash 卡死旧连接。
@@ -122,7 +130,7 @@
 
 ## 5.6.0 — 2026-12-18
 
-- **零配置原生本地直启**：未配置 `sshHost` 时默认走本地模式，直接 `spawn(agy.exe, ...)` 启动官方 `agy acp`，彻底摆脱 Windows 下对 `sh.exe` / Git Bash PATH 与硬编码 `DSH_AGY_ACP_COMMAND` 的依赖；原生 Unicode 路径定位 `agy`，完整兼容含中文字符的用户目录（如 `C:\Users\尤海云`），并自动在隔离目录生成 `dsh-bridge.md`（同时放行白名单原生工具 `generate_image` / `search_web` / `read_file`）。
+- **零配置原生本地直启**：未配置 `sshHost` 时默认走本地模式，直接 `spawn(agy.exe, ...)` 启动官方 `agy acp`，彻底摆脱 Windows 下对 `sh.exe` / Git Bash PATH 与硬编码 `DSH_AGY_ACP_COMMAND` 的依赖；原生 Unicode 路径定位 `agy`，完整兼容含中文字符的用户目录（如 `C:\Users\测试用户`），并自动在隔离目录生成 `dsh-bridge.md`（同时放行白名单原生工具 `generate_image` / `search_web` / `read_file`）。
 - **免硬编码代理自动发现（`doctor/env.js`）**：按 Clash 实时 `mixed-port` → 插件配置 → 进程环境变量 → 系统代理（Windows WinInet 注册表 / macOS `scutil`）→ Clash TUN 直连 → 常见代理端口探测自动匹配；若旧 `DSH_AGY_ACP_COMMAND` 写死了过时端口会自动动态重写并给出告警。
 - **本地免额度桥实时额度（`quota.js` + `client.js`）**：本地模式未配置 `quotaUrl`/`quotaCredential` 时，直接通过自动匹配的代理调用 `agy -p "/usage" --output-format json` 与 `agy login --status`，完整解析并展示 **Gemini Models** 与 **Claude and GPT models** 全部配额组的 5h / 周进度和重置时间；设置页支持主动强刷，输入框角标按当前所选模型自动切换显示对应额度组；`gemini_quota` 工具同步支持本地直读。
 - **按需 4 层自动诊断与 Clash 节点优先级故障转移（`doctor/` + 设置页 UI）**：对话出错时按 L1（本地代理/MCP 桥）→ L2（Google 双端点连通性）→ L3（`agy` 登录态，仅提示不弹窗）→ L4（ACP 进程）自动排查；支持 Clash Verge / Mihomo Party / Nyanpasu / FlClash 命名管道、Unix Socket 及本地 YAML `external-controller`/`secret` 自动发现，支持自定义节点拖拽排序、单节点屏蔽与自动顺序切换（含单飞防抖与故障节点隔离）；内置 `antigravity_doctor` 工具。

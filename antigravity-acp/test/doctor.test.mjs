@@ -253,7 +253,7 @@ function record(name, ok, detail = '') {
     clash: {
       enabled: true,
       group: 'PROXY',
-      nodePriority: ['AWS-Sydney-Hy2', 'Aliyun-HK-Reality'],
+      nodePriority: ['Node-US-1', 'Node-JP-1'],
       disabledNodes: ['DIRECT', 'REJECT'],
     },
   })
@@ -261,7 +261,7 @@ function record(name, ok, detail = '') {
   const fullFile = readLocalConfig()
   record(
     'saveDoctorConfig persists nodePriority atomically without touching existing routes',
-    JSON.stringify(reloaded.clash.nodePriority) === JSON.stringify(['AWS-Sydney-Hy2', 'Aliyun-HK-Reality'])
+    JSON.stringify(reloaded.clash.nodePriority) === JSON.stringify(['Node-US-1', 'Node-JP-1'])
       && Array.isArray(fullFile.routes) && fullFile.routes[0]?.modelId === 'gemini-4-neon'
       && saved.clash.group === 'PROXY',
     JSON.stringify(reloaded.clash.nodePriority),
@@ -283,7 +283,7 @@ function record(name, ok, detail = '') {
     tools: { register(def) { registeredTool = def; return () => {} } },
   }
   const doctor = new Doctor(mockCtx, [], {
-    getClashState: async () => ({ available: true, version: 'v1.19.35', group: 'PROXY', activeNode: 'AWS-Sydney-Hy2', mixedPort: 7897, groups: [], nodes: [{ name: 'AWS-Sydney-Hy2' }] }),
+    getClashState: async () => ({ available: true, version: 'v1.19.35', group: 'PROXY', activeNode: 'Node-US-1', mixedPort: 7897, groups: [], nodes: [{ name: 'Node-US-1' }] }),
   })
   applyDoctor(mockCtx, doctor)
   const cfgResp = await httpRoutes.get('/api/agy-doctor/config').fetch(new Request('http://local/api/agy-doctor/config', {
@@ -366,7 +366,7 @@ function record(name, ok, detail = '') {
   )
 
   // 12e. Zero-config local mode & CJK username Unicode path preservation + auto dsh-bridge.md
-  const cjkHome = join(tmpDir, '尤海云', 'agy-home')
+  const cjkHome = join(tmpDir, '测试用户', 'agy-home')
   const agentFile = ensureLocalBridgeAgent({ agyHome: cjkHome, agentName: 'dsh-bridge' })
   const spawnSpec = buildLocalAgySpawnSpec({
     route: { agyHome: cjkHome, agent: 'dsh-bridge' },

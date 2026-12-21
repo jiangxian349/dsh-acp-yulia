@@ -1,5 +1,5 @@
 /**
- * Dynamic upstream model & thinking-level (thought_level) discovery for dsh-antigravity-acp.
+ * Dynamic upstream model & thinking-level (thought_level) discovery for dsh-acp-yulia.
  *
  * Zero hardcoded model lists or per-model effort matrices:
  *   1. Primary source: official ACP protocol (`session/new` + per-model `session/set_config_option`
@@ -16,7 +16,7 @@ import { execFile } from 'node:child_process'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { buildProxyEnv } from './doctor/env.js'
+import { buildExecSpec, buildProxyEnv } from './doctor/env.js'
 
 const NATURAL_EFFORT_ORDER = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 const CACHE_SCHEMA_VERSION = 1
@@ -469,8 +469,9 @@ export async function discoverModelsViaCli({ agyBinary, proxyUrl = '', timeoutMs
       return execFn({ agyBinary, proxyUrl, timeoutMs })
     }
     const env = buildProxyEnv(proxyUrl)
+    const spec = buildExecSpec(agyBinary, ['models'], { env })
     return new Promise((resolve) => {
-      execFile(agyBinary, ['models'], { env, timeout: timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+      execFile(spec.command, spec.args, { env, timeout: timeoutMs, windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
         resolve({
           code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
           stdout: String(stdout ?? ''),

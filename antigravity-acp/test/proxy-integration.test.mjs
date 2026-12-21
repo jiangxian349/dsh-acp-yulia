@@ -21,12 +21,12 @@ test('deployment.js normalizeProxyConfig / saveProxyConfig persists isolated pro
     const saved = saveProxyConfig({
       mode: 'clash_isolated',
       customUrl: 'socks5://127.0.0.1:10808',
-      isolated: { node: 'AWS-Sydney-Reality', nodePriority: ['AWS-Sydney-Reality', 'Aliyun-HK-Reality'] },
+      isolated: { node: 'Node-US-1', nodePriority: ['Node-US-1', 'Node-JP-1'] },
     })
     assert.equal(saved.mode, 'clash_isolated')
-    assert.equal(saved.isolated.node, 'AWS-Sydney-Reality')
-    assert.deepEqual(saved.isolated.nodePriority, ['AWS-Sydney-Reality', 'Aliyun-HK-Reality'])
-    assert.equal(proxyConfig().isolated.node, 'AWS-Sydney-Reality')
+    assert.equal(saved.isolated.node, 'Node-US-1')
+    assert.deepEqual(saved.isolated.nodePriority, ['Node-US-1', 'Node-JP-1'])
+    assert.equal(proxyConfig().isolated.node, 'Node-US-1')
 
     // Unknown mode normalizes back to auto
     assert.equal(normalizeProxyConfig({ mode: 'bogus' }).mode, 'auto')

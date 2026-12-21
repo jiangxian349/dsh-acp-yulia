@@ -17,6 +17,7 @@ import { checkAgyAuth } from './doctor/auth.js'
 import { getClashState } from './doctor/clash.js'
 import { formatQuotaError, formatQuotaGroupName, formatQuotaWindowLabel } from './errors.js'
 import {
+  buildExecSpec,
   buildProxyEnv,
   discoverActiveProxy,
   isLocalRoute,
@@ -230,12 +231,14 @@ function runLocalUsageCli({ agyBinary, proxyUrl = '', timeoutMs = LOCAL_USAGE_TI
     return Promise.resolve(execFn({ agyBinary, proxyUrl, timeoutMs })).then(parseLocalUsageOutput)
   }
   const env = buildProxyEnv(proxyUrl)
+  const spec = buildExecSpec(agyBinary, ['--no-server', '-p', '/usage', '--output-format', 'json'], { env })
   return new Promise((resolve) => {
     // `--no-server` keeps the legacy fallback from spawning a detached shared `agy` server.
-    execFile(agyBinary, ['--no-server', '-p', '/usage', '--output-format', 'json'], {
+    execFile(spec.command, spec.args, {
       env,
       timeout: timeoutMs,
       windowsHide: true,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
       maxBuffer: 1024 * 1024,
     }, (error, stdout, stderr) => {
       const code = error ? (typeof error.code === 'number' ? error.code : 1) : 0

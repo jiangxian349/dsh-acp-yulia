@@ -14,7 +14,7 @@ export const DEFAULT_ALLOWED_BUILTIN_TOOLS = Object.freeze([
 
 export const DEFAULT_TOOL_DESC_MAX = 8_000
 
-export const MANAGED_AGENT_MARKER = '<!-- dsh-antigravity-acp:managed v2 -->'
+export const MANAGED_AGENT_MARKER = '<!-- dsh-acp-yulia:managed v2 -->'
 
 const BUILTIN_TOOL_DOCS = Object.freeze({
   generate_image: {
@@ -424,7 +424,7 @@ export function buildBridgeAgentMarkdown({
 export function isManagedBridgeAgentFile(content) {
   const text = String(content ?? '')
   if (!text.trim()) return true
-  if (text.includes('<!-- dsh-antigravity-acp:managed')) return true
+  if (text.includes('<!-- dsh-acp-yulia:managed') || text.includes('<!-- dsh-antigravity-acp:managed')) return true
   // Recognize legacy auto-generated v5.5 / v5.6 dsh-bridge.md files
   return (
     text.includes('DeepSeek Harness primary-model bridge') &&

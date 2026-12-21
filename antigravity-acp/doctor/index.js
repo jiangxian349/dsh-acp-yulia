@@ -1,5 +1,5 @@
 /**
- * Auto-diagnosis and auto-repair orchestrator for dsh-antigravity-acp.
+ * Auto-diagnosis and auto-repair orchestrator for dsh-acp-yulia.
  *
  * Design principles:
  * - Zero background polling: automatic runs happen ONLY after an actual chat turn fails
@@ -526,7 +526,8 @@ export class Doctor {
       port: pm.port || 0,
       protocol: pm.mode === 'socks5' ? 'socks5' : (pm.mode === 'https' ? 'https' : 'http'),
       source: pm.source || pCfg.mode,
-      tunDirect: Boolean(pm.tunDirect) || pm.mode === 'direct',
+      tunDirect: Boolean(pm.tunDirect),
+      autoDirect: pm.mode === 'direct' && !pm.tunDirect && pCfg.mode !== 'direct',
       directMode: pCfg.mode === 'direct',
       error: pm.error || '',
       warnings: [
@@ -549,7 +550,9 @@ export class Doctor {
 
     const checkL1Port = async () => {
       if (proxy.error) return { ok: false, error: proxy.error }
-      if (proxy.tunDirect) return { ok: true, tunDirect: true }
+      if (proxy.tunDirect || proxy.directMode || proxy.autoDirect) {
+        return { ok: true, tunDirect: Boolean(proxy.tunDirect), direct: Boolean(proxy.directMode || proxy.autoDirect) }
+      }
       if (pCfg.mode === 'custom' && proxyUrl) {
         const proto = await probeProxyProtocol(proxyUrl, { timeoutMs: 3000 })
         return proto.ok ? { ok: true, protocol: proto.protocol } : { ok: false, error: proto.error, mismatch: proto.mismatch }
@@ -600,9 +603,11 @@ export class Doctor {
           ? '强制直连（不走代理）'
           : proxy.tunDirect
             ? `Clash TUN 直通（${clash.activeNode || '未选节点'}）`
-            : clash.isolated
-              ? `插件独享内核 ${proxyHost}:${proxyPort}（节点：${clash.activeNode || '未选节点'}，不依赖系统代理）`
-              : `代理 ${proxyHost}:${proxyPort}（${clash.available ? `Clash ${clash.activeNode || '未选节点'}` : proxySourceLabel}）`
+            : proxy.autoDirect
+              ? '直连模式（未检测到本地代理）'
+              : clash.isolated
+                ? `插件独享内核 ${proxyHost}:${proxyPort}（节点：${clash.activeNode || '未选节点'}，不依赖系统代理）`
+                : `代理 ${proxyHost}:${proxyPort}（${clash.available ? `Clash ${clash.activeNode || '未选节点'}` : proxySourceLabel}）`
         report.layers.l1_infra = {
           status: 'ok',
           label: '本地代理与 MCP 桥',
@@ -720,9 +725,11 @@ export class Doctor {
         }
       }
       if (!networkOk) {
-        const probe = proxy.tunDirect
+        const hasProxyAuth = Boolean(proxyUrl && /\/\/[^/@\s]+@/.test(proxyUrl))
+        const useUrlProbe = Boolean(proxyUrl && (proxy.protocol === 'socks5' || proxy.protocol === 'https' || hasProxyAuth || pCfg.mode === 'custom'))
+        const probe = (proxy.tunDirect || proxy.directMode || proxy.autoDirect)
           ? await probeDirect()
-          : (proxy.protocol === 'socks5' || (pCfg.mode === 'custom' && proxyUrl)
+          : (useUrlProbe
             ? await probeGoogleUrl(proxyUrl, 6000)
             : (proxyHost === '127.0.0.1' ? await probeGoogle(proxyPort) : await probeGoogle(proxyPort, 6000, proxyHost)))
         if (probe.ok) {
@@ -801,7 +808,8 @@ export class Doctor {
     // ==================== L3: agy Authentication (Hint-Only, Never Auto-Pop Browser) ====================
     let authOk = true
     if (isLocalMode && networkOk) {
-      const agyBinary = resolveAgyBinary(acpCommand)
+      const configuredAgy = rt?.route?.agyBinary ?? fallbackRoute?.agyBinary ?? ''
+      const agyBinary = resolveAgyBinary({ acpCommand, configured: configuredAgy })
       const authProxyUrl = (this.proxyManager && proxy.protocol === 'socks5')
         ? await this.proxyManager.getGatewayUrl()
         : proxyUrl

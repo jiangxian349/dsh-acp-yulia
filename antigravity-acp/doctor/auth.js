@@ -8,6 +8,7 @@
  */
 import { execFile } from 'node:child_process'
 import {
+  buildExecSpec,
   buildProxyEnv,
   parseProxyFromCommand,
   portOfProxyUrl,
@@ -20,8 +21,11 @@ const AUTH_ERR_PATTERN = /not signed in|not logged in|no saved credentials|inval
 export { parseProxyFromCommand, portOfProxyUrl }
 
 /** Resolve the local `agy` binary path with full Unicode support. */
-export function resolveAgyBinary(acpCommand = process.env.DSH_AGY_ACP_COMMAND || '') {
-  return resolveAgyBinaryFromEnv({ acpCommand })
+export function resolveAgyBinary(acpCommandOrOptions = process.env.DSH_AGY_ACP_COMMAND || '') {
+  if (acpCommandOrOptions !== null && typeof acpCommandOrOptions === 'object') {
+    return resolveAgyBinaryFromEnv(acpCommandOrOptions)
+  }
+  return resolveAgyBinaryFromEnv({ acpCommand: String(acpCommandOrOptions || '') })
 }
 
 /** Classify raw `agy login --status` exit code & combined output. */
@@ -86,11 +90,13 @@ export function checkAgyAuth({ agyBinary = resolveAgyBinary(), proxyUrl = '', ti
     return Promise.resolve(execFn({ agyBinary, proxyUrl, timeoutMs })).then(classifyAuthOutput)
   }
   const env = buildProxyEnv(proxyUrl)
+  const spec = buildExecSpec(agyBinary, ['login', '--status'], { env })
   return new Promise((resolve) => {
-    execFile(agyBinary, ['login', '--status'], {
+    execFile(spec.command, spec.args, {
       env,
       timeout: timeoutMs,
       windowsHide: true,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
       maxBuffer: 256 * 1024,
     }, (error, stdout, stderr) => {
       const code = error ? (typeof error.code === 'number' ? error.code : 1) : 0
