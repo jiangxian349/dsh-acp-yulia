@@ -135,7 +135,8 @@ async function runTurn(sessionId, text, budgetMs = 25_000, history = undefined) 
 // ------------------------------- 4. the A/B/C -> D eviction scenario
 {
   await sleep(600) // let the sweeper clear everything so the cap math is clean
-  const tag = (t) => [userMessage(`${t} first`)]
+  const initial = { A: [userMessage('A first')], B: [userMessage('B first')], C: [userMessage('C first')] }
+  const tag = (t) => initial[t]
 
   // Three live conversations fill the soft cap (3 in this suite's env).
   await runTurn('cap-evict-A', 'A first', 25_000, tag('A'))

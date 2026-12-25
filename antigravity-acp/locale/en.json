@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity ACP (Yulia)",
-    "description": "Windows-first Antigravity ACP plugin (dsh-acp-yulia) running Gemini and Claude models via official agy acp. Supports zero-config native local launch, standalone isolated Mihomo or custom proxy with hot switching, stall and runtime error auto-repair, dynamic model discovery, and live subscription quota display."
+    "description": "Windows-first Antigravity ACP plugin (dsh-acp-yulia) providing Gemini and Claude models via official agy acp. Prerequisite: install Antigravity CLI and complete agy login first. Open Settings → Antigravity 订阅 to configure standalone proxy modes (isolated Mihomo, shared Clash, custom HTTP/SOCKS5, or direct without system proxy), run one-click diagnostics and auto-repair, refresh dynamic model catalogs, and monitor live subscription quota."
   }
 }

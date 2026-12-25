@@ -11,6 +11,14 @@
  * and recovery steps are actually rendered in the chat window.
  */
 
+const FORBIDDEN_DSH_CODES = new Set([
+  'AUTH',
+  'QUOTA',
+  'ACCOUNT_QUOTA',
+  'ACCOUNT_SIGNED_OUT',
+  'ACCOUNT_SIGN_IN_REQUIRED',
+])
+
 /** Normalize upstream English quota window labels into pure Chinese. */
 export function formatQuotaWindowLabel(windowKind, rawLabel = '') {
   const kind = String(windowKind ?? '').trim().toLowerCase()
@@ -36,14 +44,19 @@ export function formatQuotaGroupName(rawName = '') {
 export function translateStopReason(stopReason) {
   const key = String(stopReason ?? '').trim().toLowerCase()
   switch (key) {
-    case 'end_turn': return '正常结束'
+    case 'end_turn':
+    case 'stop': return '正常结束'
     case 'max_tokens':
-    case 'max_token': return '达到单轮最大输出长度'
+    case 'max_token':
+    case 'length': return '达到单轮最大输出长度'
     case 'cancelled':
     case 'canceled': return '请求被中止'
     case 'refusal':
     case 'safety':
     case 'content_filter': return '触发安全或内容策略拦截'
+    case 'recitation': return '触发版权或引用内容复述限制'
+    case 'malformed_function_call': return '模型生成的工具调用格式异常'
+    case 'pause_turn': return '模型主动暂停本轮生成'
     case 'tool_use':
     case 'tool_calls': return '等待工具调用'
     case '':
@@ -55,6 +68,13 @@ export function translateStopReason(stopReason) {
 /** Build a detailed Chinese message when agy finishes a turn with zero visible content. */
 export function formatEmptyTurnMessage({ stopReason = 'unknown', tried = [], reasoningChars = 0 } = {}) {
   const uniqueTried = [...new Set((tried ?? []).map((s) => String(s ?? '').trim()).filter(Boolean))].slice(0, 4)
+  const stopKey = String(stopReason ?? '').trim().toLowerCase()
+  if (uniqueTried.length === 0 && (stopKey === 'safety' || stopKey === 'refusal' || stopKey === 'content_filter')) {
+    return `【内容触发安全或策略拦截】模型因安全或内容合规策略拦截了本次输出，未返回可见正文。\n原因：上游返回了「${translateStopReason(stopReason)}」，本轮生成内容被安全过滤器或内容策略阻止。\n修复方法：请调整提问表述、移除可能触发审查的文本或附件后重新发送；此类拦截无需反复直接重试或执行 /compact。`
+  }
+  if (uniqueTried.length === 0 && stopKey === 'recitation') {
+    return `【内容触发引用复述限制】模型输出因命中版权或引用复述限制被上游中止，未返回可见正文。\n原因：上游返回了「${translateStopReason(stopReason)}」，上游阻止了疑似原样复述受保护文本的内容。\n修复方法：请改为要求模型用自己的话总结、改写或仅提供思路要点后重新发送。`
+  }
   const cause = uniqueTried.length > 0
     ? `模型尝试调用已被本插件禁用的 Antigravity 内置工具（${uniqueTried.join('、')}），导致本轮未产出有效回复。`
     : reasoningChars > 0
@@ -70,18 +90,22 @@ export function formatEmptyTurnMessage({ stopReason = 'unknown', tried = [], rea
 export function translateTechnicalFragment(raw) {
   const text = String(raw ?? '').trim()
   if (!text) return ''
+  if (/HTTP 代理而非 SOCKS5|SOCKS5 代理而非 HTTP/i.test(text)) return '代理协议前缀与端口实际协议不匹配（HTTP 与 SOCKS5 写反）'
+  if (/SOCKS5?\s*代理.*认证/i.test(text)) return 'SOCKS5 代理用户名或密码认证失败'
+  if (/\b407\b|proxy authentication required/i.test(text)) return '代理服务器要求身份认证（HTTP 407）'
   if (/ECONNREFUSED/i.test(text)) return '目标端口拒绝连接（本地代理或服务未启动）'
   if (/ECONNRESET|socket hang up/i.test(text)) return '网络连接被对端意外断开'
   if (/ETIMEDOUT|timed? ?out|deadline/i.test(text)) return '网络连接或等待响应超时'
   if (/ENOTFOUND|no such host|EAI_AGAIN/i.test(text)) return '域名解析失败（DNS 或代理不可用）'
   if (/EHOSTUNREACH|ENETUNREACH|network is unreachable/i.test(text)) return '网络路由不可达'
-  if (/EPIPE/i.test(text)) return '底层进程通信管道已断开'
-  if (/ENOENT/i.test(text)) return '找不到目标程序或文件'
+  if (/EPIPE|broken pipe/i.test(text)) return '底层进程通信管道已断开'
+  if (/ENOENT|binary_missing/i.test(text)) return '找不到目标程序或文件'
   if (/EACCES|EPERM/i.test(text)) return '缺少文件或端口访问权限'
   if (/EADDRINUSE/i.test(text)) return '本地监听端口已被其他程序占用'
-  if (/CERT_|certificate|tls|handshake/i.test(text)) return 'TLS 安全握手或证书校验失败'
-  if (/\bEOF\b|empty response|unexpected end/i.test(text)) return '网络数据流意外中断（EOF）'
-  if (/proxyconnect/i.test(text)) return '代理服务器建立隧道失败'
+  if (/CERT_|ERR_SSL|EPROTO|certificate|tls|handshake/i.test(text)) return 'TLS 安全握手、SSL 协议或证书校验失败'
+  if (/\bEOF\b|empty response|unexpected end|stream closed|stream terminated/i.test(text)) return '网络数据流意外中断'
+  if (/proxyconnect|bad proxy/i.test(text)) return '代理服务器配置无效或建立隧道失败'
+  if (/socks5?|\bsocks\b/i.test(text)) return 'SOCKS 代理握手或转发失败'
   if (/fetch failed/i.test(text)) return 'HTTP 网络请求发送失败'
   const httpMatch = /\bHTTP\s*(\d{3})\b|\bcode\s*(\d{3})\b/i.exec(text)
   if (httpMatch) {
@@ -91,6 +115,7 @@ export function translateTechnicalFragment(raw) {
       401: '身份认证未通过（HTTP 401）',
       403: '访问权限被拒绝或地区受限（HTTP 403）',
       404: '请求的模型或接口不存在（HTTP 404）',
+      407: '代理服务器要求身份认证（HTTP 407）',
       408: '服务端等待请求超时（HTTP 408）',
       413: '请求内容体积超出上限（HTTP 413）',
       429: '请求频率超限或配额不足（HTTP 429）',
@@ -125,10 +150,37 @@ function diagnosisNote(diagnosis, { retriedAfterRepair = false } = {}) {
   return ''
 }
 
+/** Extract upstream reset duration hints such as "reset after 2h 15m" into Chinese. */
+function extractResetHint(raw) {
+  const text = String(raw ?? '')
+  const m = /(?:resets?|will\s+reset|try\s+again)\s+(?:after|in)\s+([^.,;\n\r]+)/i.exec(text)
+  if (!m) return ''
+  const span = m[1].trim()
+  if (!span) return ''
+  const unitRe = /(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi
+  const parts = []
+  let match
+  while ((match = unitRe.exec(span)) !== null) {
+    const val = Number(match[1])
+    if (!Number.isFinite(val) || val <= 0) continue
+    const unit = match[2].toLowerCase()
+    if (unit.startsWith('d')) parts.push(`${val} 天`)
+    else if (unit.startsWith('h')) parts.push(`${val} 小时`)
+    else if (unit.startsWith('m')) parts.push(`${val} 分钟`)
+    else if (unit.startsWith('s')) parts.push(`${val} 秒`)
+  }
+  if (parts.length > 0) return `上游提示预计约 ${parts.join(' ')} 后重置。`
+  return `上游提示将在 ${span.slice(0, 48)} 后重置。`
+}
+
 /** Translate quota / subscription badge errors into clear Chinese with cause and fix. */
 export function formatQuotaError(rawError) {
   const text = String(rawError ?? '').trim()
   if (!text) return '读取订阅额度失败（原因未知，请单击重试或打开设置页执行诊断）'
+  if (/\b407\b|proxy[\s_-]?auth|SOCKS5 代理.*认证|HTTP 代理而非 SOCKS5|SOCKS5 代理而非 HTTP/i.test(text)) {
+    if (/修复[：:]/.test(text)) return text
+    return '代理配置或认证异常（原因：自定义代理协议写反或认证失败；修复：打开「设置 → Antigravity 订阅 → 代理与节点优先级」检查自定义代理地址并测试连通）'
+  }
   // Already clear Chinese with actionable guidance
   if (/[\u4e00-\u9fff]{4,}/.test(text) && !/^HTTP\s*\d+/i.test(text) && !/^bridge\s/i.test(text) && !/^empty ACP/i.test(text)) {
     return text
@@ -150,10 +202,10 @@ export function formatQuotaError(rawError) {
     return `远端额度接口返回异常状态 ${code}（原因：远端额度桥异常或鉴权失败；修复：检查远端服务状态与凭证后重试）`
   }
   if (/timed? ?out|timeout|deadline|aborted/i.test(text)) {
-    return '查询额度超时（原因：代理节点延迟过高或连接中断；修复：请单击重试，或在「设置 → Antigravity 订阅」切换 Clash 节点）'
+    return '查询额度超时（原因：代理节点延迟过高或连接中断；修复：请单击重试，或在「设置 → Antigravity 订阅 → 代理与节点优先级」测速切换节点或调整代理模式）'
   }
-  if (/failed to fetch|networkerror|econnrefused|econnreset|eof|proxy|tls|socket|HTTP\s*50[234]/i.test(text)) {
-    return '额度接口连接失败（原因：DSH 本地服务或代理节点暂不可达；修复：确认代理正常运行后单击重试，或打开设置页执行「诊断并修复」）'
+  if (/failed to fetch|networkerror|econnrefused|econnreset|eof|proxy|socks|tls|ssl|eproto|certificate|socket|broken pipe|stream closed|stream terminated|HTTP\s*50[234]/i.test(text)) {
+    return '额度接口连接失败（原因：本地服务或代理节点暂不可达；修复：打开「设置 → Antigravity 订阅 → 代理与节点优先级」检查代理模式或点击「诊断并修复」）'
   }
   const httpM = /^HTTP\s*(\d{3})/i.exec(text)
   if (httpM) {
@@ -176,9 +228,17 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
   const diagRoot = diagnosis?.rootCause ?? ''
   const diagExtra = diagnosisNote(diagnosis, { retriedAfterRepair })
   const loginCmd = diagnosis?.layers?.l3_auth?.loginCommand || 'agy login'
+  const isPowerShellCmd = /\$env:/i.test(loginCmd)
+  const shellHint = isPowerShellCmd ? '在 PowerShell 中运行' : '在终端运行'
+  const repairedPendingRetry = Boolean(diagnosis?.repaired && !retriedAfterRepair)
+  const withRepairedFix = (defaultFix, followUp = '若重发后仍失败，再打开「设置 → Antigravity 订阅」查看诊断详情或调整代理节点与模式。') => (
+    repairedPendingRetry
+      ? `1. 自动诊断修复已完成，直接重新发送当前消息即可继续；2. ${followUp}`
+      : defaultFix
+  )
 
   // 1. User or runtime abort / cancellation
-  if (trimmed === 'aborted' || trimmed === 'cancelled' || trimmed === 'canceled' || error?.code === 'ABORTED') {
+  if (trimmed === 'aborted' || trimmed === 'cancelled' || trimmed === 'canceled' || error?.code === 'ABORTED' || error?.name === 'AbortError' || /\bAbortError\b/.test(trimmed)) {
     return {
       code: 'ABORTED',
       message: buildMessage(
@@ -198,6 +258,15 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
     }
   }
 
+  // 1c. Already formatted by us (placed early to prevent secondary re-classification)
+  if (trimmed.includes('原因：') && trimmed.includes('修复方法：')) {
+    const safeCode = typeof error?.code === 'string' && !FORBIDDEN_DSH_CODES.has(error.code) ? error.code : 'SERVER'
+    return {
+      code: safeCode,
+      message: diagExtra && !trimmed.includes('自动诊断') ? `${trimmed}\n补充诊断：${diagExtra}` : trimmed,
+    }
+  }
+
   // 2. Doctor proved proxy/network failure as the root cause (takes priority over misleading 401/EOF)
   if (diagRoot === 'proxy_down') {
     const detail = diagnosis?.layers?.l1_infra?.detail || '未检测到运行中的本地代理端口'
@@ -205,9 +274,9 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
       code: 'TRANSPORT',
       message: buildMessage(
         '本地代理未启动',
-        '无法通过本地代理访问 Google AI 服务。',
+        '无法通过当前代理通道访问 Google AI 服务。',
         `自动诊断检测到本地代理不可用（${detail}）。`,
-        '1. 启动 Clash Verge 等代理客户端并开启系统代理或 TUN 模式；2. 打开「设置 → Antigravity 订阅」点击「诊断并修复」确认恢复后再重试对话。',
+        '1. 打开「设置 → Antigravity 订阅 → 代理与节点优先级」，按需选择「独享节点」「借用后台 Clash」「自定义代理」或「直连」模式（免开系统代理）；2. 若选择借用外部代理（如 Clash Verge / v2rayN），请先确认其后台运行后点击「诊断并修复」，完成后重试对话。',
       ),
     }
   }
@@ -219,18 +288,43 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
         '代理节点无法连通 Google',
         '当前代理线路无法访问 Antigravity 上游接口。',
         `自动诊断结果：${detail}。`,
-        '1. 检查 Clash Verge 订阅是否有效、本机网络是否通畅；2. 打开「设置 → Antigravity 订阅 → 代理与节点优先级」点击「Google 测速」并切换到可用节点（如美/日/新/台）后重试。',
+        '1. 打开「设置 → Antigravity 订阅 → 代理与节点优先级」，点击「Google 测速」切换至可用节点（如美/日/新/台），或按需切换为「独享节点 / 借用 Clash / 自定义代理 / 直连」模式（免开系统代理）；2. 确认订阅有效且本机网络通畅后重试。',
       ),
     }
   }
 
-  // 3. Antigravity OAuth login expired / unauthenticated
+  // 2b. Proxy authentication failure (HTTP 407 / SOCKS5 auth) or HTTP/SOCKS5 protocol mismatch
+  const isProxyProtocolMismatch = /HTTP 代理而非 SOCKS5|SOCKS5 代理而非 HTTP/i.test(trimmed)
+  const isProxyAuthError = /\b407\b|proxy[\s_-]?auth(?:entication)?(?:\s+(?:required|failed|error))?|SOCKS5 代理.*认证/i.test(trimmed)
+  if (isProxyProtocolMismatch || isProxyAuthError) {
+    return {
+      code: 'TRANSPORT',
+      message: isProxyProtocolMismatch
+        ? buildMessage(
+          '代理协议配置不匹配',
+          '自定义代理地址的协议前缀与目标端口实际协议不一致（HTTP 与 SOCKS5 写反）。',
+          `${/[\u4e00-\u9fff]{4,}/.test(trimmed) ? trimmed : '代理协议前缀配置错误导致隧道握手失败'}。${diagExtra ? ` ${diagExtra}` : ''}`.trim(),
+          '1. 打开「设置 → Antigravity 订阅 → 代理与节点优先级」，检查自定义代理地址并点击「测试连通」，按提示一键修正为正确的 http://、https:// 或 socks5:// 前缀后保存；2. 也可切换为「独享节点」「借用后台 Clash」或「直连」模式（免开系统代理）。',
+        )
+        : buildMessage(
+          '代理服务器认证失败（HTTP 407）',
+          '代理服务器拒绝了当前连接凭证，未能转发请求到 Google Antigravity。',
+          '当前自定义代理（HTTP/HTTPS/SOCKS5）要求身份认证，但地址中缺少用户名密码或凭证有误（注意：这是代理认证问题，并非 Google OAuth 登录失效）。' + (diagExtra ? ` ${diagExtra}` : ''),
+          '1. 打开「设置 → Antigravity 订阅 → 代理与节点优先级」，核对自定义代理地址中的用户名和密码后点击「测试连通」并保存；2. 若无需使用认证代理，可切换为「独享节点」「借用后台 Clash」或「直连」模式（免开系统代理）。',
+        ),
+    }
+  }
+
+  // 3. Antigravity OAuth login expired / unauthenticated (explicitly excludes proxy auth)
   // NOTE: Use INVALID_CREDENTIAL (NOT AUTH) so DSH chat UI does NOT replace
   // this detailed message with "API 密钥无效".
   if (
-    diagRoot === 'auth_required'
-    || rpcCode === -32000
-    || /authentication required|unauthenticated|unauthorized|\b401\b|invalid_grant|not signed in|not logged in|no saved credentials|token expired|please run.*agy login/i.test(trimmed)
+    !isProxyAuthError
+    && (
+      diagRoot === 'auth_required'
+      || rpcCode === -32000
+      || /authentication required|unauthenticated|unauthorized|\b401\b|invalid_grant|not signed in|not logged in|no saved credentials|token expired|please run.*agy login/i.test(trimmed)
+    )
   ) {
     const cause = diagRoot === 'auth_required'
       ? '自动诊断已确认代理与 Google 接口连通正常，但本机 agy 命令行登录凭证已失效（注意：这是 Google OAuth 登录失效，并非 DeepSeek API 密钥错误）。'
@@ -238,7 +332,7 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
         ? '本机 Antigravity CLI（agy）尚未登录，或 Google OAuth 登录凭证已过期/被吊销。'
         : '远端 SSH 主机上的 Antigravity CLI（agy）未登录，或登录凭证已失效。'
     const fix = isLocal
-      ? `1. 在终端运行 \`${loginCmd}\` 重新完成 Google 账号登录授权；2. 登录成功后返回对话直接重试，或在「设置 → Antigravity 订阅」点击「立即诊断」确认登录状态。`
+      ? `1. ${shellHint} \`${loginCmd}\` 重新完成 Google 账号登录授权；2. 登录成功后返回对话直接重试，或在「设置 → Antigravity 订阅」点击「立即诊断」确认登录状态。`
       : '1. 登录远端 SSH 主机并在终端运行 `agy login` 重新授权；2. 完成后直接返回本对话重试。'
     return {
       code: 'INVALID_CREDENTIAL',
@@ -246,8 +340,24 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
     }
   }
 
+  // 3b. Account suspended / disabled / Terms of Service restriction (distinct from region 403)
+  if (/account\s+suspended|account\s+disabled|account\s+banned|terms\s+of\s+service|tos\s+violation/i.test(trimmed)) {
+    const switchFix = isLocal
+      ? `${shellHint} \`${loginCmd}\` 切换为其他正常账号后重试。`
+      : '在远端主机运行 `agy login` 切换为其他正常账号后重试。'
+    return {
+      code: 'INVALID_CREDENTIAL',
+      message: buildMessage(
+        'Google 账号访问受限',
+        'Google 上游因账号状态或服务条款限制拒绝了本次请求。',
+        '当前登录的 Google 账号可能已被暂停、受限，或触发了服务条款合规检查，通常并非代理出口地区问题。' + (diagExtra ? ` ${diagExtra}` : ''),
+        `1. 请在浏览器登录当前 Google 账号查看安全通知、服务条款或订阅状态；2. 如需更换账号，请${switchFix}`,
+      ),
+    }
+  }
+
   // 4. Region / permission / subscription restriction (403)
-  if (/PERMISSION_DENIED|\b403\b|forbidden|unsupported region|location is not supported|not available in your country|terms of service|account suspended/i.test(trimmed)) {
+  if (/PERMISSION_DENIED|\b403\b|forbidden|unsupported region|location is not supported|not available in your country/i.test(trimmed)) {
     return {
       code: 'INVALID_CREDENTIAL',
       message: buildMessage(
@@ -275,36 +385,41 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
   // 6. Upstream model capacity / rate limit / quota exhaustion (429)
   // NOTE: Use RATE_LIMIT (NOT QUOTA) so DSH chat UI renders our full Chinese guidance
   // instead of overwriting it with the bare "当前请求的额度已用尽".
-  if (/MODEL_CAPACITY_EXHAUSTED|overloaded|high demand|model capacity/i.test(trimmed)) {
+  const isDiskQuota = /\b(?:disk|storage|filesystem|file\s*system|edquot|no\s+space)\b.*\bquota\b|\bquota\b.*\b(?:disk|storage|filesystem)\b|disk\s+quota\s+exceeded/i.test(trimmed)
+  const resetHint = extractResetHint(trimmed)
+  if (/MODEL_CAPACITY_EXHAUSTED|overloaded|high demand|model capacity|exhausted\s+your\s+capacity|capacity\s+exhausted/i.test(trimmed)) {
     return {
       code: 'RATE_LIMIT',
       message: buildMessage(
         '上游模型算力临时拥挤',
         `当前模型${model ? `（${model}）` : ''}服务端负载过高，暂时无法分配算力。`,
-        'Google 服务端该模型集群当前处于高峰拥堵状态，通常并非你的订阅额度耗尽。' + (diagExtra ? ` ${diagExtra}` : ''),
+        `Google 服务端该模型集群当前处于高峰拥堵状态，通常并非你的订阅额度耗尽。${resetHint ? ` ${resetHint}` : ''}${diagExtra ? ` ${diagExtra}` : ''}`.trim(),
         '1. 等待 15–60 秒后直接重试；2. 若急需继续，可在输入框右侧临时切换至其他可用模型。',
       ),
     }
   }
-  if (/QUOTA_EXHAUSTED|quota exceeded|insufficient quota|out of quota/i.test(trimmed)) {
+  if (!isDiskQuota && /QUOTA_EXHAUSTED|quota exceeded|insufficient quota|out of quota/i.test(trimmed)) {
     return {
       code: 'RATE_LIMIT',
       message: buildMessage(
         '订阅额度已用尽或受限',
         '当前模型分组的可用配额不足，上游拒绝了本次请求。',
-        '当前五小时额度或周额度已耗尽，或触发了账号级周期配额上限。',
+        `当前五小时额度或周额度已耗尽，或触发了账号级周期配额上限。${resetHint ? ` ${resetHint}` : ''}`.trim(),
         '1. 点击输入框右侧的额度显示刷新查看「五小时额度」与「周额度」剩余比例及重置倒计时；2. 可切换至另一模型分组（Gemini 与 Claude/GPT 独立计额）或等待额度重置后再试。',
       ),
     }
   }
-  if (/RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|rate[\s_-]?limit|too many requests|\b429\b|quota/i.test(trimmed)) {
+  if (!isDiskQuota && /RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|rate[\s_-]?limit|too many requests|\b429\b|\bquota\b/i.test(trimmed)) {
     return {
       code: 'RATE_LIMIT',
       message: buildMessage(
         '请求被限流或配额不足（HTTP 429）',
         'Google 上游暂时拒绝了本次请求。',
-        '常见原因包括：① 五小时额度或周额度已用尽；② 短时间内请求过于频繁或单次上下文较大触发流控；③ 当前模型临时拥堵。' + (diagExtra ? ` ${diagExtra}` : ''),
-        '1. 点击输入框右侧额度图标刷新确认「五小时额度 / 周额度」是否充足；2. 若仍有额度，等待 30–60 秒后重试，或发送 /compact 精简上下文；3. 也可尝试切换其他模型或 Clash 节点。',
+        `常见原因包括：① 五小时额度或周额度已用尽；② 短时间内请求过于频繁或单次上下文较大触发流控；③ 当前模型临时拥堵。${resetHint ? ` ${resetHint}` : ''}${diagExtra ? ` ${diagExtra}` : ''}`.trim(),
+        withRepairedFix(
+          '1. 点击输入框右侧额度图标刷新确认「五小时额度 / 周额度」是否充足；2. 若仍有额度，等待 30–60 秒后重试，或发送 /compact 精简上下文；3. 也可尝试切换其他模型或在「设置 → Antigravity 订阅 → 代理与节点优先级」更换代理节点。',
+          '若重发后仍被限流，可刷新额度确认余量、发送 /compact 或切换其他模型。',
+        ),
       ),
     }
   }
@@ -323,7 +438,9 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
   }
 
   // 8. Model not found / unsupported / reasoning effort invalid
-  if (/model not found|unknown model|invalid model|model.*not supported|model.*unavailable|not found for api version|reasoning effort|thinking level|invalid mode|\bNOT_FOUND\b|\bHTTP\s*404\b/i.test(trimmed)) {
+  const isModelOrEffortError = /model not found|unknown model|invalid model|model.*not supported|model.*unavailable|not found for api version|reasoning effort|thinking level|thought[_\s-]?level|thinking[_\s-]?budget|unsupported\s+effort|invalid mode/i.test(trimmed)
+    || (/(?:\bNOT_FOUND\b|\bHTTP\s*404\b)/i.test(trimmed) && /\b(?:model|models\/|gemini|claude|gpt|publishers\/|anthropic|vertex|antigravity)\b/i.test(trimmed))
+  if (isModelOrEffortError) {
     return {
       code: 'UNKNOWN_MODEL',
       message: buildMessage(
@@ -380,6 +497,7 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
   const idleMatch = /no activity for\s*(\d+)s/i.exec(trimmed)
   if (idleMatch) {
     const isFirstStall = Boolean(error?.firstResponse || /first-response stall/i.test(trimmed))
+    const timeoutPath = '「设置 → Antigravity 订阅 → 代理与节点优先级 → 无响应自动触发诊断时长」'
     return {
       code: 'TIMEOUT',
       message: buildMessage(
@@ -389,8 +507,11 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
           : `连续 ${idleMatch[1]} 秒未收到模型任何输出，已自动终止等待。`,
         '代理节点可能中途卡死断流、模型深度思考耗时过长，或上游服务端无响应。' + (diagExtra ? ` ${diagExtra}` : ''),
         retriedAfterRepair
-          ? '1. 自动诊断与重试均未恢复，请打开「设置 → Antigravity 订阅」测速并手动切换稳定节点；2. 若正在使用超大上下文或深度思考，可先执行 /compact 或在设置中适当调大无响应自动诊断时长。'
-          : '1. 直接重试一次；2. 若再次超时，打开「设置 → Antigravity 订阅」点击「诊断并修复」切换更稳定的 Clash 节点；3. 若会话很长，可先执行 /compact 压缩上下文。',
+          ? `1. 自动诊断与重试均未恢复，请打开「设置 → Antigravity 订阅 → 代理与节点优先级」测速并手动切换稳定节点或调整代理模式；2. 若正在使用超大上下文或深度思考，可先执行 /compact，或在${timeoutPath}适当调大等待时长。`
+          : withRepairedFix(
+            `1. 直接重试一次；2. 若再次超时，打开「设置 → Antigravity 订阅 → 代理与节点优先级」点击「诊断并修复」切换更稳定的代理节点或调整代理模式；3. 若会话很长或开启深度思考，可先执行 /compact，或在${timeoutPath}适当调大等待时长。`,
+            `若重发后仍长时间无响应，可先执行 /compact，或在${timeoutPath}适当调大等待时长。`,
+          ),
       ),
     }
   }
@@ -406,7 +527,10 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
         '请求超时',
         summary,
         '当前代理线路延迟过高/丢包，或 Google 上游响应缓慢导致连接超时。' + (diagExtra ? ` ${diagExtra}` : ''),
-        '1. 直接重试一次；2. 打开「设置 → Antigravity 订阅」点击「诊断并修复」或展开「代理与节点优先级」测速并切换低延迟节点。',
+        withRepairedFix(
+          '1. 直接重试一次；2. 打开「设置 → Antigravity 订阅 → 代理与节点优先级」点击「诊断并修复」测速并切换低延迟节点，或按需调整代理模式（独享节点 / 借用 Clash / 自定义代理 / 直连，免开系统代理）。',
+          '若重发后仍超时，请打开「设置 → Antigravity 订阅 → 代理与节点优先级」测速切换更低延迟的节点。',
+        ),
       ),
     }
   }
@@ -441,7 +565,7 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
   }
 
   // 14. Local agy binary missing / failed to spawn / stale upgraded binary
-  if (/agy acp failed to start|未找到可执行文件|spawn .*ENOENT|ENOENT.*agy|fork\/exec .*\.old\b|CreateProcess.*\.old\b|cannot find the file specified.*agy|starting worker/i.test(trimmed)) {
+  if (diagRoot === 'binary_missing' || /\bbinary_missing\b|agy acp failed to start|未找到可执行文件|spawn .*ENOENT|ENOENT.*agy|fork\/exec .*\.old\b|CreateProcess.*\.old\b|cannot find the file specified.*agy|starting worker/i.test(trimmed)) {
     const isUpgradeStale = /\.old\b|starting worker/i.test(trimmed)
     return {
       code: 'TRANSPORT',
@@ -466,13 +590,16 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
         '底层 ACP 通道进程中断',
         '本机 Antigravity 后台进程在对话过程中意外退出或重启。',
         '常见原因包括代理突然断线、底层 agy 进程崩溃/被系统回收，或刚刚执行了通道热重启。' + (diagExtra ? ` ${diagExtra}` : ''),
-        '1. 直接重新发送一次消息（插件会自动重新拉起 agy acp 进程）；2. 若反复闪退，请打开「设置 → Antigravity 订阅」点击「诊断并修复」检查代理与 agy 登录状态。',
+        withRepairedFix(
+          '1. 直接重新发送一次消息（插件会自动重新拉起 agy acp 进程）；2. 若反复闪退，请打开「设置 → Antigravity 订阅」点击「诊断并修复」检查代理与 agy 登录状态。',
+          '若重发后仍闪退，请打开「设置 → Antigravity 订阅」查看诊断详情与代理状态。',
+        ),
       ),
     }
   }
 
   // 16. Proxy / TLS / network / socket / EOF failures
-  if (/proxyconnect|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EPIPE|socket hang up|fetch failed|tls|handshake|CERT_|\bEOF\b|unexpected end|connection reset|connection closed|network is unreachable/i.test(trimmed) || diagRoot === 'oauth_network_error') {
+  if (/\b407\b|proxyconnect|bad proxy|socks5?|\bsocks\b|ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EPIPE|broken pipe|socket hang up|fetch failed|tls|handshake|CERT_|ERR_SSL|EPROTO|certificate|\bEOF\b|unexpected end|stream closed|stream terminated|connection reset|connection closed|network is unreachable/i.test(trimmed) || diagRoot === 'oauth_network_error') {
     const frag = translateTechnicalFragment(trimmed)
     return {
       code: 'TRANSPORT',
@@ -480,7 +607,10 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
         '网络或代理连接中断',
         '与 Google Antigravity 服务通信时发生网络传输错误。',
         `${frag ? `${frag}。` : '代理节点或底层网络连接不稳定导致传输中断。'} ${diagExtra}`.trim(),
-        '1. 确认 Clash Verge 等代理客户端正常运行；2. 打开「设置 → Antigravity 订阅」点击「诊断并修复」自动测试并切换健康的代理节点，完成后重试对话。',
+        withRepairedFix(
+          '1. 打开「设置 → Antigravity 订阅 → 代理与节点优先级」，确认所选代理模式（独享节点 / 借用 Clash / 自定义代理 / 直连，免开系统代理）正常；2. 点击「诊断并修复」自动检测并切换健康节点，完成后重试对话。',
+          '若重发后仍断连，请打开「设置 → Antigravity 订阅 → 代理与节点优先级」测速更换稳定节点。',
+        ),
       ),
     }
   }
@@ -510,7 +640,10 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
         '上游服务端临时异常',
         `${frag || 'Google Antigravity 服务端返回了内部错误'}，暂时无法完成本次生成。`,
         'Google 服务端临时故障、上游网关抖动，或当前代理出口到达上游网关异常。' + (diagExtra ? ` ${diagExtra}` : ''),
-        '1. 等待 10–30 秒后直接重试；2. 若多次出现 502/503，打开「设置 → Antigravity 订阅」切换其他 Clash 节点后再试。',
+        withRepairedFix(
+          '1. 等待 10–30 秒后直接重试；2. 若多次出现 502/503，打开「设置 → Antigravity 订阅 → 代理与节点优先级」切换其他可用代理节点后再试。',
+          '若重发后仍返回 5xx，请稍等 10–30 秒或切换其他可用代理节点后再试。',
+        ),
       ),
     }
   }
@@ -528,15 +661,7 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
     }
   }
 
-  // 20. Already formatted by us (avoid double wrapping)
-  if (trimmed.includes('原因：') && trimmed.includes('修复方法：')) {
-    return {
-      code: typeof error?.code === 'string' && error.code !== 'AUTH' && error.code !== 'QUOTA' ? error.code : 'SERVER',
-      message: diagExtra && !trimmed.includes('自动诊断') ? `${trimmed}\n补充诊断：${diagExtra}` : trimmed,
-    }
-  }
-
-  // 21. Catch-all fallback: still pure, detailed Chinese with cause & recovery steps
+  // 20. Catch-all fallback: still pure, detailed Chinese with cause & recovery steps
   const frag = translateTechnicalFragment(trimmed)
   const hasChinese = /[\u4e00-\u9fff]{3,}/.test(trimmed)
   const cause = frag
@@ -550,7 +675,10 @@ export function formatChatFailure(error, { diagnosis = null, retriedAfterRepair 
       'Antigravity 对话请求失败',
       '本轮请求未能正常完成。',
       cause,
-      '1. 请先直接重试一次对话；2. 若再次失败，打开「设置 → Antigravity 订阅」点击「诊断并修复」检查代理节点、Google 连通性与 agy 登录状态；3. 若会话上下文较长，可先执行 /compact 后重试。',
+      withRepairedFix(
+        '1. 请先直接重试一次对话；2. 若再次失败，打开「设置 → Antigravity 订阅」点击「诊断并修复」检查代理模式、节点连通性与 agy 登录状态；3. 若会话上下文较长，可先执行 /compact 后重试。',
+        '若重发后仍失败，请打开「设置 → Antigravity 订阅」查看诊断详情或先执行 /compact 后重试。',
+      ),
     ),
   }
 }

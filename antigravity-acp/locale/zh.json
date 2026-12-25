@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity ACP (Yulia)",
-    "description": "面向 Windows 开箱即用的 Antigravity ACP 插件（dsh-acp-yulia），通过官方 agy acp 接入 Gemini 与 Claude 模型。支持零配置本机原生直启、插件独立代理（独享节点/自定义代理/热切换）、消息卡死与报错自动诊断修复、动态模型发现及实时订阅额度显示。"
+    "description": "面向 Windows 开箱即用的 Antigravity ACP 插件（dsh-acp-yulia），通过官方 agy acp 接入 Gemini 与 Claude 模型。使用前请先在本机安装 Antigravity CLI 并完成 agy login 登录授权；可在「设置 → Antigravity 订阅」配置插件独立代理（独享节点/借用后台 Clash/自定义代理/直连，免开系统代理）、执行一键诊断与自动修复、刷新动态模型列表并查看实时订阅额度。"
   }
 }

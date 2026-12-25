@@ -11,7 +11,7 @@
  * - Automatic creation of local `dsh-bridge.md` agent definition on first launch
  */
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -19,6 +19,8 @@ import { buildBridgeAgentMarkdown, DEFAULT_ALLOWED_BUILTIN_TOOLS, isManagedBridg
 
 const COMMON_PROXY_PORTS = [7897, 7890, 7898, 10809, 10808, 2080, 1081]
 const SYSTEM_PROXY_CACHE_MS = 15_000
+const PROXY_ENV_LOWER_KEYS = new Set(['http_proxy', 'https_proxy', 'all_proxy'])
+const NO_PROXY_ENV_LOWER_KEYS = new Set(['no_proxy'])
 let systemProxyCache = { at: 0, value: null }
 
 /** True when `acpCommand` looks like an automated test mock runner rather than real `agy`. */
@@ -32,7 +34,7 @@ export function isLocalRoute(route = {}, env = process.env) {
   if (mode === 'local') return true
   if (mode === 'ssh') return false
   if (env.DSH_AGY_ACP_COMMAND || env.DSH_AGY_NO_TUNNEL === '1') return true
-  // Zero-config out-of-the-box default: when no SSH host is configured, use local agy!
+  // Zero-config out-of-the-box default: when no SSH host is configured, use local agy
   return !String(route?.sshHost || '').trim()
 }
 
@@ -47,11 +49,18 @@ export function normalizePathString(raw) {
   return p
 }
 
-/** Extract proxy URL if hardcoded in DSH_AGY_ACP_COMMAND (e.g. HTTPS_PROXY=http://127.0.0.1:7897). */
+/** Extract proxy URL if hardcoded in DSH_AGY_ACP_COMMAND (supports quotes and ALL_PROXY). */
 export function parseProxyFromCommand(acpCommand = process.env.DSH_AGY_ACP_COMMAND || '') {
   if (!acpCommand) return ''
-  const match = /(?:HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy)=([^\s"']+)/.exec(acpCommand)
-  return match ? normalizeProxyUrl(match[1].trim()) : ''
+  const httpMatch = /(?:^|[\s;])(?:HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy)=(?:"([^"]+)"|'([^']+)'|([^\s"';]+))/.exec(acpCommand)
+  if (httpMatch) {
+    return normalizeProxyUrl((httpMatch[1] ?? httpMatch[2] ?? httpMatch[3] ?? '').trim())
+  }
+  const allMatch = /(?:^|[\s;])(?:ALL_PROXY|all_proxy)=(?:"([^"]+)"|'([^']+)'|([^\s"';]+))/.exec(acpCommand)
+  if (allMatch) {
+    return normalizeProxyUrl((allMatch[1] ?? allMatch[2] ?? allMatch[3] ?? '').trim())
+  }
+  return ''
 }
 
 /** Normalize a host:port or URL proxy string into `scheme://host:port`. */
@@ -69,7 +78,11 @@ export function parseProxyUrl(urlString) {
   if (!normalized) return { url: '', host: '', port: 0, protocol: '' }
   try {
     const parsed = new URL(normalized)
-    const defaultPort = parsed.protocol === 'https:' ? 443 : parsed.protocol === 'socks5:' || parsed.protocol === 'socks:' ? 1080 : 80
+    const defaultPort = parsed.protocol === 'https:'
+      ? 443
+      : (parsed.protocol === 'socks5:' || parsed.protocol === 'socks5h:' || parsed.protocol === 'socks:')
+        ? 1080
+        : 80
     return {
       url: normalized,
       host: parsed.hostname || '127.0.0.1',
@@ -87,7 +100,7 @@ export function portOfProxyUrl(urlString) {
 }
 
 /**
- * Parse Windows Registry `ProxyServer` value into an HTTP/HTTPS proxy URL.
+ * Parse Windows Registry `ProxyServer` value into an HTTP/HTTPS/SOCKS5 proxy URL.
  * Supports:
  * - `127.0.0.1:7897`
  * - `http://127.0.0.1:7897`
@@ -117,10 +130,31 @@ export function parseWindowsProxyServer(raw) {
   return ''
 }
 
-/** Read the OS system proxy setting (read-only, cached for 15s). */
+/** Parse macOS `scutil --proxy` output into an HTTP or SOCKS5 proxy URL. */
+export function parseMacOsScutilProxy(stdout = '') {
+  const text = String(stdout || '')
+  if (/HTTPSEnable\s*:\s*1/.test(text)) {
+    const host = (/HTTPSProxy\s*:\s*([^\s]+)/.exec(text) || [])[1]
+    const port = (/HTTPSPort\s*:\s*(\d+)/.exec(text) || [])[1]
+    if (host && port) return `http://${host}:${port}`
+  }
+  if (/HTTPEnable\s*:\s*1/.test(text)) {
+    const host = (/HTTPProxy\s*:\s*([^\s]+)/.exec(text) || [])[1]
+    const port = (/HTTPPort\s*:\s*(\d+)/.exec(text) || [])[1]
+    if (host && port) return `http://${host}:${port}`
+  }
+  if (/SOCKSEnable\s*:\s*1/.test(text)) {
+    const host = (/SOCKSProxy\s*:\s*([^\s]+)/.exec(text) || [])[1]
+    const port = (/SOCKSPort\s*:\s*(\d+)/.exec(text) || [])[1]
+    if (host && port) return `socks5://${host}:${port}`
+  }
+  return ''
+}
+
+/** Read the OS system proxy setting (read-only, cached briefly; bypassCache refreshes cache). */
 export async function readSystemProxy({ bypassCache = false, platform = process.platform, execFn = null } = {}) {
   const now = Date.now()
-  if (!bypassCache && systemProxyCache.value !== null && now - systemProxyCache.at < SYSTEM_PROXY_CACHE_MS) {
+  if (!bypassCache && typeof execFn !== 'function' && platform === process.platform && systemProxyCache.value !== null && now - systemProxyCache.at < SYSTEM_PROXY_CACHE_MS) {
     return systemProxyCache.value
   }
 
@@ -150,24 +184,14 @@ export async function readSystemProxy({ bypassCache = false, platform = process.
       const stdout = await new Promise((resolve) => {
         execFile('scutil', ['--proxy'], { timeout: 2500 }, (err, out) => resolve(err ? '' : String(out || '')))
       })
-      const httpsEnabled = /HTTPSEnable\s*:\s*1/.test(stdout)
-      const httpEnabled = /HTTPEnable\s*:\s*1/.test(stdout)
-      if (httpsEnabled) {
-        const host = (/HTTPSProxy\s*:\s*([^\s]+)/.exec(stdout) || [])[1]
-        const port = (/HTTPSPort\s*:\s*(\d+)/.exec(stdout) || [])[1]
-        if (host && port) result = `http://${host}:${port}`
-      } else if (httpEnabled) {
-        const host = (/HTTPProxy\s*:\s*([^\s]+)/.exec(stdout) || [])[1]
-        const port = (/HTTPPort\s*:\s*(\d+)/.exec(stdout) || [])[1]
-        if (host && port) result = `http://${host}:${port}`
-      }
+      result = parseMacOsScutilProxy(stdout)
     }
   } catch {
     result = ''
   }
 
-  if (!bypassCache && typeof execFn !== 'function') {
-    systemProxyCache = { at: now, value: result }
+  if (typeof execFn !== 'function' && platform === process.platform) {
+    systemProxyCache = { at: Date.now(), value: result }
   }
   return result
 }
@@ -175,6 +199,7 @@ export async function readSystemProxy({ bypassCache = false, platform = process.
 function rawLoopbackProbe(port, payload, host = '127.0.0.1', timeoutMs = 350) {
   return new Promise((resolve) => {
     let done = false
+    let didConnect = false
     let buf = Buffer.alloc(0)
     let settleTimer = null
     const finish = (res) => {
@@ -187,6 +212,7 @@ function rawLoopbackProbe(port, payload, host = '127.0.0.1', timeoutMs = 350) {
     const sock = net.createConnection({ host, port })
     sock.setTimeout(timeoutMs)
     sock.once('connect', () => {
+      didConnect = true
       if (payload) sock.write(payload)
     })
     sock.on('data', (chunk) => {
@@ -196,9 +222,9 @@ function rawLoopbackProbe(port, payload, host = '127.0.0.1', timeoutMs = 350) {
         settleTimer.unref?.()
       }
     })
-    sock.once('end', () => finish({ connected: true, eof: true, data: buf }))
-    sock.once('timeout', () => finish({ connected: true, timeout: true, data: buf }))
-    sock.once('error', () => finish({ connected: false, data: buf }))
+    sock.once('end', () => finish({ connected: didConnect, eof: true, data: buf }))
+    sock.once('timeout', () => finish({ connected: didConnect, timeout: true, data: buf }))
+    sock.once('error', () => finish({ connected: didConnect, data: buf }))
   })
 }
 
@@ -210,6 +236,7 @@ function looksLikeHttpProxyConnectReply(buf) {
   const reason = String(match[2] || '')
   // Ordinary web servers reject CONNECT with 400/404/405/501/3xx or serve HTML.
   if (status === 407 || status === 502 || status === 503) return true
+  if (status === 400 && /proxy-authenticate|proxy-agent/i.test(text)) return true
   if (status === 200) {
     if (/connection\s+established/i.test(reason)) return true
     return !/content-type\s*:\s*text\/html/i.test(text)
@@ -229,9 +256,10 @@ export async function detectLoopbackProxyProtocol(port, host = '127.0.0.1', time
   const socksRes = await rawLoopbackProbe(port, Buffer.from([0x05, 0x01, 0x00]), host, timeoutMs)
   if (!socksRes.connected) return ''
   const isSocks5 = socksRes.data.length >= 2 && socksRes.data[0] === 0x05 && socksRes.data[1] !== 0xff
+  // Use non-zero reserved loopback port :1 so strict proxies do not reject port 0 with 400
   const httpRes = await rawLoopbackProbe(
     port,
-    Buffer.from('CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n'),
+    Buffer.from('CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n'),
     host,
     timeoutMs,
   )
@@ -265,7 +293,7 @@ function quoteCmdToken(token) {
 }
 
 /**
- * Build a Node `spawn` / `execFile` invocation spec safe on Windows Node 20.12+/22+/24+.
+ * Build a Node `spawn` / `execFile` invocation spec safe on modern Windows Node runtimes.
  * Native `.exe` binaries run directly without a shell; `.cmd`/`.bat` shims run through
  * `cmd.exe /d /s /c` with `windowsVerbatimArguments` to avoid `spawn EINVAL` and DEP0190.
  */
@@ -291,12 +319,12 @@ export function buildExecSpec(binaryPath, args = [], { platform = process.platfo
  *
  * Priority order:
  *   1. Explicit config (DSH_AGY_PROXY / route.proxyUrl / doctor.proxyUrl)
- *   2. Live Clash / Mihomo controller mixed-port (tracks user port changes automatically!)
+ *   2. Live Clash / Mihomo controller mixed-port or socks-port
  *   3. Process environment variables (HTTPS_PROXY / HTTP_PROXY / ALL_PROXY)
  *   4. OS system proxy (Windows WinInet registry / macOS scutil)
  *   5. Legacy proxy embedded in DSH_AGY_ACP_COMMAND
  *   6. Clash TUN direct mode (no HTTP proxy port required)
- *   7. Fast common loopback port probe fallback (7897/7890/7898/10809/10808/...)
+ *   7. Fast common loopback port probe fallback
  */
 export async function discoverActiveProxy({
   clashState = null,
@@ -313,8 +341,10 @@ export async function discoverActiveProxy({
   const cmdPort = portOfProxyUrl(cmdProxy)
 
   const clashPort = Number(clashState?.available ? clashState.mixedPort : 0) || 0
-  if (clashPort > 0 && cmdPort > 0 && cmdPort !== clashPort) {
-    warnings.push(`环境变量 DSH_AGY_ACP_COMMAND 中写死了代理端口 ${cmdPort}，而 Clash 当前混合端口为 ${clashPort}（已自动优先采用 ${clashPort}；建议移除写死端口的 DSH_AGY_ACP_COMMAND 改用自动匹配）`)
+  const clashSocksPort = Number(clashState?.available ? clashState.socksPort : 0) || 0
+  const activeClashPort = clashPort || clashSocksPort
+  if (activeClashPort > 0 && cmdPort > 0 && cmdPort !== activeClashPort) {
+    warnings.push(`环境变量 DSH_AGY_ACP_COMMAND 中写死了代理端口 ${cmdPort}，而 Clash 当前端口为 ${activeClashPort}（已自动优先采用 ${activeClashPort}；建议移除写死端口的 DSH_AGY_ACP_COMMAND 改用自动匹配）`)
   }
 
   const build = (rawUrl, source, extra = {}) => {
@@ -337,9 +367,12 @@ export async function discoverActiveProxy({
     return build(explicit, 'config')
   }
 
-  // 2. Live Clash controller mixed-port
+  // 2. Live Clash controller mixed-port or socks-port
   if (clashPort > 0) {
     return build(`http://127.0.0.1:${clashPort}`, 'clash')
+  }
+  if (clashSocksPort > 0) {
+    return build(`socks5://127.0.0.1:${clashSocksPort}`, 'clash')
   }
 
   // 3. Process environment variables
@@ -393,9 +426,26 @@ export async function discoverActiveProxy({
   }
 }
 
+function isExistingFile(filePath, existsFn, statFn) {
+  if (!filePath) return false
+  try {
+    if (!existsFn(filePath)) return false
+    if (statFn) return Boolean(statFn(filePath)?.isFile?.())
+    if (existsFn === existsSync) return statSync(filePath).isFile()
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isBareBinaryName(candidate) {
+  return Boolean(candidate) && !/[\\/]/.test(candidate)
+}
+
 /**
  * Find the `agy` CLI executable using native Node filesystem checks (Unicode-safe,
  * avoids Windows `where.exe` CP936 mojibake for non-ASCII usernames).
+ * Bare binary names are fully resolved across PATH with `isFile()` validation and `.bat` support.
  */
 export function resolveAgyBinary({
   acpCommand = process.env.DSH_AGY_ACP_COMMAND || '',
@@ -403,23 +453,68 @@ export function resolveAgyBinary({
   env = process.env,
   platform = process.platform,
   existsFn = existsSync,
+  statFn = null,
 } = {}) {
+  const pathEnv = String(env.PATH || env.Path || '')
+  const pathDirs = pathEnv
+    .split(delimiter)
+    .map((d) => d.trim().replace(/^"|"$/g, ''))
+    .filter(Boolean)
+  const defaultNames = platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy.bat', 'agy'] : ['agy']
+
+  const resolveBareInPath = (bareName) => {
+    const lower = bareName.toLowerCase()
+    const hasWinExt = platform === 'win32' && /\.(?:exe|cmd|bat)$/i.test(lower)
+    const namesToTry = hasWinExt
+      ? [bareName]
+      : (platform === 'win32' ? [`${bareName}.exe`, `${bareName}.cmd`, `${bareName}.bat`, bareName] : [bareName])
+    for (const dir of pathDirs) {
+      for (const name of namesToTry) {
+        const full = join(dir, name)
+        if (isExistingFile(full, existsFn, statFn)) return full
+      }
+    }
+    return ''
+  }
+
+  let bareFallback = ''
   const explicitBin = String(configured || env.DSH_AGY_BINARY || '').trim()
   if (explicitBin) {
     const norm = normalizePathString(explicitBin)
-    if (norm && existsFn(norm)) return norm
+    if (norm) {
+      if (!isBareBinaryName(norm)) {
+        if (isExistingFile(norm, existsFn, statFn)) return norm
+      } else {
+        const fromPath = resolveBareInPath(norm)
+        if (fromPath) return fromPath
+        bareFallback = norm
+      }
+    }
   }
 
   if (acpCommand) {
     const quoted = /"([^"]*\bagy(?:\.(?:exe|cmd|bat))?)"|'([^']*\bagy(?:\.(?:exe|cmd|bat))?)'/i.exec(acpCommand)
     if (quoted) {
       const candidate = normalizePathString(quoted[1] || quoted[2])
-      if (candidate && existsFn(candidate)) return candidate
+      if (candidate && !isBareBinaryName(candidate) && isExistingFile(candidate, existsFn, statFn)) return candidate
+      if (candidate && isBareBinaryName(candidate)) {
+        const fromPath = resolveBareInPath(candidate)
+        if (fromPath) return fromPath
+        if (!bareFallback) bareFallback = candidate
+      }
     }
     const bare = /(?:^|\s)([^\s"']*\bagy(?:\.(?:exe|cmd|bat))?)(?:\s|$)/i.exec(acpCommand)
     if (bare) {
       const candidate = normalizePathString(bare[1])
-      if (candidate && (candidate === 'agy' || candidate === 'agy.exe' || candidate === 'agy.cmd' || existsFn(candidate))) return candidate
+      if (candidate) {
+        if (!isBareBinaryName(candidate)) {
+          if (isExistingFile(candidate, existsFn, statFn)) return candidate
+        } else {
+          const fromPath = resolveBareInPath(candidate)
+          if (fromPath) return fromPath
+          if (!bareFallback) bareFallback = candidate
+        }
+      }
     }
   }
 
@@ -436,6 +531,7 @@ export function resolveAgyBinary({
       join(home, '.local', 'bin', 'agy.exe'),
       join(localAppData, 'Programs', 'Antigravity', 'bin', 'agy.cmd'),
       join(appData, 'npm', 'agy.cmd'),
+      join(appData, 'npm', 'agy.bat'),
     )
   } else {
     candidates.push(
@@ -445,22 +541,17 @@ export function resolveAgyBinary({
     )
   }
 
-  // Scan PATH directly in Node (100% Unicode-safe on Windows)
-  const pathEnv = String(env.PATH || env.Path || '')
-  const names = platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy'] : ['agy']
-  for (const dir of pathEnv.split(delimiter).filter(Boolean)) {
-    const cleanDir = dir.trim().replace(/^"|"$/g, '')
-    if (!cleanDir) continue
-    for (const name of names) {
-      candidates.push(join(cleanDir, name))
+  // Scan PATH directly in Node (Unicode-safe on Windows, validates isFile and includes .bat)
+  for (const dir of pathDirs) {
+    for (const name of defaultNames) {
+      candidates.push(join(dir, name))
     }
   }
 
   for (const candidate of candidates) {
-    try {
-      if (existsFn(candidate)) return candidate
-    } catch { /* ignore invalid path segment */ }
+    if (isExistingFile(candidate, existsFn, statFn)) return candidate
   }
+  if (bareFallback) return bareFallback
   return platform === 'win32' ? 'agy.exe' : 'agy'
 }
 
@@ -544,28 +635,39 @@ export function ensureLocalBridgeAgent({
   return agentFile
 }
 
-/** Build environment variables with automatic dynamic proxy injection (no hardcoded port). */
+function deleteEnvKeysCaseInsensitive(envObj, lowerKeySet) {
+  for (const key of Object.keys(envObj)) {
+    if (lowerKeySet.has(key.toLowerCase())) {
+      delete envObj[key]
+    }
+  }
+}
+
+/** Build environment variables with automatic dynamic proxy injection (case-insensitive cleanup for Windows). */
 export function buildProxyEnv(proxyUrl = '', baseEnv = process.env, { clearOnEmpty = false } = {}) {
   const env = { ...baseEnv }
   if (proxyUrl) {
+    const existingNoProxyParts = []
+    for (const [key, val] of Object.entries(env)) {
+      if (NO_PROXY_ENV_LOWER_KEYS.has(key.toLowerCase()) && val) {
+        for (const item of String(val).split(',')) {
+          const t = item.trim()
+          if (t) existingNoProxyParts.push(t)
+        }
+      }
+    }
+    deleteEnvKeysCaseInsensitive(env, PROXY_ENV_LOWER_KEYS)
+    deleteEnvKeysCaseInsensitive(env, NO_PROXY_ENV_LOWER_KEYS)
     env.HTTP_PROXY = proxyUrl
     env.HTTPS_PROXY = proxyUrl
     env.http_proxy = proxyUrl
     env.https_proxy = proxyUrl
-    delete env.ALL_PROXY
-    delete env.all_proxy
-    const existingNoProxy = String(env.NO_PROXY || env.no_proxy || '').trim()
     const required = ['127.0.0.1', 'localhost', '::1']
-    const merged = [...new Set([...existingNoProxy.split(',').map((s) => s.trim()).filter(Boolean), ...required])]
+    const merged = [...new Set([...existingNoProxyParts, ...required])]
     env.NO_PROXY = merged.join(',')
     env.no_proxy = env.NO_PROXY
   } else if (clearOnEmpty) {
-    delete env.HTTP_PROXY
-    delete env.HTTPS_PROXY
-    delete env.http_proxy
-    delete env.https_proxy
-    delete env.ALL_PROXY
-    delete env.all_proxy
+    deleteEnvKeysCaseInsensitive(env, PROXY_ENV_LOWER_KEYS)
   }
   return env
 }
@@ -577,25 +679,29 @@ export function buildProxyLoginCommand(proxyUrl = '', { platform = process.platf
   if (!cleanUrl) return cmd
   if (platform === 'win32') {
     const psEscaped = cleanUrl.replaceAll("'", "''")
-    return `$env:HTTPS_PROXY='${psEscaped}'; $env:HTTP_PROXY='${psEscaped}'; $env:NO_PROXY='127.0.0.1,localhost,::1'; ${cmd}`
+    return `$env:HTTPS_PROXY='${psEscaped}'; $env:HTTP_PROXY='${psEscaped}'; $env:ALL_PROXY=''; $env:NO_PROXY='127.0.0.1,localhost,::1'; ${cmd}`
   }
   const shEscaped = cleanUrl.replaceAll("'", "'\\''")
-  return `HTTPS_PROXY='${shEscaped}' HTTP_PROXY='${shEscaped}' NO_PROXY='127.0.0.1,localhost,::1' ${cmd}`
+  return `HTTPS_PROXY='${shEscaped}' HTTP_PROXY='${shEscaped}' ALL_PROXY='' NO_PROXY='127.0.0.1,localhost,::1' ${cmd}`
 }
 
 /**
  * Determine whether an `ACP_COMMAND` string is just a standard local `agy acp`
  * wrapper with a stale hardcoded proxy port, so we can keep its flags while
- * overriding the proxy URL dynamically.
+ * overriding the proxy URL dynamically (supports quotes, ALL_PROXY, and `$` literals safely).
  */
-function rewriteStaleProxyInCommand(acpCommand, liveProxyUrl) {
+export function rewriteStaleProxyInCommand(acpCommand, liveProxyUrl) {
   if (!acpCommand || !liveProxyUrl) return acpCommand
   const livePort = portOfProxyUrl(liveProxyUrl)
   const cmdPort = portOfProxyUrl(parseProxyFromCommand(acpCommand))
   if (!livePort || !cmdPort || livePort === cmdPort) return acpCommand
   return acpCommand.replace(
-    /((?:HTTPS_PROXY|HTTP_PROXY|https_proxy|http_proxy)=)([^\s"']+)/g,
-    `$1${liveProxyUrl}`,
+    /((?:^|[\s;])(?:HTTPS_PROXY|HTTP_PROXY|ALL_PROXY|https_proxy|http_proxy|all_proxy)=)(?:"([^"]+)"|'([^']+)'|([^\s"';]+))/g,
+    (_match, prefix, dq, sq) => {
+      if (dq !== undefined) return `${prefix}"${liveProxyUrl}"`
+      if (sq !== undefined) return `${prefix}'${liveProxyUrl}'`
+      return `${prefix}${liveProxyUrl}`
+    },
   )
 }
 
@@ -617,8 +723,9 @@ export function buildLocalAgySpawnSpec({
   env = process.env,
   platform = process.platform,
   ensureAgent = true,
+  clearProxyOnEmpty = !isMockAcpCommand(acpCommand),
 } = {}) {
-  const spawnEnv = buildProxyEnv(proxyUrl, env)
+  const spawnEnv = buildProxyEnv(proxyUrl, env, { clearOnEmpty: Boolean(clearProxyOnEmpty) })
 
   if (acpCommand && acpCommand.trim()) {
     const isMock = isMockAcpCommand(acpCommand)

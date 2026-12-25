@@ -18,7 +18,7 @@
  */
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -73,15 +73,26 @@ function killProcessTree(child) {
 
 /** Server name agy prefixes onto our MCP tools; anything else is one of agy's own tools. */
 const MCP_SERVER = 'dsh'
-const TOOLS_POLICY = toolsConfig()
+function currentToolsPolicy() {
+  const cfg = toolsConfig()
+  const allowedBuiltins = new Set(resolveAllowedBuiltins({ configured: cfg.allowedBuiltins }))
+  const envMax = Number(process.env.DSH_AGY_TOOL_DESC_MAX)
+  const descriptionMaxChars = (Number.isFinite(envMax) && envMax > 0)
+    ? Math.max(256, Math.floor(envMax))
+    : (cfg.descriptionMaxChars || DEFAULT_TOOL_DESC_MAX)
+  const showNativeProgress = process.env.DSH_AGY_NATIVE_PROGRESS !== '0' && cfg.showNativeProgress !== false
+  const dedupeContext = process.env.DSH_AGY_DEDUPE_CONTEXT !== '0' && cfg.dedupeContext !== false
+  return { allowedBuiltins, descriptionMaxChars, showNativeProgress, dedupeContext }
+}
+const INITIAL_TOOLS_POLICY = currentToolsPolicy()
 /** Whitelisted Antigravity built-in tools (single source of truth shared with `dsh-bridge.md`). */
-const ALLOWED_BUILTIN_TOOLS = new Set(resolveAllowedBuiltins({ configured: TOOLS_POLICY.allowedBuiltins }))
+const ALLOWED_BUILTIN_TOOLS = INITIAL_TOOLS_POLICY.allowedBuiltins
 /** Maximum characters forwarded per MCP tool description (preserves full PTC `run_code` docs). */
-const TOOL_DESC_MAX = Number(process.env.DSH_AGY_TOOL_DESC_MAX || TOOLS_POLICY.descriptionMaxChars || DEFAULT_TOOL_DESC_MAX)
+const TOOL_DESC_MAX = INITIAL_TOOLS_POLICY.descriptionMaxChars
 /** Emit live progress lines into the reasoning stream while whitelisted native tools run. */
-const SHOW_NATIVE_PROGRESS = process.env.DSH_AGY_NATIVE_PROGRESS !== '0' && TOOLS_POLICY.showNativeProgress !== false
+const SHOW_NATIVE_PROGRESS = INITIAL_TOOLS_POLICY.showNativeProgress
 /** Deduplicate identical/superseded `<system-reminder>` & runtime-context snapshots across turns/replays. */
-const DEDUPE_CONTEXT = process.env.DSH_AGY_DEDUPE_CONTEXT !== '0' && TOOLS_POLICY.dedupeContext !== false
+const DEDUPE_CONTEXT = INITIAL_TOOLS_POLICY.dedupeContext
 /** Corrective rules sent only when retrying an empty turn after a disallowed built-in tool call. */
 const TOOL_RULES = buildToolRules({ allowedTools: [...ALLOWED_BUILTIN_TOOLS] })
 function parsePositiveInt(value) {
@@ -130,7 +141,11 @@ const MODELS_TTL_MS = Number(process.env.DSH_AGY_MODELS_TTL_MS ?? 300_000)
 const MODELS_DISCOVERY_TIMEOUT_MS = Number(process.env.DSH_AGY_MODELS_TIMEOUT_MS ?? 15_000)
 /** Opt-in flag allowing mock ACP test runners to exercise live startup/read catalog probes. */
 const MOCK_CATALOG_PROBE = process.env.DSH_AGY_MOCK_CATALOG === '1'
-const PARK_SETTLE_MS = 300
+const PARK_SETTLE_MS = (() => {
+  const envVal = Number(process.env.DSH_AGY_PARK_SETTLE_MS)
+  if (Number.isFinite(envVal) && envVal >= 10) return Math.round(envVal)
+  return 80
+})()
 /**
  * agy caps a single MCP call at 180s and Gemini's implicit cache has an idle TTL,
  * so a long tool answers with a still-running notice before either bites.
@@ -311,6 +326,39 @@ function diag(event, fields = {}) {
 }
 
 /** Tiny persisted map: conversation key -> the ACP session it is bound to. */
+function abortError() {
+  const err = new Error('aborted')
+  err.code = 'ABORTED'
+  return err
+}
+
+function raceAbort(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => {})
+    return Promise.reject(abortError())
+  }
+  let onAbort
+  const abortPromise = new Promise((_, reject) => {
+    onAbort = () => reject(abortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  const safeWork = Promise.resolve(promise)
+  return Promise.race([safeWork, abortPromise]).finally(() => {
+    signal.removeEventListener('abort', onAbort)
+    if (signal.aborted) safeWork.catch(() => {})
+  })
+}
+
+function isEphemeralPurpose(purpose) {
+  return Boolean(purpose && purpose !== 'main')
+}
+
+const LEGACY_EPHEMERAL_STORE_SUFFIX = /:(?:compaction|session-title|timeline-report|open-skydive|title|summary|auxiliary|subtask|background-title)(?::[0-9a-f]{6})?$/i
+function isLegacyEphemeralStoreKey(key) {
+  return LEGACY_EPHEMERAL_STORE_SUFFIX.test(String(key ?? ''))
+}
+
 class SessionStore {
   constructor(path) {
     this.path = path
@@ -319,13 +367,21 @@ class SessionStore {
     try {
       const raw = readFileSync(path, 'utf8')
       const parsed = JSON.parse(raw)
-      if (parsed && typeof parsed === 'object') this.entries = parsed
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        let pruned = false
+        for (const [k, v] of Object.entries(parsed)) {
+          if (isLegacyEphemeralStoreKey(k)) { pruned = true; continue }
+          this.entries[k] = v
+        }
+        if (pruned) this.#scheduleSave()
+      }
     } catch { this.entries = {} }
   }
 
   get(key) { return this.entries[key] }
 
   set(key, value) {
+    if (isLegacyEphemeralStoreKey(key)) return
     this.entries[key] = { ...value, savedAt: new Date().toISOString() }
     this.#scheduleSave()
   }
@@ -343,7 +399,12 @@ class SessionStore {
   }
 
   save() {
+    let tmp
+    let renamed = false
     try {
+      for (const key of Object.keys(this.entries)) {
+        if (isLegacyEphemeralStoreKey(key)) delete this.entries[key]
+      }
       const maxEntries = Number(process.env.DSH_AGY_SESSION_STORE_MAX ?? 120)
       const keys = Object.keys(this.entries)
       if (Number.isFinite(maxEntries) && maxEntries > 0 && keys.length > maxEntries) {
@@ -353,10 +414,16 @@ class SessionStore {
           .forEach((key) => { delete this.entries[key] })
       }
       mkdirSync(join(this.path, '..'), { recursive: true })
-      const tmp = `${this.path}.tmp`
-      writeFileSync(tmp, JSON.stringify(this.entries, null, 2))
+      const suffix = randomBytes(4).toString('hex')
+      tmp = `${this.path}.${process.pid}.${suffix}.tmp`
+      writeFileSync(tmp, JSON.stringify(this.entries), 'utf8')
       renameSync(tmp, this.path)
-    } catch { /* a cache file must never break a turn */ }
+      renamed = true
+    } catch { /* a cache file must never break a turn */ } finally {
+      if (tmp && !renamed) {
+        try { unlinkSync(tmp) } catch { /* ignore cleanup error */ }
+      }
+    }
   }
 }
 
@@ -485,6 +552,8 @@ class Link {
     this.runtime = runtime
     /** sessionId -> conversation, so notifications route to the owning session. */
     this.listeners = new Map()
+    /** Short-lived buffer for early session/update frames arriving in the same chunk as session/new. */
+    this.bufferedUpdates = new Map()
     /** Agent version, used to gate workarounds for behaviour upstream fixed. */
     this.agentVersion = undefined
     this.child = undefined
@@ -580,6 +649,7 @@ class Link {
       })
       this.launchKind = spec.launchKind
       this.agyBinary = spec.agyBinary
+      this.agyHome = spec.agyHome
       this.proxyUrl = proxyUrl
       this.proxyDisplayUrl = proxyDisplayUrl || proxyUrl
       this.proxySource = proxySource
@@ -597,9 +667,20 @@ class Link {
         `export PATH="$HOME/.local/bin:$PATH"; exec agy acp ${flags}`],
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
     }
+    this.child.stdout.setEncoding('utf8')
+    this.child.stderr.setEncoding('utf8')
+    this.child.stdin?.on('error', (error) => {
+      if (epoch !== this.epoch || this.closed) return
+      const msg = error instanceof Error ? error.message : String(error)
+      log(this.ctx, `ACP stdin error: ${msg}`)
+      this.#failAllPending(new Error(`ACP stdin write failed: ${msg}`))
+    })
     this.child.on('error', (error) => this.#onSpawnError(error, epoch))
-    this.child.stdout.on('data', (chunk) => this.#onData(chunk.toString()))
-    this.child.stderr.on('data', (chunk) => { this.stderr = (this.stderr + chunk.toString()).slice(-2000) })
+    this.child.stdout.on('data', (chunk) => this.#onData(typeof chunk === 'string' ? chunk : chunk.toString('utf8')))
+    this.child.stderr.on('data', (chunk) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      this.stderr = (this.stderr + text).slice(-2000)
+    })
     this.child.on('exit', (code) => this.#onExit(code, epoch))
     const init = await this.request('initialize', {
       protocolVersion: 1,
@@ -612,6 +693,17 @@ class Link {
     return init
   }
 
+  #failAllPending(error) {
+    if (this.pending.size === 0) return
+    for (const pending of this.pending.values()) pending.reject(error)
+    this.pending.clear()
+  }
+
+  #clearBufferedUpdates() {
+    for (const bucket of this.bufferedUpdates.values()) clearTimeout(bucket.timer)
+    this.bufferedUpdates.clear()
+  }
+
   #onSpawnError(spawnError, epoch) {
     if (epoch !== this.epoch || this.closed) return
     const msg = spawnError instanceof Error ? spawnError.message : String(spawnError)
@@ -619,8 +711,8 @@ class Link {
       ? `（未找到可执行文件：${this.agyBinary || 'agy'}，请确认 Antigravity CLI 已安装）`
       : ''
     const error = new Error(`agy acp failed to start: ${msg}${hint}`)
-    for (const pending of this.pending.values()) pending.reject(error)
-    this.pending.clear()
+    this.#failAllPending(error)
+    this.#clearBufferedUpdates()
     this.child = undefined
     this.ready = undefined
     for (const conversation of this.listeners.values()) conversation.fail(error)
@@ -630,8 +722,8 @@ class Link {
   #onExit(code, epoch) {
     if (epoch !== this.epoch || this.closed) return
     const error = new Error(`agy acp exited (${code ?? 'signal'}); ${this.stderr.slice(-400)}`)
-    for (const pending of this.pending.values()) pending.reject(error)
-    this.pending.clear()
+    this.#failAllPending(error)
+    this.#clearBufferedUpdates()
     this.child = undefined
     this.ready = undefined
     // One front process serves them all: every session on it dies with it.
@@ -642,6 +734,14 @@ class Link {
   /** Attach a conversation so its session's notifications route to it. */
   register(sessionId, conversation) {
     this.listeners.set(sessionId, conversation)
+    const buffered = this.bufferedUpdates.get(sessionId)
+    if (buffered) {
+      clearTimeout(buffered.timer)
+      this.bufferedUpdates.delete(sessionId)
+      for (const update of buffered.items) {
+        try { conversation.onUpdate(update) } catch { /* ignore */ }
+      }
+    }
   }
 
   unregister(sessionId) {
@@ -676,12 +776,31 @@ class Link {
   #onNotification(message) {
     if (message.method !== 'session/update') return
     const sessionId = message.params?.sessionId
+    const update = message.params?.update ?? {}
     const conversation = this.listeners.get(sessionId)
-    if (conversation === undefined) {
-      diag('update.unrouted', { sessionId })
+    if (conversation !== undefined) {
+      conversation.onUpdate(update)
       return
     }
-    conversation.onUpdate(message.params?.update ?? {})
+    if (sessionId !== undefined && sessionId !== null && String(sessionId) !== '') {
+      let bucket = this.bufferedUpdates.get(sessionId)
+      if (!bucket) {
+        const timer = setTimeout(() => {
+          const expired = this.bufferedUpdates.get(sessionId)
+          if (!expired) return
+          this.bufferedUpdates.delete(sessionId)
+          for (let i = 0; i < expired.items.length; i += 1) {
+            diag('update.unrouted', { sessionId })
+          }
+        }, 250)
+        timer.unref?.()
+        bucket = { items: [], timer }
+        this.bufferedUpdates.set(sessionId, bucket)
+      }
+      if (bucket.items.length < 32) bucket.items.push(update)
+      return
+    }
+    diag('update.unrouted', { sessionId })
   }
 
   #onRequest(message) {
@@ -716,31 +835,57 @@ class Link {
 
   #reply(id, result, error) {
     const payload = error ? { jsonrpc: '2.0', id, error } : { jsonrpc: '2.0', id, result }
-    this.child?.stdin?.write(JSON.stringify(payload) + '\n')
+    const stdin = this.child?.stdin
+    if (!stdin || stdin.destroyed || stdin.writableEnded) return
+    try {
+      stdin.write(JSON.stringify(payload) + '\n', (writeErr) => {
+        if (writeErr) log(this.ctx, `ACP reply write error: ${writeErr.message}`)
+      })
+    } catch (writeErr) {
+      log(this.ctx, `ACP reply write error: ${writeErr instanceof Error ? writeErr.message : writeErr}`)
+    }
   }
 
   request(method, params, timeoutMs = 180_000) {
-    if (!this.child?.stdin) return Promise.reject(new Error('ACP process is not running'))
+    const stdin = this.child?.stdin
+    if (!stdin || stdin.destroyed || stdin.writableEnded) return Promise.reject(new Error('ACP process is not running'))
     const id = `c${++this.nextId}`
     return new Promise((resolve, reject) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`ACP ${method} timed out after ${timeoutMs}ms`))
       }, timeoutMs) : undefined
-      this.pending.set(id, {
+      const entry = {
         resolve: (value) => { clearTimeout(timer); resolve(value) },
         reject: (error) => { clearTimeout(timer); reject(error) },
-      })
-      this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+      }
+      this.pending.set(id, entry)
+      const failWrite = (writeErr) => {
+        if (!this.pending.has(id)) return
+        this.pending.delete(id)
+        const msg = writeErr instanceof Error ? writeErr.message : String(writeErr)
+        entry.reject(new Error(`ACP ${method} write failed: ${msg}`))
+      }
+      try {
+        stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n', (writeErr) => {
+          if (writeErr) failWrite(writeErr)
+        })
+      } catch (writeErr) {
+        failWrite(writeErr)
+      }
     })
   }
 
   notify(method, params) {
-    try { this.child?.stdin?.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n') } catch { /* dead peer */ }
+    const stdin = this.child?.stdin
+    if (!stdin || stdin.destroyed || stdin.writableEnded) return
+    try { stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n', () => {}) } catch { /* dead peer */ }
   }
 
-  stop() {
+  stop(reason = 'ACP link was stopped') {
     this.closed = true
+    this.#failAllPending(new Error(reason))
+    this.#clearBufferedUpdates()
     this.listeners.clear()
     killProcessTree(this.child)
     this.child = undefined
@@ -749,8 +894,11 @@ class Link {
 }
 
 class Conversation {
-  constructor(key) {
+  constructor(key, { ephemeral = false } = {}) {
     this.key = key
+    this.ephemeral = Boolean(ephemeral)
+    this.reclaiming = false
+    this.hasMcpServer = true
     // Stable for the conversation's whole life: rotating these used to 401
     // tool calls that were already in flight on the remote side.
     this.tenant = randomBytes(8).toString('hex')
@@ -818,6 +966,10 @@ class Conversation {
     this.refusals = []
     /** Per-turn progress phase tracking for whitelisted native tool calls (toolCallId -> 'start'|'done'). */
     this.nativeToolStates = new Map()
+    /** Per-turn tool_call metadata cache (toolCallId -> identity/args/title) for partial tool_call_update frames. */
+    this.toolCallMeta = new Map()
+    /** Delayed foreground-collision retry timer, cleared on turn cancel/begin/restart. */
+    this.collisionTimer = undefined
     /** Latest delivered hashes of superseding context snapshots (session-context / skill-catalog / runtime-context). */
     this.lastSnapshots = new Map()
     /** Tool fingerprint last served via MCP `tools/list`, for live `notifications/tools/list_changed` hot-reload. */
@@ -859,11 +1011,14 @@ class Conversation {
   }
 
   fail(error) {
+    clearTimeout(this.collisionTimer)
+    this.collisionTimer = undefined
     this.failed = error
     this.sessionId = undefined
     this.baseline = []
-    this.waiter?.reject(error)
+    const waiter = this.waiter
     this.waiter = undefined
+    waiter?.reject(error)
   }
 
   push(event) {
@@ -907,6 +1062,7 @@ class Conversation {
     this.reasoningChars = 0
     this.stepText = ''
     this.nativeToolStates = new Map()
+    this.toolCallMeta = new Map()
   }
 
   resetPromptUsage() {
@@ -1039,18 +1195,53 @@ class Conversation {
     const content = update.content
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       this.receivedActivity = true
-      const info = classifyToolUpdate(update, { mcpServer: MCP_SERVER, allowedTools: ALLOWED_BUILTIN_TOOLS })
+      const rawCallId = update.toolCallId ?? update.id
+      const callId = rawCallId !== undefined && rawCallId !== null && String(rawCallId).trim() !== ''
+        ? String(rawCallId).trim()
+        : ''
+      const cached = callId ? this.toolCallMeta.get(callId) : undefined
+      const rawInfo = classifyToolUpdate(update, { mcpServer: MCP_SERVER, allowedTools: ALLOWED_BUILTIN_TOOLS })
+      const hasExplicitToolName = Boolean(update?.toolName || update?.mcpToolName || update?.name || update?.mcpServerName)
+      const info = (!hasExplicitToolName && cached)
+        ? {
+            isMcp: cached.isMcp,
+            isAllowedBuiltin: cached.isAllowedBuiltin,
+            canonicalName: cached.canonicalName,
+            displayName: cached.displayName || rawInfo.displayName,
+          }
+        : rawInfo
+      const ownArgs = (update?.args && typeof update.args === 'object' ? update.args : null)
+        ?? (update?.rawInput && typeof update.rawInput === 'object' ? update.rawInput : null)
+      const mergedArgs = ownArgs && cached?.args
+        ? { ...cached.args, ...ownArgs }
+        : (ownArgs ?? cached?.args ?? undefined)
+      const mergedTitle = (update?.title && String(update.title).trim() !== '')
+        ? update.title
+        : (cached?.title ?? update?.title)
+      const mergedUpdate = (mergedArgs !== undefined || mergedTitle !== update?.title)
+        ? { ...update, ...(mergedArgs !== undefined ? { args: mergedArgs } : {}), ...(mergedTitle !== undefined ? { title: mergedTitle } : {}) }
+        : update
+      if (callId && (kind === 'tool_call' || !cached || hasExplicitToolName || ownArgs)) {
+        this.toolCallMeta.set(callId, {
+          isMcp: info.isMcp,
+          isAllowedBuiltin: info.isAllowedBuiltin,
+          canonicalName: info.canonicalName,
+          displayName: info.displayName,
+          args: mergedArgs,
+          title: mergedTitle,
+        })
+      }
       if (!info.isMcp && !info.isAllowedBuiltin) {
         this.builtinCalls.push(`${info.displayName}[${update.status ?? '?'}]`)
       } else if (SHOW_NATIVE_PROGRESS && !info.isMcp && info.isAllowedBuiltin) {
         const phase = nativeToolPhase(update.status, kind)
         if (phase) {
-          const callKey = String(update.toolCallId ?? update.id ?? `${info.canonicalName}:${update.title ?? ''}`)
+          const callKey = callId || `${info.canonicalName}:${mergedTitle ?? ''}`
           const prev = this.nativeToolStates.get(callKey)
           const shouldEmit = (phase === 'start' && !prev) || (phase !== 'start' && prev !== 'done')
           if (shouldEmit) {
             this.nativeToolStates.set(callKey, phase === 'start' ? 'start' : 'done')
-            const line = formatNativeToolProgress(update, { canonicalName: info.canonicalName, phase })
+            const line = formatNativeToolProgress(mergedUpdate, { canonicalName: info.canonicalName, phase })
             if (line) {
               this.#close(this.text, 'text')
               const prefix = this.reasoning.text && !this.reasoning.text.endsWith('\n') ? '\n' : ''
@@ -1103,10 +1294,37 @@ class Conversation {
       args = inner
     }
     if (normalized === AWAIT_TOOL) {
-      const id = String(args.call_id ?? '')
+      const id = String(args?.call_id ?? '').trim()
       const ready = this.ready.get(id)
       if (ready) { this.ready.delete(id); respond(ready); return }
-      this.awaiters.set(id, respond)
+      if (!id || !this.openCalls.has(id)) {
+        respond({
+          content: [{ type: 'text', text: `Unknown or already completed call_id: ${id || '(empty)'}. Do not wait on it again.` }],
+          isError: true,
+        })
+        return
+      }
+      const list = this.awaiters.get(id) ?? []
+      const waiterEntry = { respond, timer: undefined, settled: false }
+      const relayTimer = setTimeout(() => {
+        if (waiterEntry.settled) return
+        waiterEntry.settled = true
+        const arr = this.awaiters.get(id)
+        if (arr) {
+          const remaining = arr.filter((entry) => entry !== waiterEntry)
+          if (remaining.length > 0) this.awaiters.set(id, remaining)
+          else this.awaiters.delete(id)
+        }
+        try {
+          respond({
+            content: [{ type: 'text', text: `Still running. Call ${AWAIT_TOOL} with call_id ${id} to collect the result. Do not call the tool again.` }],
+          })
+        } catch { /* gone */ }
+      }, RELAY_AFTER_MS)
+      relayTimer.unref?.()
+      waiterEntry.timer = relayTimer
+      list.push(waiterEntry)
+      this.awaiters.set(id, list)
       return
     }
     const id = `call_${randomBytes(6).toString('hex')}`
@@ -1129,12 +1347,14 @@ class Conversation {
   #scheduleSettle() {
     clearTimeout(this.settle)
     this.settle = setTimeout(() => {
+      if (!this.streaming) return
       const fresh = [...this.openCalls.values()].filter((call) => !call.announced && !call.relayed)
       if (fresh.length === 0) return
       for (const call of fresh) call.announced = true
       this.closeBlocks()
       this.push({ kind: 'tools', calls: fresh })
     }, PARK_SETTLE_MS)
+    this.settle.unref?.()
   }
 
   deliverResults(results) {
@@ -1153,9 +1373,18 @@ class Conversation {
       }
       if (call.respond && !call.relayed) call.respond(payload)
       else {
-        this.ready.set(result.id, payload)
-        const waiter = this.awaiters.get(result.id)
-        if (waiter) { this.awaiters.delete(result.id); this.ready.delete(result.id); waiter(payload) }
+        const waiters = this.awaiters.get(result.id)
+        if (waiters && waiters.length > 0) {
+          this.awaiters.delete(result.id)
+          for (const waiter of waiters) {
+            if (waiter.settled) continue
+            waiter.settled = true
+            clearTimeout(waiter.timer)
+            try { waiter.respond(payload) } catch { /* gone */ }
+          }
+        } else {
+          this.ready.set(result.id, payload)
+        }
       }
       for (const extra of call.extraResponders ?? []) { try { extra(payload) } catch { /* gone */ } }
       if (call.requestId !== undefined) {
@@ -1171,6 +1400,8 @@ class Conversation {
     this.lastUpdateAt = Date.now()
     if (this.openCalls.size === 0 && this.awaiters.size === 0) {
       this.receivedActivity = false
+    } else if ([...this.openCalls.values()].some((call) => !call.announced && !call.relayed)) {
+      this.#scheduleSettle()
     }
   }
 
@@ -1188,8 +1419,13 @@ class Conversation {
       for (const extra of call.extraResponders ?? []) { try { extra(payload) } catch { /* gone */ } }
       if (call.requestId !== undefined) this.openByRequest.delete(call.requestId)
     }
-    for (const [, respond] of this.awaiters) {
-      try { respond({ content: [{ type: 'text', text: reason }], isError: true }) } catch { /* gone */ }
+    for (const [, waiters] of this.awaiters) {
+      for (const waiter of waiters) {
+        if (waiter.settled) continue
+        waiter.settled = true
+        clearTimeout(waiter.timer)
+        try { waiter.respond({ content: [{ type: 'text', text: reason }], isError: true }) } catch { /* gone */ }
+      }
     }
     this.openCalls.clear()
     this.awaiters.clear()
@@ -1207,6 +1443,8 @@ class Conversation {
   cancelTurn() {
     this.stopWatchdog()
     clearTimeout(this.settle)
+    clearTimeout(this.collisionTimer)
+    this.collisionTimer = undefined
     this.activeTurn = undefined
     this.settleStaleCalls('Tool execution was interrupted before a result was produced.')
     this.queue.length = 0
@@ -1221,18 +1459,20 @@ class Conversation {
    * Start a turn: never let two prompts be in flight on one ACP session, and make
    * every event buffered from the previous turn unreachable.
    */
-  async beginTurn() {
+  async beginTurn(signal = undefined) {
     clearTimeout(this.settle)
+    clearTimeout(this.collisionTimer)
+    this.collisionTimer = undefined
     this.activeTurn = undefined
     if (this.inflight) {
       // The agent is still finishing the previous turn. Ask it to stop, then unblock
       // any parked MCP calls so it unwinds promptly without leaking stale openCalls.
       if (this.sessionId !== undefined) this.link.notify('session/cancel', { sessionId: this.sessionId })
       this.settleStaleCalls('Tool execution was superseded by a new turn.')
-      await this.quiesce(6_000)
+      await this.quiesce(6_000, signal)
     }
     this.settleStaleCalls('Tool execution was superseded by a new turn.')
-    if (this.epoch > 0) await this.drainQuiet()
+    if (this.epoch > 0) await this.drainQuiet(signal)
     this.epoch += 1
     this.generation += 1
     this.activeTurn = undefined
@@ -1253,15 +1493,17 @@ class Conversation {
    * Wait until the agent stops dribbling. Whatever it emits in this window is
    * charged to the turn that just ended, never to the one about to start.
    */
-  async drainQuiet() {
+  async drainQuiet(signal = undefined) {
     if (QUIET_MS <= 0) return
     // Agents from 1.5.1 on no longer emit updates after the prompt reply.
     if (agentAtLeast(this.link?.agentVersion, 1, 5, 1)) return
     const deadline = Date.now() + QUIET_MAX_MS
     while (Date.now() < deadline) {
+      if (signal?.aborted) throw abortError()
       const quietFor = Date.now() - (this.lastUpdateAt ?? 0)
       if (quietFor >= QUIET_MS) return
-      await new Promise((resolve) => setTimeout(resolve, Math.min(50, QUIET_MS - quietFor)))
+      let timer
+      await raceAbort(new Promise((resolve) => { timer = setTimeout(resolve, Math.min(50, QUIET_MS - quietFor)) }), signal).finally(() => clearTimeout(timer))
     }
   }
 
@@ -1340,9 +1582,18 @@ class Conversation {
   }
 
   /** Wait for an interrupted turn to settle, so the next prompt is not racing it. */
-  async quiesce(timeoutMs = 8_000) {
+  async quiesce(timeoutMs = 8_000, signal = undefined) {
     if (!this.inflight) return
-    await Promise.race([this.inflight.catch(() => {}), new Promise((r) => setTimeout(r, timeoutMs))])
+    let timer
+    const wait = Promise.race([
+      this.inflight.catch(() => {}),
+      new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); timer.unref?.() }),
+    ])
+    try {
+      await raceAbort(wait, signal)
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   /**
@@ -1391,16 +1642,24 @@ export function isCompactionCheckpointMessage(message) {
 function snapshotOf(messages) {
   return (messages ?? []).map((message) => {
     const isCheckpoint = isCompactionCheckpointMessage(message)
+    const text = textOf(message)
     return {
       role: message.role,
       id: message.id ?? '',
       call: toolCallIdOf(message),
-      text: textOf(message).slice(0, 160),
+      textHash: hashText(text),
       n: Array.isArray(message.content) ? message.content.length : 0,
       ...(message.role === 'system' ? { hash: hashText(systemTextOf(message)) } : {}),
-      ...(isCheckpoint ? { checkpoint: String(message.source?.compactionId || hashText(textOf(message))) } : {}),
+      ...(isCheckpoint ? { checkpoint: String(message.source?.compactionId || hashText(text)) } : {}),
     }
   })
+}
+
+function snapshotTextMatches(prev, curr, rawMessage) {
+  if (prev.textHash !== undefined) return prev.textHash === curr.textHash
+  // Backward compatibility with legacy sessions.json entries storing plaintext `text`.
+  if (prev.text !== undefined) return prev.text === textOf(rawMessage).slice(0, 160)
+  return curr.textHash === ''
 }
 
 /** True when `previous` is a message-for-message prefix of `messages`. */
@@ -1408,7 +1667,18 @@ function samePrefix(previous, messages) {
   if (!Array.isArray(previous) || messages.length < previous.length) return false
   const current = snapshotOf(messages)
   for (let index = 0; index < previous.length; index += 1) {
-    if (JSON.stringify(current[index]) !== JSON.stringify(previous[index])) return false
+    const prev = previous[index]
+    const curr = current[index]
+    if (!prev || !curr) return false
+    if (
+      curr.role !== prev.role ||
+      (curr.id ?? '') !== (prev.id ?? '') ||
+      (curr.call ?? '') !== (prev.call ?? '') ||
+      (curr.n ?? 0) !== (prev.n ?? 0) ||
+      (curr.hash ?? '') !== (prev.hash ?? '') ||
+      (curr.checkpoint ?? '') !== (prev.checkpoint ?? '') ||
+      !snapshotTextMatches(prev, curr, messages[index])
+    ) return false
   }
   return true
 }
@@ -1423,7 +1693,8 @@ function samePrefix(previous, messages) {
 export function hasHistoryCompaction(baseline, messages) {
   if (!Array.isArray(baseline) || baseline.length === 0) return false
   const prevNonSys = baseline.filter((entry) => entry?.role !== 'system')
-  const currNonSys = snapshotOf(messages).filter((entry) => entry?.role !== 'system')
+  const currMsgsNonSys = (messages ?? []).filter((entry) => entry?.role !== 'system')
+  const currNonSys = snapshotOf(currMsgsNonSys)
   if (prevNonSys.length > 0) {
     if (currNonSys.length < prevNonSys.length) return true
     for (let index = 0; index < prevNonSys.length; index += 1) {
@@ -1431,8 +1702,8 @@ export function hasHistoryCompaction(baseline, messages) {
       const curr = currNonSys[index]
       if (
         curr.role !== prev.role ||
-        curr.call !== prev.call ||
-        curr.text !== prev.text ||
+        (curr.call ?? '') !== (prev.call ?? '') ||
+        !snapshotTextMatches(prev, curr, currMsgsNonSys[index]) ||
         (curr.checkpoint ?? '') !== (prev.checkpoint ?? '')
       ) return true
     }
@@ -1494,6 +1765,19 @@ function headByBytes(text, maxBytes) {
   return text.slice(0, end)
 }
 
+/** Keep both head (initial goals/checkpoints) and tail (latest turns) when compacting oversized input. */
+function headTailByBytes(text, maxBytes, headRatio = 0.25) {
+  const value = String(text ?? '')
+  if (Buffer.byteLength(value) <= maxBytes) return value
+  const marker = '\n\n[... middle conversation omitted to fit compaction budget; beginning and most recent turns preserved ...]\n\n'
+  const markerBytes = Buffer.byteLength(marker)
+  if (maxBytes <= markerBytes + 200) return tailByBytes(value, maxBytes)
+  const room = maxBytes - markerBytes
+  const headBudget = Math.max(100, Math.floor(room * headRatio))
+  const tailBudget = Math.max(100, room - headBudget)
+  return headByBytes(value, headBudget) + marker + tailByBytes(value, tailBudget)
+}
+
 /**
  * Fit a system prompt inside the safe in-band request budget without losing the
  * leading planning/memory rules. Oversized SDK dumps keep their beginning and
@@ -1509,7 +1793,7 @@ export function fitInbandSystemPrompt(text, maxBytes = INBAND_SYSTEM_BUDGET_BYTE
   return headByBytes(value, head) + marker + tailByBytes(value, room - head)
 }
 
-async function blocksFromContent(content, attachments) {
+async function blocksFromContent(content, attachments, { isLocal = true } = {}) {
   const blocks = []
   for (const block of content ?? []) {
     if (block?.type === 'text' && block.text) blocks.push({ type: 'text', text: block.text })
@@ -1532,7 +1816,7 @@ async function blocksFromContent(content, attachments) {
       const mediaType = block.attachment?.mediaType ?? ''
       let hostPath
       try { hostPath = attachments?.fileHostPath?.(block.attachment) } catch { hostPath = undefined }
-      blocks.push({ type: 'text', text: formatAttachmentHint({ name, hostPath, mediaType, allowedTools: ALLOWED_BUILTIN_TOOLS }) })
+      blocks.push({ type: 'text', text: formatAttachmentHint({ name, hostPath, mediaType, allowedTools: ALLOWED_BUILTIN_TOOLS, isLocal }) })
     }
   }
   return blocks
@@ -1600,7 +1884,7 @@ function hasMediaContent(message) {
   return (message?.content ?? []).some((block) => block?.type === 'image' || block?.type === 'file')
 }
 
-async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT, snapshotOut = null, maxBytes = REPLAY_BUDGET_BYTES } = {}) {
+async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT, snapshotOut = null, maxBytes = REPLAY_BUDGET_BYTES, preserveHead = false, isLocal = true } = {}) {
   let source = messages
   if (dedupe) {
     const compacted = compactTranscriptMessages(messages, {
@@ -1638,7 +1922,8 @@ async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT
   const tailMessage = nonTimestamp[nonTimestamp.length - 1]
   const lastUser = latestUserRequest(messages)
   const newest = lastUser ? textOf(lastUser).trim().slice(0, 120) : ''
-  const body = tailByBytes(lines.join('\n\n'), maxBytes)
+  const joined = lines.join('\n\n')
+  const body = preserveHead ? headTailByBytes(joined, maxBytes, 0.25) : tailByBytes(joined, maxBytes)
   // After a replay the model sees many turns at once and happily answers the most
   // interesting one. State which message is the actual request.
   let footer = ''
@@ -1650,13 +1935,15 @@ async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT
     footer = '\n\n[The transcript above contains a compacted checkpoint and recent context. Continue the task directly without acknowledging the checkpoint.]'
   }
   const blocks = [{ type: 'text', text: (body || '(empty)') + footer }]
-  // Preserve file attachments (5.5.15) from recent user turns as absolute-path text blocks.
-  const recentUsers = messages.filter((message) => message.role === 'user').slice(-MAX_TRANSCRIPT_IMAGES)
+  // Preserve file attachments from recent user turns carrying file blocks so injected reminders never push them out.
+  const recentFileMessages = messages
+    .filter((message) => message.role === 'user' && (message.content ?? []).some((block) => block?.type === 'file'))
+    .slice(-MAX_TRANSCRIPT_IMAGES)
   const fileExtras = []
-  for (const message of recentUsers) {
+  for (const message of recentFileMessages) {
     const files = (message.content ?? []).filter((block) => block?.type === 'file')
     if (files.length === 0) continue
-    fileExtras.push(...await blocksFromContent(files, attachments))
+    fileExtras.push(...await blocksFromContent(files, attachments, { isLocal }))
   }
   const textExtras = fileExtras.filter((block) => block.type === 'text')
   if (textExtras.length > 0) blocks.push(...textExtras)
@@ -1668,7 +1955,7 @@ async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT
   for (const message of recentImageMessages) {
     const extra = (message.content ?? []).filter((block) => block?.type === 'image' && !block.offloaded)
     if (extra.length === 0) continue
-    images.push(...await blocksFromContent(extra, attachments))
+    images.push(...await blocksFromContent(extra, attachments, { isLocal }))
   }
   const imageBlocks = images.filter((block) => block.type === 'image').slice(-MAX_TRANSCRIPT_IMAGES)
   if (imageBlocks.length > 0) blocks.push(...imageBlocks)
@@ -1903,14 +2190,17 @@ export function isGeminiModel(modelId) {
  */
 export function resolveContextWindow(route, modelId, options = {}) {
   const explicitEnv = Object.hasOwn(options, 'explicitEnv') ? options.explicitEnv : EXPLICIT_CONTEXT_WINDOW
-  const key = String(modelId || route?.modelId || '').trim()
+  const explicitModel = String(modelId || '').trim()
+  const key = explicitModel || String(route?.modelId || '').trim()
   const explicit = parsePositiveInt(route?.configuredContextWindows?.[key])
     ?? parsePositiveInt(route?.configuredContextWindow)
     ?? parsePositiveInt(explicitEnv)
-  const reported = parsePositiveInt(route?.reportedContextWindows?.[key])
-    ?? parsePositiveInt(route?.reportedContextWindow)
-    ?? parsePositiveInt(route?.contextWindows?.[key])
-    ?? parsePositiveInt(route?.contextWindow)
+  const reported = explicitModel
+    ? (parsePositiveInt(route?.reportedContextWindows?.[key]) ?? parsePositiveInt(route?.contextWindows?.[key]))
+    : (parsePositiveInt(route?.reportedContextWindows?.[key])
+      ?? parsePositiveInt(route?.reportedContextWindow)
+      ?? parsePositiveInt(route?.contextWindows?.[key])
+      ?? parsePositiveInt(route?.contextWindow))
   if (explicit !== undefined) {
     return reported !== undefined ? Math.min(explicit, reported) : explicit
   }
@@ -1922,6 +2212,20 @@ export function resolveContextWindow(route, modelId, options = {}) {
 
 const SOFT_ERROR_CODES = /\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|OVERLOADED|MODEL_CAPACITY_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|CONTEXT_LENGTH_EXCEEDED|TOKEN_LIMIT)\b/i
 const SOFT_ERROR_HTTP = /\b(?:code\s*(?:401|403|413|429|500|502|503|504)|HTTP\s*(?:401|403|413|429|500|502|503|504))\b/i
+const SOFT_ERROR_STARTERS = [
+  '⚠', '❌', '✖',
+  'resource_exhausted', 'model_capacity_exhausted', 'quota_exhausted', 'rate_limit_exceeded',
+  'unavailable', 'internal', 'deadline_exceeded', 'unauthenticated', 'permission_denied',
+  'context_length_exceeded', 'api error', 'upstream error', 'http error', 'request error',
+  'api failed', 'upstream failed', 'http failed', 'request failed',
+  'error:', 'error：', 'failed:', 'failed：',
+  'you have exhausted', 'quota exceeded', 'authentication required', 'not signed in',
+]
+function couldStartSoftError(text) {
+  const s = String(text ?? '').trimStart().toLowerCase()
+  if (!s) return true
+  return SOFT_ERROR_STARTERS.some((prefix) => s.startsWith(prefix) || prefix.startsWith(s))
+}
 
 /**
  * Detect when agy finished a turn with `stopReason: end_turn` whose entire visible
@@ -1993,6 +2297,7 @@ class Runtime {
     })
     this.modelsRefreshInFlight = undefined
     this.usageProbeInFlight = undefined
+    this.frontRestartInFlight = undefined
   }
 
   #onModelsChanged(diff) {
@@ -2050,9 +2355,11 @@ class Runtime {
         if (this.isLocal && !isMockAcpCommand()) {
           const agyBinary = this.link?.agyBinary || resolveAgyBinary({ configured: this.route.agyBinary })
           const proxyUrl = this.link?.proxyUrl || (this.proxyManager ? await this.proxyManager.getGatewayUrl().catch(() => '') : '')
+          const agyHome = this.link?.agyHome || defaultAgyHome(this.route)
           const cliResult = await discoverModelsViaCli({
             agyBinary,
             proxyUrl,
+            agyHome,
             timeoutMs: Math.max(timeoutMs, 25_000),
           })
           if (cliResult && cliResult.models.length > 0) {
@@ -2344,18 +2651,34 @@ class Runtime {
    * the next attempt opens fresh ones on the new front.
    */
   async #restartFront(reason) {
+    if (this.frontRestartInFlight) return this.frontRestartInFlight
+    const run = this.#doRestartFront(reason).finally(() => {
+      if (this.frontRestartInFlight === run) this.frontRestartInFlight = undefined
+    })
+    this.frontRestartInFlight = run
+    return run
+  }
+
+  async #doRestartFront(reason) {
     const detail = String(reason).replace(/\s+/g, ' ').slice(0, 160)
     log(this.ctx, `${this.route.provider}: ACP front is running a replaced binary (${detail}); restarting it`)
     diag('front.stale', { reason: detail })
     const old = this.link
     this.link = undefined
-    try { old?.stop() } catch { /* already gone */ }
+    const restartErr = new Error(`ACP front restarted (${detail})`)
+    restartErr.frontRestarted = true
+    try { old?.stop(`ACP front restarted: ${detail}`) } catch { /* already gone */ }
     for (const conversation of this.conversations.values()) {
       conversation.stopWatchdog()
+      clearTimeout(conversation.settle)
+      clearTimeout(conversation.collisionTimer)
+      conversation.collisionTimer = undefined
       conversation.activeTurn = undefined
       conversation.failed = undefined
       conversation.queue.length = 0
+      const waiter = conversation.waiter
       conversation.waiter = undefined
+      waiter?.reject(restartErr)
       conversation.settleStaleCalls('ACP front was restarted.')
       conversation.sessionId = undefined
       conversation.toolKey = ''
@@ -2432,7 +2755,7 @@ class Runtime {
       // Single source of truth shared with local mode (`doctor/env.js` -> `tools-policy.js`).
       const md = buildBridgeAgentMarkdown({
         agentName: this.agent,
-        allowedTools: [...ALLOWED_BUILTIN_TOOLS],
+        allowedTools: [...currentToolsPolicy().allowedBuiltins],
         screenshotDir: SCREENSHOT_DIR,
       })
       const encode = (text) => Buffer.from(text, 'utf8').toString('base64')
@@ -2451,15 +2774,35 @@ class Runtime {
         'echo DSH_PREP_OK',
       ].join('\n')
       requireSsh(this.route)
-      await new Promise((resolve) => {
+      const prepResult = await new Promise((resolve) => {
         const child = spawn('ssh', [...sshOptions(this.route), '-T', this.route.sshHost, '--', script], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
         let err = ''
+        let settled = false
+        const done = (result) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve(result)
+        }
+        const timer = setTimeout(() => {
+          killProcessTree(child)
+          done({ ok: false, code: -1, err: 'remote home prep timed out after 30s' })
+        }, 30_000)
+        timer.unref?.()
         child.stderr.on('data', (chunk) => { err = (err + chunk.toString()).slice(-600) })
+        child.on('error', (spawnErr) => {
+          done({ ok: false, code: -1, err: spawnErr instanceof Error ? spawnErr.message : String(spawnErr) })
+        })
         child.on('exit', (code) => {
-          if (code !== 0) log(this.ctx, `remote home prep exited ${code}: ${err}`)
-          resolve()
+          done({ ok: code === 0, code, err })
         })
       })
+      if (!prepResult.ok) {
+        log(this.ctx, `remote home prep exited ${prepResult.code}: ${prepResult.err}`)
+        // Allow a future turn to retry prep instead of caching a failed setup forever.
+        this.prepared = undefined
+        return
+      }
       log(this.ctx, `isolated home ready: ${this.home} (agent ${this.agent})`)
     })()
     return this.prepared
@@ -2774,6 +3117,7 @@ class Runtime {
     this.conversations.clear()
     this.tenants.clear()
     try { this.server?.close() } catch { /* already closed */ }
+    try { this.server?.closeAllConnections?.() } catch { /* already closed */ }
     try { this.tunnel?.kill('SIGTERM') } catch { /* already gone */ }
     this.tunnel = undefined
     try { this.link?.stop() } catch { /* already gone */ }
@@ -2795,9 +3139,16 @@ class Runtime {
 
   /** Close the ACP session (so the agent frees its work) but keep the id for resume. */
   async #reclaim(key, conversation, why) {
+    if (conversation.busy || conversation.reclaiming || this.locks.has(key)) return
+    if (this.conversations.get(key) !== conversation) return
+    conversation.reclaiming = true
     this.conversations.delete(key)
     this.tenants.delete(conversation.tenant)
-    try { await conversation.close() } catch { /* best effort */ }
+    try {
+      await conversation.close()
+    } catch { /* best effort */ } finally {
+      conversation.reclaiming = false
+    }
     log(this.ctx, `released ${why} ACP session ${key}; it can be resumed without replay`)
     diag('session.released', { key, why })
   }
@@ -2815,6 +3166,7 @@ class Runtime {
   }
 
   async #http(req, res) {
+    try {
     const path = (req.url || '').split('?')[0]
     if (req.method === 'GET' && (path === '/health' || path.endsWith('/health'))) {
       res.writeHead(200, { 'content-type': 'text/plain' })
@@ -2858,10 +3210,11 @@ class Runtime {
         }
         conversation.mcpToolsSyncedKey = currentKey
         conversation.mcpToolsNotifiedKey = currentKey
+        const descMax = currentToolsPolicy().descriptionMaxChars
         const tools = [
           ...conversation.tools.map((tool) => ({
             name: tool.name,
-            description: truncateToolDescription(tool.description || tool.name, TOOL_DESC_MAX),
+            description: truncateToolDescription(tool.description || tool.name, descMax),
             inputSchema: sanitizeSchema(tool.parameters),
             // Without this the agent discovers tools lazily through built-in
             // helpers; eager registration keeps the harness tools first-class.
@@ -2889,6 +3242,14 @@ class Runtime {
     if (isInit) headers['mcp-session-id'] = conversation.tenant
     res.writeHead(200, headers)
     res.end(payload)
+    } catch (error) {
+      log(this.ctx, `MCP bridge HTTP error: ${error instanceof Error ? error.message : error}`)
+      if (!res.headersSent) {
+        try { res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":"internal bridge error"}') } catch { /* gone */ }
+      } else if (!res.writableEnded) {
+        try { res.end() } catch { /* gone */ }
+      }
+    }
   }
 
   #sseOpen(res) {
@@ -2922,28 +3283,58 @@ class Runtime {
     res.end()
   }
 
-  async lock(key) {
+  async lock(key, signal = undefined) {
+    if (signal?.aborted) throw abortError()
     const previous = this.locks.get(key) ?? Promise.resolve()
     let release
     const current = new Promise((resolve) => { release = resolve })
-    this.locks.set(key, previous.then(() => current))
-    await previous
-    return () => release()
+    let released = false
+    const unlock = () => {
+      if (released) return
+      released = true
+      release()
+    }
+    const tail = previous.then(() => current).finally(() => {
+      if (this.locks.get(key) === tail) this.locks.delete(key)
+    })
+    this.locks.set(key, tail)
+    try {
+      await raceAbort(previous, signal)
+    } catch (err) {
+      unlock()
+      throw err
+    }
+    return unlock
   }
 
   conversationFor(options) {
-    const key = `${options.sessionId ?? 'none'}:${options.purpose ?? 'main'}`
-    let conversation = this.conversations.get(key)
+    const ephemeral = isEphemeralPurpose(options.purpose)
+    const baseKey = `${options.sessionId ?? 'none'}:${options.purpose ?? 'main'}`
+    let key = baseKey
+    if (ephemeral && (!options.sessionId || this.conversations.has(baseKey))) {
+      key = `${baseKey}:${randomBytes(3).toString('hex')}`
+    }
+    let conversation = ephemeral ? undefined : this.conversations.get(key)
     if (conversation) {
       conversation.lastUsed = Date.now()
       conversation.opening = true
       return conversation
     }
-    if (this.conversations.size >= MAX_SOFT_SESSIONS) this.#evictIdle(key)
-    if (this.conversations.size >= MAX_HARD_SESSIONS) {
-      throw new Error(`too many concurrent Antigravity sessions (${this.conversations.size}); wait for one to finish or raise DSH_AGY_MAX_SESSIONS_HARD`)
+    const durableCount = [...this.conversations.values()].filter((c) => !c.ephemeral).length
+    const ephemeralCount = this.conversations.size - durableCount
+    if (!ephemeral) {
+      if (durableCount >= MAX_SOFT_SESSIONS) this.#evictIdle(key)
+      const remainingDurable = [...this.conversations.values()].filter((c) => !c.ephemeral).length
+      if (remainingDurable >= MAX_HARD_SESSIONS) {
+        throw new Error(`too many concurrent Antigravity sessions (${remainingDurable}); wait for one to finish or raise DSH_AGY_MAX_SESSIONS_HARD`)
+      }
+    } else {
+      const maxEphemeral = Math.max(4, MAX_HARD_SESSIONS)
+      if (ephemeralCount >= maxEphemeral) {
+        throw new Error(`too many concurrent auxiliary Antigravity sessions (${ephemeralCount}); retry shortly`)
+      }
     }
-    conversation = new Conversation(key)
+    conversation = new Conversation(key, { ephemeral })
     conversation.link = this.link
     conversation.route = this.route
     conversation.onConfigOptions = (configOptions) => {
@@ -2966,10 +3357,6 @@ class Runtime {
   async ensureSession(conversation, tools, { messages = [], forceNew = false, system = '' } = {}) {
     await this.#prepareRemoteHome()
     const toolKey = fingerprint(tools)
-    if (conversation.sessionId && !conversation.failed) {
-      conversation.toolKey = toolKey
-      return
-    }
     // The front was replaced since this session was bound: the ACP session still
     // exists agent-side, so drop the stale id and let session/resume re-attach
     // instead of prompting a session the new process has never heard of.
@@ -2978,6 +3365,10 @@ class Runtime {
       conversation.sessionId = undefined
       conversation.toolKey = ''
       conversation.baseline = []
+    }
+    if (conversation.sessionId && !conversation.failed) {
+      conversation.toolKey = toolKey
+      return
     }
     conversation.failed = undefined
     conversation.generation += 1
@@ -3010,20 +3401,22 @@ class Runtime {
       ...(META_SYSTEM_PROMPT && appendSystem ? { systemPrompt: { append: appendSystem } } : {}),
     }
     const currentSystemHash = hashText(system)
+    const attachMcp = !(conversation.ephemeral && (tools ?? []).length === 0)
+    conversation.hasMcpServer = attachMcp
     const params = {
       cwd: workspace,
       additionalDirectories: [workspace],
       _meta: { antigravity: antigravityMeta },
-      mcpServers: [{
+      mcpServers: attachMcp ? [{
         type: 'http',
         name: 'dsh',
         // Local/NO_TUNNEL agy dials our bound loopback bridge port directly; SSH agy dials the remote forwarded port.
         url: `http://127.0.0.1:${mcpPort}/mcp/${conversation.tenant}`,
         headers: [{ name: 'Authorization', value: `Bearer ${conversation.secret}` }],
-      }],
+      }] : [],
     }
 
-    const saved = RESUME && !forceNew ? this.store.get(this.persistedKey(conversation.key)) : undefined
+    const saved = RESUME && !forceNew && !conversation.ephemeral ? this.store.get(this.persistedKey(conversation.key)) : undefined
     // A session recorded against a different tool list cannot be repaired in place:
     // agy reads the MCP declaration set once, when the session is created, and never
     // again. Resuming it replays the same transcript a new session needs, so start
@@ -3037,7 +3430,8 @@ class Runtime {
       diag('session.migrate', { from: saved.agentVersion, to: conversation.link.agentVersion })
       this.store.delete(this.persistedKey(conversation.key))
     }
-    const staleTools = !upgraded && saved?.sessionId !== undefined && (saved.toolKey ?? '') !== toolKey
+    const supportsResumeToolReload = agentAtLeast(conversation.link?.agentVersion, 1, 6, 0)
+    const staleTools = !upgraded && !supportsResumeToolReload && saved?.sessionId !== undefined && (saved.toolKey ?? '') !== toolKey
     const staleSystem = !upgraded && saved?.sessionId !== undefined && saved.systemHash !== undefined && saved.systemHash !== currentSystemHash
     if (staleTools || staleSystem) {
       const reason = staleTools ? 'tool-set-changed' : 'system-prompt-changed'
@@ -3047,48 +3441,47 @@ class Runtime {
       try { await conversation.link.request('session/close', { sessionId: saved.sessionId }, 5_000) } catch { /* already gone */ }
       this.store.delete(this.persistedKey(conversation.key))
     } else if (!upgraded && saved?.sessionId) {
+      const stored = Array.isArray(saved.baseline) ? saved.baseline : []
+      const prefixMatches = stored.length === 0 || samePrefix(stored, messages)
+      if (!prefixMatches) {
+        log(this.ctx, `history diverged from ${saved.sessionId}; starting a fresh session`)
+        try { await conversation.link.request('session/close', { sessionId: saved.sessionId }, 5_000) } catch { /* best effort */ }
+        this.store.delete(this.persistedKey(conversation.key))
+      } else {
       try {
         const resumed = await conversation.link.request('session/resume', { sessionId: saved.sessionId, ...params }, SESSION_RESUME_TIMEOUT_MS)
         this.catalog.ingestAcpSession(resumed, { agentVersion: conversation.link?.agentVersion, isResume: true })
-        const stored = Array.isArray(saved.baseline) ? saved.baseline : []
-        // Only trust the resumed context when our history is still an extension of
-        // what that session already saw; otherwise the transcript must be replayed
-        // into a NEW session rather than stacked on top of the old one.
-        if (stored.length === 0 || samePrefix(stored, messages)) {
-          conversation.failed = undefined
-          conversation.sessionId = saved.sessionId
-          conversation.link.register(saved.sessionId, conversation)
-          conversation.linkEpoch = conversation.link.epoch
-          conversation.baseline = stored
-          conversation.toolKey = toolKey
-          conversation.advertisedInventoryKey = undefined
-          conversation.declared = undefined
-          // If this resumed session already received the same system prompt via _meta, do not re-send it in-band.
-          conversation.system = (META_SYSTEM_PROMPT && system && saved.systemHash === currentSystemHash) ? system : undefined
-          conversation.lastSnapshots = new Map(
-            Object.entries(saved.snapshotHashes && typeof saved.snapshotHashes === 'object' ? saved.snapshotHashes : {}),
-          )
-          conversation.model = undefined
-          conversation.effort = undefined
-          conversation.pendingReportedWindow = undefined
-          conversation.initialServerModel = Array.isArray(resumed?.configOptions)
-            ? (parseAcpConfigOptions(resumed.configOptions).currentModel || undefined)
-            : undefined
-          conversation.needsRepair = false
-          conversation.repairReason = undefined
-          // A different ACP session starts its own tool-call ids, so the dedupe
-          // cache from the previous one must not answer for it.
-          conversation.recent.clear()
-          log(this.ctx, `resumed session ${saved.sessionId} for ${conversation.key} (no replay)`)
-          diag('session.resume', { key: conversation.key })
-          return
-        }
-        log(this.ctx, `history diverged from ${saved.sessionId}; starting a fresh session`)
-        try { await conversation.link.request('session/close', { sessionId: saved.sessionId }, 5_000) } catch { /* best effort */ }
+        const resumedOpts = Array.isArray(resumed?.configOptions) ? parseAcpConfigOptions(resumed.configOptions) : null
+        conversation.failed = undefined
+        conversation.sessionId = saved.sessionId
+        conversation.link.register(saved.sessionId, conversation)
+        conversation.linkEpoch = conversation.link.epoch
+        conversation.baseline = stored
+        conversation.toolKey = toolKey
+        conversation.advertisedInventoryKey = undefined
+        conversation.declared = undefined
+        // If this resumed session already received the same system prompt via _meta, do not re-send it in-band.
+        conversation.system = (META_SYSTEM_PROMPT && system && saved.systemHash === currentSystemHash) ? system : undefined
+        conversation.lastSnapshots = new Map(
+          Object.entries(saved.snapshotHashes && typeof saved.snapshotHashes === 'object' ? saved.snapshotHashes : {}),
+        )
+        conversation.model = resumedOpts?.currentModel || undefined
+        conversation.effort = resumedOpts?.currentEffort || undefined
+        conversation.pendingReportedWindow = undefined
+        conversation.initialServerModel = resumedOpts?.currentModel || undefined
+        conversation.needsRepair = false
+        conversation.repairReason = undefined
+        // A different ACP session starts its own tool-call ids, so the dedupe
+        // cache from the previous one must not answer for it.
+        conversation.recent.clear()
+        log(this.ctx, `resumed session ${saved.sessionId} for ${conversation.key} (no replay)`)
+        diag('session.resume', { key: conversation.key })
+        return
       } catch (error) {
         log(this.ctx, `resume failed for ${conversation.key}: ${error instanceof Error ? error.message : error}`)
       }
       this.store.delete(this.persistedKey(conversation.key))
+      }
     }
 
     conversation.baseline = []
@@ -3097,6 +3490,7 @@ class Runtime {
     conversation.mcpToolsNotifiedKey = ''
     const created = await conversation.link.request('session/new', params, SESSION_NEW_TIMEOUT_MS)
     this.catalog.ingestAcpSession(created, { agentVersion: conversation.link?.agentVersion, isResume: false })
+    const createdOpts = Array.isArray(created?.configOptions) ? parseAcpConfigOptions(created.configOptions) : null
     conversation.failed = undefined
     conversation.sessionId = created.sessionId
     conversation.link.register(created.sessionId, conversation)
@@ -3106,25 +3500,25 @@ class Runtime {
     conversation.lastSnapshots = new Map()
     // Record system prompt already delivered via `_meta.antigravity.systemPrompt.append` so Turn 1 does not send it twice.
     conversation.system = (META_SYSTEM_PROMPT && system && system.length > 0) ? system : undefined
-    conversation.model = undefined
-    conversation.effort = undefined
+    conversation.model = createdOpts?.currentModel || undefined
+    conversation.effort = createdOpts?.currentEffort || undefined
     conversation.pendingReportedWindow = undefined
-    conversation.initialServerModel = Array.isArray(created?.configOptions)
-      ? (parseAcpConfigOptions(created.configOptions).currentModel || undefined)
-      : undefined
+    conversation.initialServerModel = createdOpts?.currentModel || undefined
     conversation.needsRepair = false
     conversation.repairReason = undefined
     // Same reason as the resume path: tool-call ids belong to the session that
     // issued them, and a rebuilt session reuses them from the start.
     conversation.recent.clear()
-    this.store.set(this.persistedKey(conversation.key), {
-      sessionId: created.sessionId,
-      toolKey,
-      baseline: [],
-      agentVersion: conversation.link?.agentVersion ?? '',
-      systemHash: hashText(conversation.system ?? ''),
-      snapshotHashes: {},
-    })
+    if (!conversation.ephemeral) {
+      this.store.set(this.persistedKey(conversation.key), {
+        sessionId: created.sessionId,
+        toolKey,
+        baseline: [],
+        agentVersion: conversation.link?.agentVersion ?? '',
+        systemHash: hashText(conversation.system ?? ''),
+        snapshotHashes: {},
+      })
+    }
     log(this.ctx, `session ${created.sessionId} for ${conversation.key}`)
     diag('session.new', { key: conversation.key })
   }
@@ -3181,7 +3575,7 @@ class Runtime {
     return hasBridgeAgent ? '' : SYSTEM_PREAMBLE
   }
 
-  async configure(conversation, modelId, effort) {
+  async configure(conversation, modelId, effort, signal = undefined) {
     const requestedId = String(modelId || this.route.modelId || this.catalog.defaultModelId() || '').trim()
     let entry = this.catalog.get(requestedId)
     // Startup discovery is asynchronous. A first turn arriving before it settles used to
@@ -3189,18 +3583,51 @@ class Runtime {
     // config-option value and answered `Unknown model ID`. Join the in-flight probe (or
     // start one) before configuring the real session.
     if (!entry.known && !this.catalog.staticModels && (!isMockAcpCommand() || MOCK_CATALOG_PROBE)) {
-      await this.refreshModels({ reason: 'configure-cold' }).catch(() => {})
+      await raceAbort(this.refreshModels({ reason: 'configure-cold' }), signal).catch((err) => { if (signal?.aborted) throw err })
       entry = this.catalog.get(requestedId)
     }
-    const targetModel = entry.id
+    let targetModel = entry.id
     if (!targetModel) return
     let liveParsed = null
-    if (conversation.model !== targetModel) {
-      const res = await conversation.link.request('session/set_config_option', {
-        sessionId: conversation.sessionId,
-        configId: 'model',
-        value: targetModel,
-      }, CONFIG_TIMEOUT_MS)
+    if (conversation.model === targetModel) {
+      if (conversation.pendingReportedWindow !== undefined) {
+        const pendingSize = conversation.pendingReportedWindow
+        if (!this.route.reportedContextWindows) this.route.reportedContextWindows = {}
+        if (this.route.reportedContextWindows[targetModel] === undefined) {
+          this.route.reportedContextWindows[targetModel] = pendingSize
+          this.route.reportedContextWindow = pendingSize
+          diag('context.size', { model: targetModel, used: conversation.lastUsageUsed ?? 0, size: pendingSize })
+        }
+        conversation.pendingReportedWindow = undefined
+      }
+    } else {
+      let res
+      try {
+        res = await raceAbort(conversation.link.request('session/set_config_option', {
+          sessionId: conversation.sessionId,
+          configId: 'model',
+          value: targetModel,
+        }, CONFIG_TIMEOUT_MS), signal)
+      } catch (modelErr) {
+        if (signal?.aborted) throw modelErr
+        const msg = modelErr instanceof Error ? modelErr.message : String(modelErr)
+        if (/unknown model|invalid model|model not found/i.test(msg) && !this.catalog.staticModels && (!isMockAcpCommand() || MOCK_CATALOG_PROBE)) {
+          await raceAbort(this.refreshModels({ force: true, reason: 'unknown-model' }), signal).catch((err) => { if (signal?.aborted) throw err })
+          const retriedEntry = this.catalog.get(requestedId)
+          if (retriedEntry.id && retriedEntry.id !== targetModel) {
+            targetModel = retriedEntry.id
+            res = await raceAbort(conversation.link.request('session/set_config_option', {
+              sessionId: conversation.sessionId,
+              configId: 'model',
+              value: targetModel,
+            }, CONFIG_TIMEOUT_MS), signal)
+          } else {
+            throw modelErr
+          }
+        } else {
+          throw modelErr
+        }
+      }
       const matchedInitial = !conversation.initialServerModel || conversation.initialServerModel === targetModel
       conversation.model = targetModel
       if (matchedInitial && conversation.pendingReportedWindow !== undefined) {
@@ -3257,12 +3684,13 @@ class Runtime {
     }
     let applied = false
     for (const candidate of order) {
+      if (signal?.aborted) throw abortError()
       try {
-        const tlRes = await conversation.link.request('session/set_config_option', {
+        const tlRes = await raceAbort(conversation.link.request('session/set_config_option', {
           sessionId: conversation.sessionId,
           configId: 'thought_level',
           value: candidate,
-        }, CONFIG_TIMEOUT_MS)
+        }, CONFIG_TIMEOUT_MS), signal)
         if (Array.isArray(tlRes?.configOptions)) {
           this.catalog.ingestConfigOptions(tlRes.configOptions, { modelId: targetModel, updateDefaultEffort: false })
         }
@@ -3270,15 +3698,18 @@ class Runtime {
         applied = true
         break
       } catch (err) {
+        if (signal?.aborted) throw err
         const text = err instanceof Error ? err.message : String(err)
-        if (FRONT_STALE.test(text)) throw err
+        if (FRONT_STALE.test(text) || SESSION_LOST.test(text) || err?.rpcCode === -32002 || /timed out|not running|write failed|exited|closed|aborted/i.test(text)) {
+          throw err
+        }
         /* model has no such level */
       }
     }
     if (!applied) conversation.effort = undefined
   }
 
-  #stallTimeoutMs({ isCompaction = false } = {}) {
+  #stallTimeoutMs({ isCompaction = false, isContinuation = false, reasoningEffort = '' } = {}) {
     const envRaw = process.env.DSH_AGY_STALL_TIMEOUT_MS
     if (envRaw !== undefined && envRaw !== '') {
       const n = Number(envRaw)
@@ -3288,7 +3719,11 @@ class Runtime {
     const sec = Number(cfg?.stallTimeoutSec ?? DEFAULT_STALL_TIMEOUT_SEC)
     if (!Number.isFinite(sec) || sec <= 0) return 0
     const baseMs = Math.round(sec * 1000)
-    if (isCompaction) return Math.min(IDLE_TIMEOUT_MS, Math.max(90_000, baseMs * 2))
+    const effortKey = String(reasoningEffort || '').trim().toLowerCase()
+    const isHighThinking = effortKey === 'high' || effortKey === 'xhigh' || effortKey === 'max'
+    if (isCompaction || isContinuation || isHighThinking) {
+      return Math.min(IDLE_TIMEOUT_MS, Math.max(90_000, baseMs * 2))
+    }
     return baseMs
   }
 
@@ -3298,9 +3733,13 @@ class Runtime {
     let priorDiagnosis = null
     let nextBlockIndex = 0
     try {
+      if (options.signal?.aborted) {
+        yield { type: 'finish', reason: { kind: 'aborted', failure: formatChatFailure(new Error('aborted')) } }
+        return
+      }
       if (this.ready) {
         try {
-          await this.ready
+          await raceAbort(this.ready, options.signal)
         } catch (bootErr) {
           const bootMsg = bootErr instanceof Error ? bootErr.message : String(bootErr)
           if (options.signal?.aborted || bootMsg === 'aborted') {
@@ -3315,7 +3754,7 @@ class Runtime {
             yield { type: 'reasoning-delta', index: diagIdx, text: startLine }
             let bootDiag = null
             try {
-              bootDiag = await this.doctor.onTurnFailure(bootErr, this)
+              bootDiag = await raceAbort(this.doctor.onTurnFailure(bootErr, this, { signal: options.signal }), options.signal)
             } catch (diagError) {
               log(this.ctx, `doctor failure ignored: ${diagError instanceof Error ? diagError.message : diagError}`)
             }
@@ -3334,7 +3773,7 @@ class Runtime {
             }
             if (willRetryBoot) {
               this.ready = this.#bootstrap()
-              await this.ready
+              await raceAbort(this.ready, options.signal)
             } else {
               throw bootErr
             }
@@ -3344,13 +3783,14 @@ class Runtime {
         }
       }
       conversation = this.conversationFor(options)
-      release = await this.lock(conversation.key)
+      release = await this.lock(conversation.key, options.signal)
       conversation.lastUsed = Date.now()
       conversation.streaming = true
       for (let attempt = 0; attempt < 2; attempt += 1) {
         let emittedRealOutput = false
         let openBlock = null
         const baselineBeforeAttempt = conversation.baseline
+        const snapshotsBeforeAttempt = new Map(conversation.lastSnapshots)
         const storedBeforeAttempt = this.store.get(this.persistedKey(conversation.key))
         try {
           for await (const chunk of this.#streamLocked(conversation, options, { startBlockIndex: nextBlockIndex, forceNewSession: attempt > 0 })) {
@@ -3382,6 +3822,7 @@ class Runtime {
             conversation.cancelTurn()
             if (!emittedRealOutput) {
               conversation.baseline = baselineBeforeAttempt
+              conversation.lastSnapshots = snapshotsBeforeAttempt
               if (storedBeforeAttempt) this.store.set(this.persistedKey(conversation.key), storedBeforeAttempt)
               else this.store.delete(this.persistedKey(conversation.key))
             }
@@ -3393,12 +3834,16 @@ class Runtime {
           // otherwise either an automatic retry or the user's manual retry would see an empty delta.
           if (!emittedRealOutput) {
             conversation.baseline = baselineBeforeAttempt
+            conversation.lastSnapshots = snapshotsBeforeAttempt
             if (storedBeforeAttempt) this.store.set(this.persistedKey(conversation.key), storedBeforeAttempt)
             else this.store.delete(this.persistedKey(conversation.key))
           }
           // Run auto-diagnosis & repair ONCE after an actual stall or turn error occurs.
+          // Skip doctor when FRONT_STALE already restarted the front (avoid double restart)
+          // or when a low-priority background auxiliary call (e.g. session-title) fails.
           let diagnosis = priorDiagnosis
-          if (attempt === 0 && this.doctor) {
+          const skipDoctorForBackground = conversation.ephemeral && options.purpose !== 'compaction'
+          if (attempt === 0 && this.doctor && !error?.frontRestarted && !skipDoctorForBackground) {
             const willHandle = typeof this.doctor.willHandleTurnFailure === 'function'
               ? this.doctor.willHandleTurnFailure(error, this)
               : true
@@ -3414,7 +3859,7 @@ class Runtime {
               yield { type: 'block-start', index: diagIdx, blockType: 'reasoning' }
               yield { type: 'reasoning-delta', index: diagIdx, text: startLine }
               try {
-                diagnosis = await this.doctor.onTurnFailure(error, this)
+                diagnosis = await raceAbort(this.doctor.onTurnFailure(error, this, { signal: options.signal }), options.signal)
               } catch (diagError) {
                 log(this.ctx, `doctor failure ignored: ${diagError instanceof Error ? diagError.message : diagError}`)
               }
@@ -3444,6 +3889,7 @@ class Runtime {
             diag('doctor.transparent-retry', { rootCause: diagnosis.rootCause })
             conversation.stopWatchdog()
             conversation.failed = undefined
+            await this.#closeSession(conversation)
             this.store.delete(this.persistedKey(conversation.key))
             conversation.sessionId = undefined
             conversation.baseline = []
@@ -3480,7 +3926,7 @@ class Runtime {
         conversation.streaming = false
         conversation.opening = false
         conversation.lastUsed = Date.now()
-        if (options.purpose === 'compaction') {
+        if (conversation.ephemeral) {
           this.conversations.delete(conversation.key)
           this.tenants.delete(conversation.tenant)
           this.store.delete(this.persistedKey(conversation.key))
@@ -3496,23 +3942,27 @@ class Runtime {
     const isCompaction = options.purpose === 'compaction'
     const tools = isCompaction ? [] : (options.tools ?? [])
     const messages = options.messages ?? []
-    const stallTimeoutMs = this.#stallTimeoutMs({ isCompaction })
-    conversation.stallTimeoutMs = stallTimeoutMs
     const liveAtEntry = conversation.sessionId !== undefined
     const historyCompacted = liveAtEntry && hasHistoryCompaction(conversation.baseline, messages)
     const rawContinued = continuationResults(messages, conversation)
     const continued = historyCompacted ? undefined : rawContinued
+    const stallTimeoutMs = this.#stallTimeoutMs({
+      isCompaction,
+      isContinuation: Boolean(continued),
+      reasoningEffort: options.reasoningEffort,
+    })
+    conversation.stallTimeoutMs = stallTimeoutMs
     if (historyCompacted && rawContinued) {
       log(this.ctx, `${conversation.key}: DSH compacted history mid-turn; rebuilding lightweight ACP session instead of continuing bloated session`)
       diag('session.compacted_rebuild', { key: conversation.key, droppedOpenCalls: conversation.openCalls.size })
     }
     // A new user turn re-probes the tunnel; a tool-result continuation only needs
     // the ssh process to be alive. A 70-step turn must not pay 70 probes.
-    await this.ensureReachable({ verify: !continued })
+    await raceAbort(this.ensureReachable({ verify: !continued }), options.signal)
     if (!continued) {
       // Fence the turn first: cancel anything still in flight and make every
       // buffered event from the previous turn unreachable.
-      await conversation.beginTurn()
+      await conversation.beginTurn(options.signal)
       conversation.index = startBlockIndex
       const toolKey = fingerprint(tools)
       const live = conversation.sessionId !== undefined
@@ -3574,14 +4024,17 @@ class Runtime {
         ? [optionsSystem, mainSessionSystem].filter(Boolean).join('\n\n')
         : optionsSystem
       try {
-        await this.ensureSession(conversation, tools, { messages, forceNew, system: sessionSystemForMeta })
-        await this.configure(conversation, options.model, options.reasoningEffort)
+        await raceAbort(this.ensureSession(conversation, tools, { messages, forceNew, system: sessionSystemForMeta }), options.signal)
+        await this.configure(conversation, options.model, options.reasoningEffort, options.signal)
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error)
         // A front that cannot fork workers is dead weight; DSH retries the turn, so
         // replace the front here and let the retry handshake against the new binary.
         if (FRONT_STALE.test(text)) {
-          try { await this.#restartFront(text) } catch (restartError) {
+          try {
+            await this.#restartFront(text)
+            if (error && typeof error === 'object') error.frontRestarted = true
+          } catch (restartError) {
             log(this.ctx, `${this.route.provider}: front restart failed: ${restartError instanceof Error ? restartError.message : restartError}`)
           }
         }
@@ -3635,17 +4088,22 @@ class Runtime {
       })
     }
 
-    const dispatchPrompt = (prompt) => {
+    const dispatchPrompt = (prompt, pendingSnapshots = null) => {
       conversation.resetPromptUsage()
+      if (pendingSnapshots && pendingSnapshots.size > 0) {
+        for (const [cat, digest] of pendingSnapshots) conversation.lastSnapshots.set(cat, digest)
+      }
       conversation.baseline = snapshotOf(messages)
-      this.store.set(this.persistedKey(conversation.key), {
-        sessionId: conversation.sessionId,
-        toolKey: conversation.toolKey,
-        baseline: conversation.baseline,
-        agentVersion: conversation.link?.agentVersion ?? '',
-        systemHash: hashText(conversation.system ?? ''),
-        snapshotHashes: Object.fromEntries(conversation.lastSnapshots),
-      })
+      if (!conversation.ephemeral) {
+        this.store.set(this.persistedKey(conversation.key), {
+          sessionId: conversation.sessionId,
+          toolKey: conversation.toolKey,
+          baseline: conversation.baseline,
+          agentVersion: conversation.link?.agentVersion ?? '',
+          systemHash: hashText(conversation.system ?? ''),
+          snapshotHashes: Object.fromEntries(conversation.lastSnapshots),
+        })
+      }
       const generation = conversation.generation
       const epoch = conversation.epoch
       conversation.activeTurn = epoch
@@ -3671,7 +4129,13 @@ class Runtime {
           diag('turn.collision-retry')
           conversation.stopWatchdog()
           conversation.activeTurn = undefined
-          setTimeout(() => { try { promptAgain(prompt) } catch { /* turn moved on */ } }, 500)
+          clearTimeout(conversation.collisionTimer)
+          conversation.collisionTimer = setTimeout(() => {
+            conversation.collisionTimer = undefined
+            if (conversation.epoch !== epoch || conversation.generation !== generation || options.signal?.aborted) return
+            try { promptAgain(prompt) } catch { /* turn moved on */ }
+          }, 500)
+          conversation.collisionTimer.unref?.()
           return
         }
         if (error?.rpcCode === -32002 || SESSION_LOST.test(text)) this.#forgetSession(conversation, text)
@@ -3699,14 +4163,14 @@ class Runtime {
       for (const message of continued) {
         const id = toolCallIdOf(message)
         const name = callNames.get(id) ?? 'tool'
-        const parts = await blocksFromContent(message.content, attachments)
+        const parts = await blocksFromContent(message.content, attachments, { isLocal: this.isLocal })
         const texts = parts.filter((b) => b.type === 'text').map((b) => sanitizeToolText(b.text)).join('\n')
         const imgs = parts.filter((b) => b.type === 'image')
         textParts.push(`[Tool result: ${name} (${id})]\n${texts || '(no text)'}`)
         imageBlocks.push(...imgs)
       }
       if (imageBlocks.length > 0) {
-        await conversation.beginTurn()
+        await conversation.beginTurn(options.signal)
         conversation.index = Math.max(conversation.index, startBlockIndex)
         const prompt = [
           {
@@ -3730,6 +4194,8 @@ class Runtime {
       const optionsSystem = String(options.system ?? '').trim()
       const { system: sessionSystem, restMessages } = extractSessionSystemPrompt('', messages)
       const reusable = samePrefix(conversation.baseline, messages) && conversation.baseline.length > 0
+      const livePolicy = currentToolsPolicy()
+      const pendingSnapshots = new Map()
       let prompt
       if (reusable) {
         const fresh = messages.slice(conversation.baseline.length)
@@ -3741,23 +4207,25 @@ class Runtime {
         const freshUsers = fresh.filter((message) => message?.role === 'user' && !isTurnTimestampReminder(message))
         const requests = freshUsers.filter((message) => !isInjectedUserMessage(message))
         const context = freshUsers.filter((message) => isInjectedUserMessage(message))
-        const dedupedContext = DEDUPE_CONTEXT
+        const dedupedContext = livePolicy.dedupeContext
           ? dedupeDeltaContextMessages(context, conversation.lastSnapshots, {
               getText: textOf,
               hasMedia: hasMediaContent,
               hashFn: hashText,
+              mutateSnapshots: false,
             })
-          : { kept: context, dropped: 0 }
+          : { kept: context, dropped: 0, nextSnapshots: new Map() }
+        for (const [k, v] of dedupedContext.nextSnapshots ?? []) pendingSnapshots.set(k, v)
         if (dedupedContext.dropped > 0) diag('context.dedupe', { key: conversation.key, dropped: dedupedContext.dropped })
         const blocks = [...freshSystemBlocks]
         if (requests.length > 0) {
           // Context first, request last: a prompt that ENDED with the skill catalogue
           // or the turn timestamp was answered as "已收到技能目录与运行环境更新…".
-          for (const message of [...dedupedContext.kept, ...requests]) blocks.push(...await blocksFromContent(message.content, attachments))
+          for (const message of [...dedupedContext.kept, ...requests]) blocks.push(...await blocksFromContent(message.content, attachments, { isLocal: this.isLocal }))
         } else {
           // No request in this turn (queued steering, a bare envelope): forward the
           // context and say what to do, instead of asking the agent to answer it.
-          for (const message of dedupedContext.kept) blocks.push(...await blocksFromContent(message.content, attachments))
+          for (const message of dedupedContext.kept) blocks.push(...await blocksFromContent(message.content, attachments, { isLocal: this.isLocal }))
           blocks.push({ type: 'text', text: EMPTY_INPUT_CONTINUATION })
         }
         prompt = blocks
@@ -3771,9 +4239,11 @@ class Runtime {
         const reservedBytes = Buffer.byteLength(inlineSystem) + 256
         const historyBudget = Math.max(MIN_HISTORY_PROMPT_BYTES, REPLAY_BUDGET_BYTES - reservedBytes)
         prompt = await renderTranscript(restMessages, attachments, {
-          dedupe: DEDUPE_CONTEXT,
-          snapshotOut: conversation.lastSnapshots,
+          dedupe: livePolicy.dedupeContext,
+          snapshotOut: pendingSnapshots,
           maxBytes: historyBudget,
+          preserveHead: isCompaction,
+          isLocal: this.isLocal,
         })
         if (inlineSystem) {
           prompt = [{ type: 'text', text: `[system]\n${inlineSystem}\n\n` }, ...prompt]
@@ -3804,21 +4274,66 @@ class Runtime {
           // resumes, or changes its tool list — zero repetitive prefix noise on steady turns.
           const exposed = [...conversation.toolNames].map(exposedName)
           exposed.push(AWAIT_TOOL, CALL_TOOL)
-          prompt = [{ type: 'text', text: buildCompactToolInventory({ harnessTools: exposed, allowedTools: [...ALLOWED_BUILTIN_TOOLS] }) }, ...prompt]
+          prompt = [{ type: 'text', text: buildCompactToolInventory({ harnessTools: exposed, allowedTools: [...livePolicy.allowedBuiltins] }) }, ...prompt]
           conversation.advertisedInventoryKey = inventoryKey
         }
       }
-      dispatchPrompt(prompt)
+      dispatchPrompt(prompt, pendingSnapshots)
     }
     let continuationBudget = MAX_CONTINUATIONS
+    // Hold the very first text block briefly ONLY if its prefix matches a known soft-error
+    // banner (e.g. `⚠ UNAVAILABLE`), so normal replies stream with zero added latency while
+    // soft upstream errors never flash a duplicate raw English bubble or block transparent retry.
+    let bufferedTextChunks = null
+    let bufferedText = ''
+    const flushBufferedText = () => {
+      if (!bufferedTextChunks) return []
+      const out = bufferedTextChunks
+      bufferedTextChunks = null
+      bufferedText = ''
+      return out
+    }
     while (true) {
       const event = await conversation.next(options.signal)
       if (event.kind === 'chunks') {
         for (const chunk of event.chunks) {
-          if (chunk.type === 'block-end' && (chunk.block?.type === 'text' || chunk.block?.type === 'tool-call')) emitted = true
+          if (!emitted && bufferedTextChunks === null && chunk.type === 'block-start' && chunk.blockType === 'text') {
+            bufferedTextChunks = [chunk]
+            bufferedText = ''
+            continue
+          }
+          if (bufferedTextChunks !== null) {
+            if (chunk.type === 'text-delta') {
+              bufferedTextChunks.push(chunk)
+              bufferedText += chunk.text ?? ''
+              if (bufferedText.length > 600 || !couldStartSoftError(bufferedText)) {
+                for (const c of flushBufferedText()) yield c
+              }
+              continue
+            }
+            if (chunk.type === 'block-end' && chunk.block?.type === 'text') {
+              bufferedTextChunks.push(chunk)
+              if (bufferedText.length > 600 || !couldStartSoftError(bufferedText)) {
+                for (const c of flushBufferedText()) {
+                  if (c.type === 'block-end' && c.block?.type === 'text' && String(c.block.text ?? '').trim().length > 0) emitted = true
+                  yield c
+                }
+              }
+              continue
+            }
+            for (const c of flushBufferedText()) {
+              if (c.type === 'block-end' && c.block?.type === 'text' && String(c.block.text ?? '').trim().length > 0) emitted = true
+              yield c
+            }
+          }
+          if (chunk.type === 'block-end' && ((chunk.block?.type === 'text' && String(chunk.block.text ?? '').trim().length > 0) || chunk.block?.type === 'tool-call')) emitted = true
           yield chunk
         }
       } else if (event.kind === 'tools') {
+        for (const c of flushBufferedText()) {
+          if (c.type === 'block-end' && c.block?.type === 'text' && String(c.block.text ?? '').trim().length > 0) emitted = true
+          yield c
+        }
         let index = conversation.index
         for (const call of event.calls) {
           const args = JSON.stringify(call.args ?? {})
@@ -3835,12 +4350,29 @@ class Runtime {
       } else if (event.kind === 'done') {
         const softError = detectSoftErrorText(conversation.stepText)
         if (softError) {
+          // Discard any buffered raw soft-error banner so emittedRealOutput stays false
+          // and transparent auto-repair retry can proceed cleanly without duplicate bubbles.
+          bufferedTextChunks = null
+          bufferedText = ''
           log(this.ctx, `soft upstream error intercepted (purpose=${options.purpose ?? 'main'}): ${softError.message}`)
           diag('turn.soft_error', { purpose: options.purpose ?? 'main', code: softError.code, message: softError.message.slice(0, 240) })
           const err = new Error(softError.message)
           err.code = softError.code
           err.softUpstreamError = true
           throw err
+        }
+        if (bufferedTextChunks !== null) {
+          const trimmedBuffered = bufferedText.trim()
+          if (trimmedBuffered.length > 0) {
+            for (const c of flushBufferedText()) {
+              if (c.type === 'block-end' && c.block?.type === 'text' && String(c.block.text ?? '').trim().length > 0) emitted = true
+              yield c
+            }
+          } else {
+            // Pure whitespace block: discard so empty-turn protection can nudge cleanly.
+            bufferedTextChunks = null
+            bufferedText = ''
+          }
         }
         if (!emitted && !retried) {
           // agy ended the turn without a single answer block, almost always because
@@ -3868,6 +4400,8 @@ class Runtime {
         // instead of handing the user a truncated answer.
         const stopNow = event.result?.stopReason
         if ((stopNow === 'max_tokens' || stopNow === 'max_token') && continuationBudget > 0) {
+          const segmentUsage = conversation.takeStepUsage(event.result?.usage)
+          if (segmentUsage) yield segmentUsage
           continuationBudget -= 1
           conversation.resetBlocks()
           conversation.index = Math.max(conversation.index, startBlockIndex)

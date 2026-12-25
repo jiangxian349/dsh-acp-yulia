@@ -13,13 +13,20 @@
  *      notified via `llm/models-updated` so the model & effort pickers update without a restart.
  */
 import { execFile } from 'node:child_process'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { buildExecSpec, buildProxyEnv } from './doctor/env.js'
 
 const NATURAL_EFFORT_ORDER = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 const CACHE_SCHEMA_VERSION = 1
+const CACHE_REFRESH_WRITE_MS = 300_000
+const EFFORT_SLUG_ALIASES = Object.freeze({
+  extra: ['xhigh', 'extra-high'],
+  'extra-high': ['xhigh', 'extra'],
+  xhigh: ['extra', 'extra-high'],
+})
 
 /** Resolve the on-disk dynamic model catalog cache path. */
 export function modelsCachePath() {
@@ -232,8 +239,8 @@ export function parseAvailableModels(availableModels, baseModels = []) {
     }
 
     return entries.map((e) => {
-      // If `availableModels` was empty, efforts are not yet known from this step alone.
-      const efforts = rows.length === 0 ? undefined : sortEfforts(e.efforts)
+      // If `availableModels` was empty or omitted this model entirely, efforts remain unknown.
+      const efforts = (rows.length === 0 || !e._sawVariant) ? undefined : sortEfforts(e.efforts)
       return normalizeModelEntry({
         id: e.id,
         name: e.name,
@@ -250,11 +257,15 @@ export function parseAvailableModels(availableModels, baseModels = []) {
     const split = splitTrailingParen(row.name)
     if (!split) return { row, split: null }
     const slug = slugifyLabel(split.paren)
-    const suffixToken = `-${slug}`
-    if (slug && row.modelId.toLowerCase().endsWith(suffixToken) && row.modelId.length > suffixToken.length) {
-      const baseId = row.modelId.slice(0, -suffixToken.length)
-      const effortId = row.modelId.slice(baseId.length + 1)
-      return { row, split: { baseId, baseName: split.baseName, effortId, effortLabel: split.paren } }
+    const candidateSlugs = slug ? [slug, ...(EFFORT_SLUG_ALIASES[slug] ?? [])] : []
+    const lowerId = row.modelId.toLowerCase()
+    for (const candidateSlug of candidateSlugs) {
+      const suffixToken = `-${candidateSlug}`
+      if (lowerId.endsWith(suffixToken) && row.modelId.length > suffixToken.length) {
+        const baseId = row.modelId.slice(0, -suffixToken.length)
+        const effortId = row.modelId.slice(baseId.length + 1)
+        return { row, split: { baseId, baseName: split.baseName, effortId, effortLabel: split.paren } }
+      }
     }
     return { row, split: null }
   })
@@ -403,15 +414,18 @@ export async function probeModelsOnSession(link, sessionId, created, { probeEffo
   const models = snapshot.models.map((m) => ({ ...m, effortLabels: { ...m.effortLabels } }))
 
   const parsedInit = parseAcpConfigOptions(created?.configOptions)
+  const deadline = Date.now() + Math.max(1_000, Number(timeoutMs) || 25_000)
   if (probeEfforts && sessionId && parsedInit.hasModelOption && models.length > 1) {
     for (let i = 0; i < models.length; i += 1) {
       const entry = models[i]
       if (entry.id === parsedInit.currentModel) continue
+      const remaining = deadline - Date.now()
+      if (remaining <= 200) break
       try {
         const res = await link.request(
           'session/set_config_option',
           { sessionId, configId: 'model', value: entry.id },
-          Math.min(timeoutMs, 10_000),
+          Math.min(remaining, 10_000),
         )
         const parsed = parseAcpConfigOptions(res?.configOptions)
         if (!parsed.hasConfigOptions) {
@@ -448,28 +462,66 @@ export async function probeModelsOnSession(link, sessionId, created, { probeEffo
  * Discover exact upstream models & per-model thinking efforts directly over a live ACP Link.
  * Opens a lightweight probe session (`mcpServers: []`), probes `thought_level` for each model
  * via `session/set_config_option` (~5ms/model), and closes the probe session immediately.
+ * When `resumeSessionId` is provided, tries `session/resume` first so repeated probes reuse
+ * one 0-step conversation instead of leaking hundreds of empty SQLite DBs on disk.
  */
-export async function discoverModelsViaAcp(link, { cwd, probeEfforts = true, timeoutMs = 25_000 } = {}) {
+export async function discoverModelsViaAcp(link, {
+  cwd,
+  probeEfforts = true,
+  timeoutMs = 25_000,
+  resumeSessionId = null,
+  onSessionCreated = null,
+  onResumeFailed = null,
+} = {}) {
   if (!link || typeof link.request !== 'function') return null
-  const created = await link.request('session/new', { cwd, mcpServers: [] }, timeoutMs)
-  const sessionId = created?.sessionId
+  let created = null
+  let sessionId = null
+  const candidateResumeId = typeof resumeSessionId === 'string' ? resumeSessionId.trim() : ''
+  if (candidateResumeId) {
+    try {
+      const resumed = await link.request('session/resume', { sessionId: candidateResumeId, cwd, mcpServers: [] }, Math.min(timeoutMs, 15_000))
+      if (resumed && typeof resumed === 'object') {
+        created = resumed
+        sessionId = resumed.sessionId || candidateResumeId
+      }
+    } catch {
+      try { onResumeFailed?.(candidateResumeId) } catch { /* ignore */ }
+    }
+  }
+  if (!created || !sessionId) {
+    created = await link.request('session/new', { cwd, mcpServers: [] }, timeoutMs)
+    sessionId = created?.sessionId
+    if (sessionId) {
+      try { onSessionCreated?.(sessionId) } catch { /* ignore */ }
+    }
+  }
+  if (sessionId && typeof link.register === 'function') {
+    link.register(sessionId, { refusals: [], onUpdate() {} })
+  }
   try {
     return await probeModelsOnSession(link, sessionId, created, { probeEfforts, timeoutMs })
   } finally {
     if (sessionId) {
-      await link.request('session/close', { sessionId }, 5_000).catch(() => {})
+      try {
+        await link.request('session/close', { sessionId }, 5_000).catch(() => {})
+      } finally {
+        if (typeof link.unregister === 'function') link.unregister(sessionId)
+      }
     }
   }
 }
 
 /** Local CLI fallback (`agy models`) for older builds where ACP omits model listing. */
-export async function discoverModelsViaCli({ agyBinary, proxyUrl = '', timeoutMs = 25_000, execFn = null } = {}) {
+export async function discoverModelsViaCli({ agyBinary, proxyUrl = '', agyHome = '', timeoutMs = 25_000, execFn = null } = {}) {
   const run = async () => {
     if (typeof execFn === 'function') {
-      return execFn({ agyBinary, proxyUrl, timeoutMs })
+      return execFn({ agyBinary, proxyUrl, agyHome, timeoutMs })
     }
-    const env = buildProxyEnv(proxyUrl)
-    const spec = buildExecSpec(agyBinary, ['models'], { env })
+    const env = buildProxyEnv(proxyUrl, process.env, { clearOnEmpty: true })
+    const cliArgs = agyHome
+      ? ['models', '--include-default-customizations=false', '--gemini-dir', String(agyHome)]
+      : ['models', '--include-default-customizations=false']
+    const spec = buildExecSpec(agyBinary, cliArgs, { env })
     return new Promise((resolve) => {
       execFile(spec.command, spec.args, { env, timeout: timeoutMs, windowsHide: true, windowsVerbatimArguments: spec.windowsVerbatimArguments, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
         resolve({
@@ -500,7 +552,11 @@ export async function discoverModelsViaCli({ agyBinary, proxyUrl = '', timeoutMs
 function readCacheFile(filePath) {
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.routes && typeof parsed.routes === 'object') {
+    if (
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      && parsed.schemaVersion === CACHE_SCHEMA_VERSION
+      && parsed.routes && typeof parsed.routes === 'object' && !Array.isArray(parsed.routes)
+    ) {
       return parsed
     }
   } catch { /* missing or corrupt */ }
@@ -508,12 +564,27 @@ function readCacheFile(filePath) {
 }
 
 function writeCacheFile(filePath, doc) {
+  let tmp
+  let renamed = false
   try {
     mkdirSync(dirname(filePath), { recursive: true })
-    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+    const suffix = randomBytes(4).toString('hex')
+    tmp = `${filePath}.${process.pid}.${suffix}.tmp`
     writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', 'utf8')
     renameSync(tmp, filePath)
-  } catch { /* cache persistence is best-effort */ }
+    renamed = true
+  } catch { /* cache persistence is best-effort */ } finally {
+    if (tmp && !renamed) {
+      try { unlinkSync(tmp) } catch { /* ignore */ }
+    }
+  }
+}
+
+function sortRecord(obj) {
+  const src = obj && typeof obj === 'object' ? obj : {}
+  const out = {}
+  for (const key of Object.keys(src).sort()) out[key] = src[key]
+  return out
 }
 
 function canonicalSignature(models) {
@@ -521,7 +592,7 @@ function canonicalSignature(models) {
     id: m.id,
     name: m.name,
     efforts: Array.isArray(m.efforts) ? m.efforts : null,
-    effortLabels: m.effortLabels ?? {},
+    effortLabels: sortRecord(m.effortLabels),
     defaultEffort: m.defaultEffort ?? null,
   })))
 }
@@ -568,6 +639,7 @@ export class ModelCatalog {
     this.tier = null
     this.source = 'empty'
     this.fetchedAt = 0
+    this.lastSavedAt = 0
     this.agentVersion = null
     this.lastError = null
 
@@ -595,6 +667,7 @@ export class ModelCatalog {
     this.tier = saved.tier ?? null
     this.source = 'disk-cache'
     this.fetchedAt = Number(saved.fetchedAt || 0) || 0
+    this.lastSavedAt = this.fetchedAt
     this.agentVersion = saved.agentVersion ?? null
   }
 
@@ -612,6 +685,7 @@ export class ModelCatalog {
       models: this.models,
     }
     writeCacheFile(this.cacheFile, doc)
+    this.lastSavedAt = Date.now()
   }
 
   hasModels() {
@@ -673,6 +747,10 @@ export class ModelCatalog {
     if (next.length === 0) return { changed: false, added: [], removed: [], updated: [] }
 
     const prev = this.models
+    const prevSource = this.source
+    const prevAgentVersion = this.agentVersion
+    const prevTier = this.tier
+    const prevModesSig = JSON.stringify(this.modes)
     const diff = diffModels(prev, next)
     this.models = next
     this.source = source
@@ -681,7 +759,14 @@ export class ModelCatalog {
     if (Array.isArray(modes) && modes.length > 0) this.modes = modes
     if (tier !== null && tier !== undefined) this.tier = tier
     this.lastError = null
-    this.#saveToDisk()
+    const metaChanged = prevSource !== this.source
+      || prevAgentVersion !== this.agentVersion
+      || prevTier !== this.tier
+      || prevModesSig !== JSON.stringify(this.modes)
+    const saveStale = this.lastSavedAt === 0 || (Date.now() - this.lastSavedAt >= CACHE_REFRESH_WRITE_MS)
+    if (diff.changed || metaChanged || saveStale) {
+      this.#saveToDisk()
+    }
     if (diff.changed) {
       try { this.onChanged?.(diff) } catch { /* ignore listener errors */ }
     }
@@ -703,7 +788,11 @@ export class ModelCatalog {
       if (entry.id === parsed.currentModel && !isResume) return entry
       if (!prev) return entry
       const efforts = Array.isArray(entry.efforts) ? entry.efforts : prev.efforts
-      const effortLabels = { ...prev.effortLabels, ...entry.effortLabels }
+      // For non-active models, preserve previously probed authoritative labels instead of
+      // letting availableModels parenthetical suffixes overwrite them and cause label ping-pong.
+      const effortLabels = entry.id === parsed.currentModel
+        ? { ...prev.effortLabels, ...entry.effortLabels }
+        : { ...entry.effortLabels, ...prev.effortLabels }
       const defaultEffort = (prev.defaultEffort && Array.isArray(efforts) && efforts.includes(prev.defaultEffort))
         ? prev.defaultEffort
         : entry.defaultEffort
@@ -728,10 +817,13 @@ export class ModelCatalog {
 
     const targetId = parsed.currentModel || String(modelId || '').trim()
     const prevById = new Map(this.models.map((m) => [m.id, m]))
+    const hasAuthoritativeModelList = parsed.hasModelOption && parsed.models.length > 0
+    let hasNewlyDiscoveredUnprobed = false
     let next
-    if (parsed.hasModelOption && parsed.models.length > 0) {
+    if (hasAuthoritativeModelList) {
       next = parsed.models.map((choice) => {
         const prev = prevById.get(choice.id)
+        if (!prev && choice.id !== targetId) hasNewlyDiscoveredUnprobed = true
         return normalizeModelEntry({
           id: choice.id,
           name: choice.name,
@@ -763,7 +855,8 @@ export class ModelCatalog {
           defaultEffort: keepPrevDefault ? entry.defaultEffort : (parsed.currentEffort ?? entry.defaultEffort),
         })
       })
-      if (!found) {
+      // When an authoritative model list is present, never re-insert a retired/absent targetId.
+      if (!found && !hasAuthoritativeModelList) {
         next.push(normalizeModelEntry({
           id: targetId,
           name: targetId,
@@ -775,9 +868,10 @@ export class ModelCatalog {
     }
 
     if (next.length === 0) return { changed: false, added: [], removed: [], updated: [] }
+    const hasUnprobed = hasNewlyDiscoveredUnprobed || next.some((m) => m.efforts === undefined)
     return this.applySnapshot(next, {
       source: 'live-acp',
-      fetchedAt: Date.now(),
+      fetchedAt: hasUnprobed ? this.fetchedAt : Date.now(),
       agentVersion: this.agentVersion,
       modes: parsed.modes.length > 0 ? parsed.modes : this.modes,
     })

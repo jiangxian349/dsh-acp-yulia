@@ -108,19 +108,19 @@ try {
   let authCalls = 0
   let acpCalls = 0
   let proxyCalls = 0
-  const fakeDeps = () => ({
-    force: true,
+  const fakeDeps = (force = false) => ({
+    force,
     useAuthCache: true,
     getClashState: async () => null,
     discoverActiveProxy: async () => { proxyCalls += 1; return { url: 'http://127.0.0.1:7897' } },
     checkAuth: async () => { authCalls += 1; return { status: 'signed_in', ok: true, email: 'user@example.com' } },
     queryAcpUsage: async () => { acpCalls += 1; return { ok: true, text: sampleMd, modelsRefreshed: true } },
   })
-  const r1 = await collectLocalRoute(testRoute, fakeDeps())
-  const r2 = await collectLocalRoute(testRoute, fakeDeps())
-  const r3 = await collectLocalRoute(testRoute, fakeDeps())
+  const r1 = await collectLocalRoute(testRoute, fakeDeps(false))
+  const r2 = await collectLocalRoute(testRoute, fakeDeps(false))
+  const r3 = await collectLocalRoute(testRoute, fakeDeps(false))
   record(
-    'collectLocalRoute uses ACP /usage and caches auth/proxy across repeated manual refreshes (0 extra CLI spawns)',
+    'collectLocalRoute uses ACP /usage and caches auth/proxy across repeated non-forced refreshes (0 extra CLI spawns)',
     r1.ok && r2.ok && r3.ok
       && acpCalls === 3
       && authCalls === 1
@@ -131,10 +131,17 @@ try {
   )
 
   invalidateQuotaCache()
-  await collectLocalRoute(testRoute, fakeDeps())
+  await collectLocalRoute(testRoute, fakeDeps(false))
   record(
     'invalidateQuotaCache clears cached auth so next refresh re-verifies account email',
     authCalls === 2,
+    `auth=${authCalls}`,
+  )
+
+  await collectLocalRoute(testRoute, fakeDeps(true))
+  record(
+    'forced refresh bypasses auth cache to re-verify signed-in email',
+    authCalls === 3,
     `auth=${authCalls}`,
   )
 

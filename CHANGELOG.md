@@ -26,6 +26,47 @@
 
 ---
 
+## [Unreleased]
+
+### 修复（核心运行时、会话与稳定性）
+- **ACP 前端重启、流解码与配置持久化加固（`index.js`、`deployment.js`、`test/core-ux-fixes.test.mjs`）**：
+  - 串行化 `#restartFront` 与并发重启护栏，避免共享前端重启产生孤儿 waiter 或进程死锁；修复 `Link` 分块解码多字节 UTF-8 乱码，补充 `stdin` 错误监听。
+  - 一次性辅助会话（`session-title` / `timeline-report` / `compaction` / `open-skydive` 等）走独立临时回收策略，避免污染 `sessions.json`、挤占并发配额或在失败时触发重启误杀主会话；同时为 `sessions.json` 引入哈希摘要与原子写盘，避免大体积同步阻塞与明文摘录落盘。
+  - 修复冷回放 `renderTranscript` 提取文件附件被 `<system-reminder>` 挤出窗口的问题；保留 `compaction` 头尾关键内容并过滤纯空白空响应。
+  - 优化 `dsh_await_result` 的 `openCalls` 校验、超长工具二次中继与 Abort 全链路响应；原生 `tool_call_update` 按 `toolCallId` 缓存元信息修复进度卡死与完成态误判。
+  - 修复工具续接与高思考步误触发 45s 短看门狗及内外双重重试风暴；按模型隔离 `contextWindow` 避免跨模型切换污染；`ensureSession` 用 `configOptions` 初始化模型与档位，消除冗余 `set_config_option` RPC 并对首包短软错误做缓冲防重复气泡。
+  - `deployment.js` 在本地 JSON 损坏时备份 `.corrupt.bak` 拒绝静默覆盖，并归一代理 `mode` 大小写与旧版 `proxyUrl` 迁移。
+- **动态模型目录与工具策略修复（`models-catalog.js`、`tools-policy.js`、`test/core-ux-fixes.test.mjs`）**：
+  - 修复非活跃模型档位标签覆盖导致的 `Extra` / `Extra High` 乒乓抖动、CLI `-xhigh` 变体归并、`_sawVariant` / `schemaVersion` 处理及 `ingestConfigOptions` 误塞回已下线模型问题，并为 `probeModelsOnSession` 增加总超时预算。
+  - 修正工具规则中 `ImagePaths` 参数名、加固 `sanitizeSchema` 对 `null` / 联合类型处理、补充 SSH 模式下原生 `read_file` 路径警告，并让 `dedupeDeltaContextMessages` 改为无副作用计算，仅在成功提交后更新快照缓存。
+
+### 优化与修复（设置面板 UI、订阅额度与报错提示）
+- **报错分类与指引细化（`errors.js`、`test/ux-experience.test.mjs`）**：
+  - 新增 `FORBIDDEN_DSH_CODES` 保护防止二次包装被 DSH UI 覆盖；精准区分 HTTP 407 / SOCKS5 代理认证失败、代理协议写反与 Google OAuth 登录失效。
+  - 细分账号封禁/ToS 与地区 403、磁盘配额与订阅配额、安全/版权复述空回复、会话丢失与非模型 404；提取上游重置时间提示，区分「修复后待重发」与「重试后仍失败」文案，并标注 PowerShell `$env:` 登录命令环境。
+- **订阅额度采集与缓存一致化（`quota.js`、`test/quota-acp.test.mjs`、`test/ux-experience.test.mjs`）**：
+  - 增强多行带噪声 JSON、相对时长与 `####` 标题解析，区间钳位 `[0, 1]` 并使用无碰撞 Unicode 分组/窗口 slug；修复 Claude/GPT-only 不会误落入 Gemini 槽位，精简 `0 分`/`0 小时` 重置文案。
+  - 对认证/缺失/407/超时等确定性 ACP 失败快速失败避免叠加 CLI 双超时；引入缓存 `epoch` 隔离阻断旧慢请求覆写新缓存，SWR 返回真实 `fetchedAt` 与 `stale: true`，`gemini_quota` 工具复用新鲜缓存。
+- **设置页与输入框徽章体验升级（`client.js`、`icon.svg`、`locale/{zh,en}.json`、`test/ux-experience.test.mjs`）**：
+  - 迁移语义主题色并修复深色模式下 `<select><option>` 黑字黑底与 560px 窄屏适配；通过 `ctx.effect` 随卸载清理注入 `<style>`。
+  - 独立代理补回「自动检测」共 5 种模式；自定义代理支持前端协议校验、待保存徽章、回车提交与协议写反「一键改用」自动改写重测；节点列表支持 >10 节点搜索滚动、延迟排序、选中禁用节点自动恢复及 `isolatedFallback` 降级提醒；串行化 `persistConfig` 并保留自定义 `stallTimeoutSec`。
+  - 顶部诊断卡片支持新额度成功后将旧 `auth_required` 降级为可复核提示，并补充复制失败提示；徽章支持 SWR 后台同步、分钟级倒计时刷新与瞬时失败保留上次有效额度；更新 `icon.svg`（36×36 去双边框）与中英文元数据描述。
+
+### 修复（独立代理网关与自动诊断自愈）
+- **本地代理网关与独享 Mihomo 侧车加固（`proxy/gateway.js`、`proxy/mihomo-sidecar.js`、`proxy/manager.js`、`test/net-proxy-doctor-fixes.test.mjs`）**：
+  - 补全 CONNECT 建连期 `clientSocket` 错误捕获与早断取消上游建连；为空闲隧道引入回收与 KeepAlive、拆分 loopback 与外部隧道计数并防止预关闭泄漏；`start()` 合并并发调用。
+  - 修复 `probeProxyProtocol` 将黑洞超时误判连通与分包首字节误判问题；支持纯 `socks-port` Clash 识别为 `socks5`、`https://` 代理走 TLS 建连。
+  - 独享 Mihomo 补充 `spawn` 异步错误监听与启动中止能力、`discoverClashSourceYaml` 优先选择含节点的 Clash Verge 配置文件、`sidecar.pid.json` 记录 `ownerPid` 防止多实例误杀，并加固 YAML 清洗、禁用节点跳过与端口冲突重试。
+  - `ProxyManager` 串行化 `applyConfig` 并支持运行态热生效独享节点/配置/内核路径变更；`resolveUpstream` 增加单飞合并与 sidecar 失败冷却。
+- **L1–L4 诊断自愈与安全脱敏（`doctor/index.js`、`doctor/clash.js`、`doctor/auth.js`、`doctor/env.js`、`test/net-proxy-doctor-fixes.test.mjs`）**：
+  - 状态接口、`antigravity_doctor` 工具输出与日志全链路脱敏 `customUrl` / `proxyUrl` 凭证及 `clash.secret`，并在设置页保存及同主机一键协议改写时安全保留原凭证（跨主机绝不复用）。
+  - 为 `diagnose()` 引入全局单飞锁与独立 Abort 隔离；L4 重启校验 `streamingConversations > 1` 避免并发误杀其他会话；`custom`/`direct` 模式跳过主 Clash 读取与清连接；`failoverClashNode` 过滤信息节点、校验 Selector 并在失败时回滚；`testClashNodes` 限制并发度。
+  - 修正 `auth.js` 将超时/Winsock/407/502/x509 误判掉登录的问题；修正 `env.js` Windows 大小写代理变量清理、`socks5h` 默认端口、macOS SOCKS 与 PowerShell `ALL_PROXY`；修正 `clash.js` YAML 缩进 `secret`/大文件截断、401 鉴权透传与 `oldNode` 连接精准清理。
+
+### 测试与验证
+- 新增 3 组离线回归套件：`test/core-ux-fixes.test.mjs`（4 组核心运行时场景）、`test/ux-experience.test.mjs`（22 项前端/额度/报错回归）、`test/net-proxy-doctor-fixes.test.mjs`（19 项代理网关/侧车/诊断回归），并接入 `antigravity-acp/package.json` 的 `npm test`。
+- 全量 `node --check`、30 组离线测试（24 组独立套件 + 6 组 `node --test` 共 44 用例）及根包/子包 `npm pack --dry-run` 全部通过。
+
 ## 5.10.2 — 2026-12-21
 
 ### 修复与优化

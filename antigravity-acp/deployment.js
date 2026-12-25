@@ -7,31 +7,115 @@
  * hardcoded environment variables: when no SSH host is configured, the plugin
  * runs the local `agy` CLI directly and auto-discovers the active proxy port.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { copyFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+
+let lastLocalConfigError = null
+
+function sleepSync(ms) {
+  const duration = Math.max(1, Math.floor(ms))
+  try {
+    const sab = new SharedArrayBuffer(4)
+    Atomics.wait(new Int32Array(sab), 0, 0, duration)
+    return
+  } catch { /* fallback below */ }
+  const end = Date.now() + duration
+  while (Date.now() < end) { /* brief busy wait fallback */ }
+}
 
 export function localFilePath() {
   return process.env.DSH_AGY_LOCAL_FILE || join(homedir(), '.dsh', 'antigravity-acp.local.json')
 }
 
-export function readLocalConfig() {
+export function getLocalConfigError() {
+  return lastLocalConfigError ? { ...lastLocalConfigError } : null
+}
+
+function readLocalConfigDetailed(filePath = localFilePath()) {
+  let raw
   try {
-    const parsed = JSON.parse(readFileSync(localFilePath(), 'utf8'))
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
-  } catch {
-    return {}
+    raw = readFileSync(filePath, 'utf8')
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      lastLocalConfigError = null
+      return { ok: true, exists: false, data: {}, error: null }
+    }
+    lastLocalConfigError = {
+      path: filePath,
+      code: String(err?.code || 'READ_ERROR'),
+      message: err instanceof Error ? err.message : String(err),
+    }
+    return { ok: false, exists: true, data: {}, error: lastLocalConfigError }
   }
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      lastLocalConfigError = null
+      return { ok: true, exists: true, data: parsed, error: null }
+    }
+    lastLocalConfigError = {
+      path: filePath,
+      code: 'CORRUPT_JSON',
+      message: 'configuration root must be a JSON object',
+    }
+    return { ok: false, exists: true, data: {}, error: lastLocalConfigError }
+  } catch (err) {
+    lastLocalConfigError = {
+      path: filePath,
+      code: 'CORRUPT_JSON',
+      message: err instanceof Error ? err.message : String(err),
+    }
+    return { ok: false, exists: true, data: {}, error: lastLocalConfigError }
+  }
+}
+
+export function readLocalConfig() {
+  return readLocalConfigDetailed().data
 }
 
 export function writeLocalConfig(mutator) {
   const filePath = localFilePath()
-  const current = readLocalConfig()
+  const loaded = readLocalConfigDetailed(filePath)
+  if (!loaded.ok && loaded.exists && loaded.error?.code === 'CORRUPT_JSON') {
+    const backupPath = `${filePath}.corrupt.bak`
+    try { copyFileSync(filePath, backupPath) } catch { /* best effort backup */ }
+    const err = new Error(
+      `本地配置文件 JSON 已损坏，已自动备份至 ${backupPath} 并中止覆写，请修复或清理原文件后重试（原因：${loaded.error.message}）`,
+    )
+    err.code = 'LOCAL_CONFIG_CORRUPT'
+    err.backupPath = backupPath
+    throw err
+  }
+  const current = loaded.data
   const next = typeof mutator === 'function' ? mutator(current) : { ...current, ...mutator }
   mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')
-  renameSync(tmp, filePath)
+  const suffix = randomBytes(4).toString('hex')
+  const tmp = `${filePath}.${process.pid}.${suffix}.tmp`
+  let renamed = false
+  try {
+    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        renameSync(tmp, filePath)
+        renamed = true
+        break
+      } catch (err) {
+        const code = err?.code
+        if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 4) {
+          sleepSync(25 * (attempt + 1))
+          continue
+        }
+        throw err
+      }
+    }
+    lastLocalConfigError = null
+  } finally {
+    if (!renamed) {
+      try { unlinkSync(tmp) } catch { /* ignore cleanup error */ }
+    }
+  }
   return next
 }
 
@@ -112,8 +196,8 @@ function routeFrom(raw, index) {
     sshHost: String(source.sshHost || ''),
     sshKey: String(source.sshKey || ''),
     proxyUrl: String(source.proxyUrl || ''),
-    agyBinary: String(source.agyBinary || (index === 0 ? process.env.DSH_AGY_BINARY : '') || ''),
-    agyHome: String(source.agyHome || (index === 0 ? process.env.DSH_AGY_LOCAL_HOME : '') || ''),
+    agyBinary: String((index === 0 ? process.env.DSH_AGY_BINARY : '') || source.agyBinary || ''),
+    agyHome: String((index === 0 ? process.env.DSH_AGY_LOCAL_HOME : '') || source.agyHome || ''),
     mcpPort: Number((index === 0 ? process.env.DSH_AGY_MCP_PORT : '') || source.mcpPort || 0) || 0,
     /**
      * The port the remote host dials. Left at 0 the plugin moves it itself when
@@ -228,7 +312,7 @@ export const VALID_PROXY_MODES = new Set(['auto', 'clash_isolated', 'clash_share
 
 export function normalizeProxyConfig(raw, fallbackDoctor = null) {
   const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
-  const rawMode = String(source.mode || '').trim()
+  const rawMode = String(source.mode || '').trim().toLowerCase()
   const mode = VALID_PROXY_MODES.has(rawMode) ? rawMode : 'auto'
   const rawIso = source.isolated !== null && typeof source.isolated === 'object' && !Array.isArray(source.isolated)
     ? source.isolated
@@ -255,22 +339,82 @@ export function proxyConfig() {
   return normalizeProxyConfig(current.proxy, current.doctor)
 }
 
-export function saveProxyConfig(patch) {
-  const current = proxyConfig()
-  const nextRaw = {
-    mode: patch?.mode !== undefined ? String(patch.mode || '').trim() : current.mode,
-    customUrl: patch?.customUrl !== undefined ? String(patch.customUrl || '').trim() : current.customUrl,
-    isolated: {
-      ...current.isolated,
-      ...(patch?.isolated && typeof patch.isolated === 'object' ? patch.isolated : {}),
-    },
+function decodeComponentSafe(value) {
+  try { return decodeURIComponent(String(value ?? '')) } catch { return String(value ?? '') }
+}
+
+function isMaskedSecret(value) {
+  return /^\*{3,}$/.test(decodeComponentSafe(value))
+}
+
+function preserveMaskedProxyPassword(incomingUrl, previousCandidates = []) {
+  const rawIncoming = String(incomingUrl || '').trim()
+  if (!rawIncoming) return rawIncoming
+  let parsedIn
+  try { parsedIn = new URL(rawIncoming) } catch { return rawIncoming }
+  if (!parsedIn.password || !isMaskedSecret(parsedIn.password)) return rawIncoming
+  const inUser = decodeComponentSafe(parsedIn.username)
+  for (const candidate of previousCandidates) {
+    const rawPrev = String(candidate || '').trim()
+    if (!rawPrev) continue
+    let parsedPrev
+    try { parsedPrev = new URL(rawPrev) } catch { continue }
+    if (!parsedPrev.password || isMaskedSecret(parsedPrev.password)) continue
+    if (
+      parsedIn.protocol === parsedPrev.protocol &&
+      parsedIn.hostname === parsedPrev.hostname &&
+      parsedIn.port === parsedPrev.port &&
+      inUser === decodeComponentSafe(parsedPrev.username)
+    ) {
+      parsedIn.password = decodeComponentSafe(parsedPrev.password)
+      const restored = parsedIn.toString()
+      if (!rawIncoming.endsWith('/') && parsedIn.pathname === '/' && !parsedIn.search && !parsedIn.hash && restored.endsWith('/')) {
+        return restored.slice(0, -1)
+      }
+      return restored
+    }
   }
-  const normalized = normalizeProxyConfig(nextRaw)
-  writeLocalConfig((file) => ({
-    ...file,
-    proxy: normalized,
-  }))
+  return rawIncoming
+}
+
+export function saveProxyConfig(patch) {
+  let normalized
+  writeLocalConfig((file) => {
+    const current = normalizeProxyConfig(file.proxy, file.doctor)
+    const nextMode = patch?.mode !== undefined ? String(patch.mode || '').trim().toLowerCase() : current.mode
+    let nextCustomUrl = patch?.customUrl !== undefined
+      ? String(patch.customUrl || '').trim()
+      : current.customUrl
+    nextCustomUrl = preserveMaskedProxyPassword(nextCustomUrl, [current.customUrl, file.doctor?.proxyUrl])
+    if (nextMode === 'custom' && !nextCustomUrl) {
+      const legacyDoctorUrl = String(file.doctor?.proxyUrl || '').trim()
+      if (legacyDoctorUrl) nextCustomUrl = legacyDoctorUrl
+    }
+    const nextRaw = {
+      mode: nextMode,
+      customUrl: nextCustomUrl,
+      isolated: {
+        ...current.isolated,
+        ...(patch?.isolated && typeof patch.isolated === 'object' ? patch.isolated : {}),
+      },
+    }
+    normalized = normalizeProxyConfig(nextRaw, file.doctor)
+    return {
+      ...file,
+      proxy: normalized,
+    }
+  })
   return normalized
+}
+
+function parseOptionalBoolean(value) {
+  if (value === undefined || value === null || value === '') return undefined
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value !== 0
+  const s = String(value).trim().toLowerCase()
+  if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false
+  if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true
+  return undefined
 }
 
 export function normalizeToolsConfig(raw) {
@@ -279,9 +423,9 @@ export function normalizeToolsConfig(raw) {
     ? normalizeStringList(source.allowedBuiltins)
     : undefined
   const descRaw = Number(source.descriptionMaxChars)
-  const descriptionMaxChars = Number.isFinite(descRaw) && descRaw >= 256 ? Math.floor(descRaw) : undefined
-  const showNativeProgress = source.showNativeProgress !== undefined ? Boolean(source.showNativeProgress) : undefined
-  const dedupeContext = source.dedupeContext !== undefined ? Boolean(source.dedupeContext) : undefined
+  const descriptionMaxChars = Number.isFinite(descRaw) && descRaw > 0 ? Math.max(256, Math.floor(descRaw)) : undefined
+  const showNativeProgress = parseOptionalBoolean(source.showNativeProgress)
+  const dedupeContext = parseOptionalBoolean(source.dedupeContext)
   return {
     allowedBuiltins,
     descriptionMaxChars,
@@ -296,21 +440,24 @@ export function toolsConfig() {
 }
 
 export function saveDoctorConfig(patch) {
-  const current = doctorConfig()
-  const nextRaw = {
-    enabled: patch?.enabled !== undefined ? Boolean(patch.enabled) : current.enabled,
-    stallTimeoutSec: patch?.stallTimeoutSec !== undefined ? patch.stallTimeoutSec : current.stallTimeoutSec,
-    proxyUrl: patch?.proxyUrl !== undefined ? String(patch.proxyUrl || '').trim() : current.proxyUrl,
-    clash: {
-      ...current.clash,
-      ...(patch?.clash && typeof patch.clash === 'object' ? patch.clash : {}),
-    },
-  }
-  const normalized = normalizeDoctorConfig(nextRaw)
-  writeLocalConfig((file) => ({
-    ...file,
-    doctor: normalized,
-  }))
+  let normalized
+  writeLocalConfig((file) => {
+    const current = normalizeDoctorConfig(file.doctor)
+    const nextRaw = {
+      enabled: patch?.enabled !== undefined ? Boolean(patch.enabled) : current.enabled,
+      stallTimeoutSec: patch?.stallTimeoutSec !== undefined ? patch.stallTimeoutSec : current.stallTimeoutSec,
+      proxyUrl: patch?.proxyUrl !== undefined ? String(patch.proxyUrl || '').trim() : current.proxyUrl,
+      clash: {
+        ...current.clash,
+        ...(patch?.clash && typeof patch.clash === 'object' ? patch.clash : {}),
+      },
+    }
+    normalized = normalizeDoctorConfig(nextRaw)
+    return {
+      ...file,
+      doctor: normalized,
+    }
+  })
   return normalized
 }
 

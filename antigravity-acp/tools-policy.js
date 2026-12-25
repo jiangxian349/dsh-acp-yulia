@@ -19,7 +19,7 @@ export const MANAGED_AGENT_MARKER = '<!-- dsh-acp-yulia:managed v2 -->'
 const BUILTIN_TOOL_DOCS = Object.freeze({
   generate_image: {
     short: '`generate_image` (generate/edit images directly, up to 3 reference images)',
-    detail: '- `generate_image`: Use directly when the user asks to generate or edit images (supports up to 3 reference images via `image_paths`). Present the result with `![description](/absolute/path.png)` or copy it into the workspace if requested.',
+    detail: '- `generate_image`: Use directly when the user asks to generate or edit images (supports up to 3 reference images via `ImagePaths`). Present the result with `![description](/absolute/path.png)` or copy it into the workspace if requested.',
   },
   search_web: {
     short: '`search_web` (Google web search)',
@@ -263,8 +263,13 @@ export function sanitizeSchema(node) {
   if (Array.isArray(node)) return node.map(sanitizeSchema)
   if (node === null || typeof node !== 'object') return node
 
-  // 1. Convert `const` to `{ type, enum: [value] }`
-  if (Object.prototype.hasOwnProperty.call(node, 'const') && node.const !== null) {
+  // 1. Convert `const` cleanly, preserving `const: null` instead of falling back to object
+  if (Object.prototype.hasOwnProperty.call(node, 'const')) {
+    if (node.const === null) {
+      const out = { type: 'null', nullable: true }
+      if (typeof node.description === 'string' && node.description) out.description = node.description
+      return out
+    }
     const out = {
       type: jsonTypeOf(node.const),
       enum: [node.const],
@@ -278,6 +283,11 @@ export function sanitizeSchema(node) {
   if (unionList && unionList.length > 0) {
     const nonNull = unionList.filter((branch) => !isNullSchema(branch))
     const hadNull = nonNull.length !== unionList.length
+    if (nonNull.length === 0 && hadNull) {
+      const out = { type: 'null', nullable: true }
+      if (typeof node.description === 'string' && node.description) out.description = node.description
+      return out
+    }
     if (nonNull.length === 1) {
       const inner = sanitizeSchema(nonNull[0])
       if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
@@ -307,14 +317,72 @@ export function sanitizeSchema(node) {
     }
   }
 
+  // 3. Expand multi-type arrays (e.g. `type: ["string", "number"]`) into `anyOf` instead of dropping types
+  if (Array.isArray(node.type)) {
+    const seenTypes = new Set()
+    const nonNullTypes = []
+    let hadNull = false
+    for (const entry of node.type) {
+      if (typeof entry !== 'string') continue
+      const lower = entry.trim().toLowerCase()
+      if (!lower) continue
+      if (lower === 'null') { hadNull = true; continue }
+      if (!seenTypes.has(lower)) {
+        seenTypes.add(lower)
+        nonNullTypes.push(lower)
+      }
+    }
+    if (nonNullTypes.length === 0 && hadNull) {
+      const out = { type: 'null', nullable: true }
+      if (typeof node.description === 'string' && node.description) out.description = node.description
+      return out
+    }
+    if (nonNullTypes.length > 1) {
+      const branches = nonNullTypes.map((typeName) => {
+        const branch = { type: typeName }
+        if (typeName === 'array') {
+          branch.items = node.items !== undefined ? sanitizeSchema(node.items) : { type: 'string' }
+          if (node.minItems !== undefined) branch.minItems = node.minItems
+          if (node.maxItems !== undefined) branch.maxItems = node.maxItems
+        } else if (typeName === 'object') {
+          if (node.properties && typeof node.properties === 'object') {
+            branch.properties = Object.fromEntries(Object.entries(node.properties).map(([k, v]) => [k, sanitizeSchema(v)]))
+          }
+          if (Array.isArray(node.required)) branch.required = node.required
+        } else if (typeName === 'string') {
+          if (node.minLength !== undefined) branch.minLength = node.minLength
+          if (node.maxLength !== undefined) branch.maxLength = node.maxLength
+          if (node.format !== undefined) branch.format = node.format
+        } else if (typeName === 'number' || typeName === 'integer') {
+          if (node.minimum !== undefined) branch.minimum = node.minimum
+          if (node.maximum !== undefined) branch.maximum = node.maximum
+        }
+        return branch
+      })
+      const merged = { anyOf: branches }
+      if (typeof node.description === 'string' && node.description) merged.description = node.description
+      if (node.default !== undefined) merged.default = node.default
+      if (hadNull) merged.nullable = true
+      return merged
+    }
+  }
+
   const out = {}
   for (const [key, value] of Object.entries(node)) {
     if (!SCHEMA_KEYS.has(key)) continue
     if (key === 'type') {
-      const names = (Array.isArray(value) ? value : [value]).filter((entry) => typeof entry === 'string' && entry.toLowerCase() !== 'null')
-      if (names.length === 0) continue
+      const list = Array.isArray(value) ? value : [value]
+      const names = list.filter((entry) => typeof entry === 'string' && entry.toLowerCase() !== 'null')
+      const hadNull = list.some((entry) => typeof entry === 'string' && entry.toLowerCase() === 'null')
+      if (names.length === 0) {
+        if (hadNull) {
+          out.type = 'null'
+          out.nullable = true
+        }
+        continue
+      }
       out.type = names[0]
-      if (Array.isArray(value) && names.length !== value.length) out.nullable = true
+      if (hadNull) out.nullable = true
       continue
     }
     if (key === 'properties' && value && typeof value === 'object') {
@@ -461,7 +529,8 @@ const NATIVE_MULTIMODAL_EXTS = new Set([
 const NATIVE_MULTIMODAL_MIMES = /^(?:application\/pdf|video\/|audio\/|image\/(?:bmp|x-ms-bmp|heic|heif|tiff))$/i
 const DSH_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
 const DSH_IMAGE_MIMES = /^image\/(?:png|jpe?g|webp|gif)$/i
-const OFFICE_EXTS = new Set(['.docx', '.pptx', '.xlsx', '.doc', '.ppt', '.xls'])
+const OFFICE_EXTS = new Set(['.docx', '.pptx', '.xlsx', '.doc', '.ppt', '.xls', '.odt', '.odp', '.ods'])
+const OFFICE_MIMES = /^application\/(?:vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|presentationml\.presentation|spreadsheetml\.sheet)|msword|vnd\.ms-powerpoint|vnd\.ms-excel|vnd\.oasis\.opendocument\.(?:text|presentation|spreadsheet))$/i
 
 function extOf(filePath = '') {
   const clean = String(filePath || '').trim().split(/[?#]/)[0]
@@ -483,18 +552,25 @@ export function formatAttachmentHint({
   hostPath = '',
   mediaType = '',
   allowedTools = DEFAULT_ALLOWED_BUILTIN_TOOLS,
+  isLocal = true,
 } = {}) {
-  if (!hostPath) return `[file ${name}]`
+  if (!hostPath) {
+    const label = String(name || '').trim() || 'unnamed'
+    return `[file ${label}] (local file path is unavailable; ask the user to provide or re-attach the file instead of guessing its contents)`
+  }
   const ext = extOf(name) || extOf(hostPath)
   const mime = String(mediaType || '').trim()
   const allowedSet = allowedTools instanceof Set ? allowedTools : new Set(allowedTools)
   if (allowedSet.has('read_file') && (NATIVE_MULTIMODAL_EXTS.has(ext) || NATIVE_MULTIMODAL_MIMES.test(mime))) {
+    if (!isLocal) {
+      return `[file ${name} -> ${hostPath}] The user attached this multimodal file on the local host (not on the remote agy host). Do NOT call remote built-in \`read_file\` on this local path; inspect or process it with a local harness tool (e.g. \`run_code\` / \`read\`) instead of guessing.`
+    }
     return `[file ${name} -> ${hostPath}] The user attached this multimodal file; it exists at that absolute path. Inspect it directly with the whitelisted built-in \`read_file\` tool (native multimodal input) instead of guessing.`
   }
   if (DSH_IMAGE_EXTS.has(ext) || DSH_IMAGE_MIMES.test(mime)) {
     return `[file ${name} -> ${hostPath}] The user attached this image; it exists at that absolute path. Inspect it with a harness tool (\`read_image\`) instead of guessing.`
   }
-  if (OFFICE_EXTS.has(ext)) {
+  if (OFFICE_EXTS.has(ext) || OFFICE_MIMES.test(mime)) {
     return `[file ${name} -> ${hostPath}] The user attached this Office document; it exists at that absolute path. Inspect it with a harness tool (DSH \`office\` skill / bundled Python) instead of guessing.`
   }
   return `[file ${name} -> ${hostPath}] The user attached this file; it exists at that absolute path. Inspect it with a harness tool (e.g. \`read\` / \`run_code\`) instead of guessing.`
@@ -521,14 +597,26 @@ export function classifySnapshotMessage(text) {
   if (!trimmed) return null
   if (trimmed.startsWith('<system-reminder>')) {
     if (
-      trimmed.includes('The following information describes your current session.') &&
-      trimmed.includes('It replaces earlier versions of this context')
+      trimmed.includes('The following information describes your current session:') ||
+      (
+        trimmed.includes('The following information describes your current session.') &&
+        (trimmed.includes('It replaces earlier versions of this context') || trimmed.includes('Current working directory:'))
+      )
     ) {
       return 'session-context'
     }
     if (
-      trimmed.includes('The available skill catalog changed.') &&
-      trimmed.includes('replaces every earlier')
+      (
+        trimmed.includes('The available skill catalog changed.') &&
+        trimmed.includes('replaces every earlier')
+      ) ||
+      (
+        trimmed.includes('<available_skills>') &&
+        (
+          trimmed.includes('The following skills are available in this session') ||
+          trimmed.includes('A skill is a reusable set of task-specific instructions')
+        )
+      )
     ) {
       return 'skill-catalog'
     }
@@ -550,7 +638,7 @@ export function classifySnapshotMessage(text) {
 export function dedupeDeltaContextMessages(
   contextMessages,
   lastSnapshots,
-  { getText, hasMedia, hashFn },
+  { getText, hasMedia, hashFn, mutateSnapshots = true },
 ) {
   const list = Array.isArray(contextMessages) ? contextMessages : []
   const lastCatIdx = new Map()
@@ -564,6 +652,7 @@ export function dedupeDeltaContextMessages(
 
   const seenExact = new Set()
   const kept = []
+  const nextSnapshots = new Map()
   let dropped = 0
 
   for (let i = 0; i < meta.length; i += 1) {
@@ -582,7 +671,8 @@ export function dedupeDeltaContextMessages(
         dropped += 1
         continue
       }
-      lastSnapshots?.set(item.category, digest)
+      nextSnapshots.set(item.category, digest)
+      if (mutateSnapshots) lastSnapshots?.set(item.category, digest)
       kept.push(item.msg)
       continue
     }
@@ -597,7 +687,7 @@ export function dedupeDeltaContextMessages(
     kept.push(item.msg)
   }
 
-  return { kept, dropped }
+  return { kept, dropped, nextSnapshots }
 }
 
 /**
