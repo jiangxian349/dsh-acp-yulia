@@ -9,13 +9,13 @@
  * - Direct HTTP/HTTPS/SOCKS5 CONNECT + TLS probes (and TUN direct TLS probes) against Google AI endpoints
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import http from 'node:http'
-import https from 'node:https'
+import { createRequire } from 'node:module'
 import net from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import tls from 'node:tls'
 import { connectViaSocks5, parseUpstreamUrl } from '../proxy/gateway.js'
+
+const require = createRequire(import.meta.url)
 
 export const GOOGLE_PROBE_URLS = {
   cloudcode: 'https://daily-cloudcode-pa.googleapis.com',
@@ -59,7 +59,7 @@ export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined,
       else resolve(value)
     }
 
-    const req = http.request(options, (res) => {
+    const req = require('node:http').request(options, (res) => {
       const chunks = []
       res.on('data', (chunk) => chunks.push(chunk))
       res.on('end', () => {
@@ -559,7 +559,7 @@ export function checkLocalPortListening(port, host = '127.0.0.1', timeoutMs = 15
 }
 
 function probeTlsHttpOverSocket(socket, targetHost, timeoutMs, done) {
-  const tlsSock = tls.connect(
+  const tlsSock = require('node:tls').connect(
     socket ? { socket, servername: targetHost, timeout: timeoutMs } : { host: targetHost, port: 443, servername: targetHost, timeout: timeoutMs },
     () => {
       tlsSock.write(
@@ -610,7 +610,7 @@ export function probeHostViaProxy(proxyPort, targetHost, timeoutMs = 6000, proxy
       resolve({ host: targetHost, ...result, elapsedMs: Date.now() - start })
     }
 
-    const req = http.request({
+    const req = require('node:http').request({
       host: proxyHost || '127.0.0.1',
       port: proxyPort,
       method: 'CONNECT',
@@ -703,7 +703,7 @@ export function probeHostViaProxyUrl(rawProxyUrl, targetHost, timeoutMs = 6000) 
     if (parsed.hasAuth) {
       headers['Proxy-Authorization'] = `Basic ${Buffer.from(`${parsed.username}:${parsed.password}`).toString('base64')}`
     }
-    const transport = parsed.protocol === 'https' ? https : http
+    const transport = require(parsed.protocol === 'https' ? 'node:https' : 'node:http')
     const reqOpts = {
       host: parsed.host,
       port: parsed.port,

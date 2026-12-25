@@ -374,6 +374,7 @@ const authCache = new Map()
  * when ACP is unavailable or `deps.execUsage` is injected.
  */
 export async function collectLocalRoute(route, deps = {}) {
+  const epoch = cache.epoch
   const label = { id: route.id, provider: route.provider, name: route.providerName }
   const allowMockQuota = Boolean(deps.allowMockAcp || process.env.DSH_AGY_ALLOW_MOCK_QUOTA === '1')
   if (!deps.execUsage && !deps.checkAuth && !deps.queryAcpUsage && !allowMockQuota && isMockAcpCommand()) {
@@ -425,7 +426,7 @@ export async function collectLocalRoute(route, deps = {}) {
     const runAuth = deps.checkAuth ?? checkAgyAuth
     const res = await runAuth({ agyBinary, proxyUrl, timeoutMs: 10_000 })
       .catch(() => ({ status: 'unknown', ok: false, email: null }))
-    if (useAuthCache) {
+    if (useAuthCache && epoch === cache.epoch) {
       if (res?.status === 'signed_in') {
         authCache.set(authKey, { at: Date.now(), res })
       } else if (res?.status === 'logged_out') {
@@ -450,7 +451,7 @@ export async function collectLocalRoute(route, deps = {}) {
 
   if (acpQueryFn) {
     const [acpRaw, authOut] = await Promise.all([
-      Promise.resolve(acpQueryFn({ refreshModels: Boolean(deps.force) }))
+      Promise.resolve(acpQueryFn({ refreshModels: Boolean(deps.force), epoch }))
         .catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) })),
       fetchAuth(),
     ])
@@ -461,7 +462,7 @@ export async function collectLocalRoute(route, deps = {}) {
       if (parsed.ok) {
         usageRes = parsed
       } else if (parsed.kind === 'auth') {
-        authCache.delete(authKey)
+        if (epoch === cache.epoch) authCache.delete(authKey)
         usageRes = parsed
       } else if (parsed.deterministic) {
         usageRes = parsed
@@ -471,7 +472,7 @@ export async function collectLocalRoute(route, deps = {}) {
     } else if (acpRaw?.error) {
       const deterministic = classifyDeterministicAcpFailure(acpRaw.error)
       if (deterministic) {
-        if (deterministic.kind === 'auth') authCache.delete(authKey)
+        if (deterministic.kind === 'auth' && epoch === cache.epoch) authCache.delete(authKey)
         usageRes = deterministic
       } else {
         acpFallbackErr = String(acpRaw.error)
@@ -480,6 +481,7 @@ export async function collectLocalRoute(route, deps = {}) {
   }
 
   if (!usageRes) {
+    if (deps.runtime?.stopping || epoch !== cache.epoch) return { ...label, ok: false, error: '额度查询已取消' }
     const proxyUrl = await resolveProxyUrl()
     const agyHome = deps.agyHome ?? deps.runtime?.link?.agyHome ?? defaultAgyHome(route)
     const refreshModelsTask = deps.force && !modelsRefreshedByAcp && typeof deps.runtime?.refreshModels === 'function'
@@ -496,7 +498,7 @@ export async function collectLocalRoute(route, deps = {}) {
       usageRes = { ...usageRes, error: formatQuotaError(acpFallbackErr) }
     }
     authRes = authOut
-    if (usageRes?.kind === 'auth') authCache.delete(authKey)
+    if (usageRes?.kind === 'auth' && epoch === cache.epoch) authCache.delete(authKey)
   }
 
   if (!usageRes.ok) {
@@ -554,13 +556,14 @@ async function collectRoute(ctx, route, { runtimes = [], force = false } = {}) {
   const label = { id: route.id, provider: route.provider, name: route.providerName }
   const runtime = runtimeForRoute(runtimes, route)
   if (route.quotaUrl && route.quotaCredential) {
+    const epoch = cache.epoch
     try {
       const [account, usage, catalogue] = await Promise.all([
         bridgeJson(ctx.credentials, route, '/v1/account'),
         bridgeJson(ctx.credentials, route, '/v1/usage', 150_000),
         bridgeJson(ctx.credentials, route, '/v1/models', 90_000),
       ])
-      if (Array.isArray(catalogue?.data) && typeof runtime?.catalog?.ingestBridgeModels === 'function') {
+      if (epoch === cache.epoch && !runtime?.stopping && Array.isArray(catalogue?.data) && typeof runtime?.catalog?.ingestBridgeModels === 'function') {
         runtime.catalog.ingestBridgeModels(catalogue.data)
       }
       const liveModels = typeof runtime?.catalog?.list === 'function' ? runtime.catalog.list() : []
@@ -591,12 +594,18 @@ function collect(ctx, { runtimes = [], force = false } = {}) {
   if (existing && existing.epoch === cache.epoch && (!force || existing.force)) {
     return existing.promise
   }
+  // Forced reads supersede background refreshes, including their auth result
+  // and the per-runtime probe. A late background response cannot win the race.
+  if (existing && force) cache.epoch++
   const myEpoch = cache.epoch
   const meta = { promise: null, epoch: myEpoch, force: Boolean(force) }
   const promise = (async () => {
     try {
       const accounts = []
-      for (const route of routes()) accounts.push(await collectRoute(ctx, route, { runtimes, force }))
+      for (const route of routes()) {
+        if (myEpoch !== cache.epoch) break
+        accounts.push(await collectRoute(ctx, route, { runtimes, force }))
+      }
       const firstOk = accounts.find((account) => account.ok)
       const fetchedAt = Date.now()
       const payload = {

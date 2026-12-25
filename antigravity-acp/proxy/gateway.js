@@ -9,10 +9,9 @@
  *   github.com/yuaotian/antigravity-proxy (BSD-2-Clause).
  */
 import { randomBytes } from 'node:crypto'
-import http from 'node:http'
-import https from 'node:https'
+import { createRequire } from 'node:module'
 import net from 'node:net'
-import tls from 'node:tls'
+const require = createRequire(import.meta.url)
 
 const DEFAULT_HALF_CLOSED_TIMEOUT_MS = 60_000
 const DEFAULT_IDLE_TUNNEL_TIMEOUT_MS = 300_000
@@ -348,7 +347,7 @@ function rawTlsProbe(host, port, timeoutMs) {
   return new Promise((resolve) => {
     let done = false
     let didTcpConnect = false
-    const socket = tls.connect({
+    const socket = require('node:tls').connect({
       host,
       port,
       servername: net.isIP(host) ? undefined : host,
@@ -615,6 +614,8 @@ export class LocalProxyGateway {
     this.startingPromise = null
     this.closeEpoch = 0
     this.activeTunnels = new Set()
+    this.pendingRoutes = new Set()
+    this.clients = new Set()
     this.metrics = {
       totalRequests: 0,
       failedRequests: 0,
@@ -654,8 +655,14 @@ export class LocalProxyGateway {
     if (this.startingPromise) return this.startingPromise
     const epoch = this.closeEpoch
     this.startingPromise = (async () => {
-      const server = http.createServer((req, res) => {
+      const server = require('node:http').createServer((req, res) => {
         void this.#handleHttpRequest(req, res)
+      })
+      // CONNECT sockets leave Node's HTTP pool before an upstream exists.
+      // Retain them until close so an interrupted handshake cannot block reload.
+      server.on('connection', (socket) => {
+        this.clients.add(socket)
+        socket.once('close', () => this.clients.delete(socket))
       })
       server.on('connect', (req, clientSocket, head) => {
         void this.#handleConnect(req, clientSocket, head)
@@ -689,6 +696,11 @@ export class LocalProxyGateway {
   /** Immediately terminate all open non-loopback tunnels so new requests route to the updated upstream. */
   resetActiveTunnels(reason = '') {
     let dropped = 0
+    for (const cancel of this.pendingRoutes) {
+      cancel()
+      dropped++
+    }
+    this.pendingRoutes.clear()
     for (const entry of [...this.activeTunnels]) {
       if (entry.loopback) continue
       dropped += 1
@@ -723,6 +735,11 @@ export class LocalProxyGateway {
 
   async close() {
     this.closeEpoch += 1
+    const opening = this.startingPromise
+    for (const cancel of this.pendingRoutes) cancel()
+    this.pendingRoutes.clear()
+    for (const socket of this.clients) socket.destroy()
+    this.clients.clear()
     for (const entry of [...this.activeTunnels]) {
       try { entry.clientSocket.destroy() } catch { /* ignore */ }
       try { entry.upstreamSocket.destroy() } catch { /* ignore */ }
@@ -732,6 +749,9 @@ export class LocalProxyGateway {
     const srv = this.server
     this.server = null
     this.port = 0
+    // start() owns the unbound server until it sees closeEpoch change.
+    // Wait for that server to close as well before reporting disposal.
+    if (opening) await opening.catch(() => {})
     if (!srv) return
     await new Promise((resolve) => {
       try { srv.close(() => resolve()) } catch { resolve() }
@@ -847,7 +867,7 @@ export class LocalProxyGateway {
       if (hasAuth) {
         headers['Proxy-Authorization'] = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
       }
-      const transport = route.mode === 'https' ? https : http
+      const transport = require(route.mode === 'https' ? 'node:https' : 'node:http')
       const reqOpts = { host, port, method: 'CONNECT', path: authority, headers, agent: false }
       if (route.mode === 'https') {
         reqOpts.servername = net.isIP(host) ? '' : host
@@ -927,6 +947,10 @@ export class LocalProxyGateway {
       if (clientSocket.writable) clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n')
       return
     }
+    if (!isLoopbackHost(targetHost)) {
+      this.pendingRoutes.add(onPreError)
+      clientSocket.once('close', () => this.pendingRoutes.delete(onPreError))
+    }
     let route
     try {
       route = await this.#resolveRoute(targetHost, targetPort, 'CONNECT')
@@ -983,6 +1007,7 @@ export class LocalProxyGateway {
     }
     this.#recordSuccess(targetDesc, route.label)
     const tunnelEntry = { clientSocket, upstreamSocket: upstream.socket, loopback: route.loopback, cleanup: null }
+    this.pendingRoutes.delete(onPreError)
     this.activeTunnels.add(tunnelEntry)
     tunnelEntry.cleanup = linkTunnelSockets(clientSocket, upstream.socket, {
       halfClosedTimeoutMs: this.halfClosedTunnelTimeoutMs,
@@ -1024,6 +1049,11 @@ export class LocalProxyGateway {
       return
     }
     const targetHost = targetUrl.hostname
+    if (!isLoopbackHost(targetHost)) {
+      const cancel = () => { abortUpstream(); res.destroy() }
+      this.pendingRoutes.add(cancel)
+      res.once('close', () => this.pendingRoutes.delete(cancel))
+    }
     const targetPort = Number(targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80))
     const targetDesc = `${targetHost}:${targetPort}`
     let route
@@ -1081,7 +1111,7 @@ export class LocalProxyGateway {
       if (hasAuth) {
         headers['proxy-authorization'] = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
       }
-      const transport = route.mode === 'https' ? https : http
+      const transport = require(route.mode === 'https' ? 'node:https' : 'node:http')
       const reqOpts = { host, port, method: req.method, path: targetUrl.toString(), headers }
       if (route.mode === 'https') {
         reqOpts.servername = net.isIP(host) ? '' : host
@@ -1109,7 +1139,7 @@ export class LocalProxyGateway {
           return
         }
         const isHttpsTarget = targetUrl.protocol === 'https:'
-        const transport = isHttpsTarget ? https : http
+        const transport = require(isHttpsTarget ? 'node:https' : 'node:http')
         const upReq = transport.request({
           host: targetHost,
           port: targetPort,
@@ -1118,7 +1148,7 @@ export class LocalProxyGateway {
           headers,
           createConnection: () => {
             if (isHttpsTarget) {
-              const tlsSock = tls.connect({
+              const tlsSock = require('node:tls').connect({
                 socket: sock,
                 servername: net.isIP(targetHost) ? undefined : targetHost,
               })
@@ -1143,7 +1173,7 @@ export class LocalProxyGateway {
     }
 
     // Direct plain HTTP / HTTPS
-    const transport = targetUrl.protocol === 'https:' ? https : http
+    const transport = require(targetUrl.protocol === 'https:' ? 'node:https' : 'node:http')
     const upReq = transport.request({
       hostname: targetHost,
       port: targetPort,

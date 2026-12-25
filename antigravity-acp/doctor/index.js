@@ -343,6 +343,9 @@ export class Doctor {
     this.inFlight = null
     this.inFlightRepair = null
     this.inFlightCheck = null
+    this.statusRead = null
+    this.routeWrites = Promise.resolve()
+    this.disposed = false
     this.lastReport = null
     this.history = []
     /** nodeName -> epochMs until quarantine expires */
@@ -356,6 +359,38 @@ export class Doctor {
 
   getConfig() {
     return this.deps.getConfig ? this.deps.getConfig() : doctorConfig()
+  }
+
+  dispose() {
+    this.disposed = true
+    this.inFlightCheck?.abortCtrl.abort()
+    this.inFlightRepair?.abortCtrl.abort()
+    this.statusRead = null
+    this.quarantined.clear()
+  }
+
+  // A slow switch must never overwrite a newer one. Fetch the controller and
+  // old node inside the queue, including when a mode change precedes a switch.
+  #writeRoute(operation) {
+    const run = this.routeWrites.then(async () => {
+      if (this.disposed) return { ok: false, error: '插件已卸载' }
+      this.statusRead = null
+      try { return await operation() } finally { this.statusRead = null }
+    })
+    this.routeWrites = run.then(() => {}, () => {})
+    return run
+  }
+
+  #changedRoute() {
+    // Checks run concurrently with the route writer. A result from the old
+    // node must not repopulate the new route's diagnostics or history.
+    this.inFlightCheck?.abortCtrl.abort()
+    this.statusRead = null
+    this.lastReport = null
+    this.lastUnrecoverable = null
+    this.lastStallOnNode = null
+    this.proxyManager?.invalidateCache?.()
+    invalidateQuotaCache()
   }
 
   saveConfig(patch) {
@@ -387,6 +422,7 @@ export class Doctor {
       }
     }
     this.proxyManager?.invalidateCache?.()
+    this.statusRead = null
     return saved
   }
 
@@ -405,13 +441,17 @@ export class Doctor {
   }
 
   /** Save plugin standalone proxy settings and hot-switch active tunnels without restarting agy. */
-  async saveProxySettings(patch = {}) {
+  saveProxySettings(patch = {}) {
+    return this.#writeRoute(() => this.#saveProxySettings(patch))
+  }
+
+  async #saveProxySettings(patch) {
     const saved = this.saveProxyConfig(patch)
     let applied = null
     if (this.proxyManager) {
       applied = await this.proxyManager.applyConfig(saved)
     }
-    invalidateQuotaCache()
+    this.#changedRoute()
     const status = await this.getStatus()
     return {
       ok: true,
@@ -449,13 +489,17 @@ export class Doctor {
   }
 
   /** Sync nodes from the user's Clash YAML into the isolated sidecar without restarting agy. */
-  async syncIsolatedProxy({ force = true } = {}) {
+  syncIsolatedProxy({ force = true } = {}) {
+    return this.#writeRoute(() => this.#syncIsolatedProxy(force))
+  }
+
+  async #syncIsolatedProxy(force) {
     if (!this.proxyManager) return { ok: false, error: '独立代理管理器未启用' }
     const res = await this.proxyManager.syncIsolatedNodes({ force })
     if (res.ok && res.activeNode) {
       this.saveProxyConfig({ isolated: { node: res.activeNode } })
     }
-    invalidateQuotaCache()
+    this.#changedRoute()
     const status = await this.getStatus()
     return { ...res, clash: status.clash, proxySettings: status.proxySettings ?? null }
   }
@@ -497,6 +541,7 @@ export class Doctor {
 
   #quarantineNode(nodeName, now = Date.now()) {
     if (!nodeName) return
+    for (const [name, until] of this.quarantined) if (until <= now) this.quarantined.delete(name)
     this.quarantined.set(nodeName, now + QUARANTINE_TTL_MS)
   }
 
@@ -516,11 +561,23 @@ export class Doctor {
   }
 
   /** Fast status snapshot for the Settings panel (no slow external probes). */
-  async getStatus() {
+  getStatus() {
+    if (this.disposed) return Promise.resolve({ ok: false, error: '插件已卸载' })
+    if (this.statusRead) return this.statusRead
+    const read = this.#getStatus().finally(() => {
+      if (this.statusRead === read) this.statusRead = null
+    })
+    this.statusRead = read
+    return read
+  }
+
+  async #getStatus() {
     const cfg = this.getConfig()
     const findProxy = this.deps.discoverActiveProxy ?? discoverActiveProxy
-    const clash = await this.#readActiveClash(cfg)
-    const proxySettings = this.proxyManager ? await this.proxyManager.getStatusSnapshot() : null
+    const [clash, proxySettings] = await Promise.all([
+      this.#readActiveClash(cfg),
+      this.proxyManager?.getStatusSnapshot() ?? null,
+    ])
     const runtimeSnapshots = this.runtimes.map((rt) => rt.statusSnapshot?.() ?? {})
     const primary = runtimeSnapshots[0] ?? null
     const allRoutes = routes()
@@ -649,7 +706,11 @@ export class Doctor {
   }
 
   /** Manually select a Clash node and drop stale Google connections. */
-  async selectClashNodeManually({ group = '', node } = {}) {
+  selectClashNodeManually({ group = '', node } = {}) {
+    return this.#writeRoute(() => this.#selectClashNodeManually(group, node))
+  }
+
+  async #selectClashNodeManually(group, node) {
     if (!node) return { ok: false, error: '未指定节点名称' }
     const cfg = this.getConfig()
     const runSelect = this.deps.selectClashNode ?? selectClashNode
@@ -659,21 +720,27 @@ export class Doctor {
       return { ok: false, error: clash.error || '未检测到 Clash 控制器' }
     }
     const oldNode = clash.activeNode || ''
+    if (this.disposed) return { ok: false, error: '插件已卸载' }
     const sel = await runSelect(clash.controller, clash.group, node)
     if (!sel.ok) return { ok: false, error: sel.error || '切换节点失败' }
-    const closed = await runClose(clash.controller, { oldNode })
-    if (clash.isolated) {
-      this.saveProxyConfig({ isolated: { node } })
-    }
+    const warnings = []
+    this.#changedRoute()
     this.proxyManager?.gateway?.resetActiveTunnels?.(`select-node:${node}`)
-    invalidateQuotaCache()
+    if (clash.isolated) {
+      try { this.saveProxyConfig({ isolated: { node } }) }
+      catch { warnings.push('未能保存首选节点，重启后可能需要重新选择') }
+    }
+    let closed
+    try { closed = await runClose(clash.controller, { oldNode }) } catch { closed = null }
+    if (!closed || closed.ok === false) warnings.push('部分旧连接可能仍在使用原节点')
     return {
       ok: true,
+      ...(warnings.length ? { warning: warnings.join('；') } : {}),
       isolated: Boolean(clash.isolated),
       group: clash.group,
       from: oldNode,
       to: node,
-      closedConnections: closed.closedCount ?? 0,
+      closedConnections: closed?.closedCount ?? 0,
     }
   }
 
@@ -729,6 +796,7 @@ export class Doctor {
 
   /** Run the layered L1 -> L2 -> L3 -> L4 diagnostic (and optional repair) pipeline with global single-flight lock. */
   diagnose({ repair = false, triggerError = null, triggerCategory = '', runtime = null, signal = null } = {}) {
+    if (this.disposed) return Promise.resolve({ ok: false, aborted: true, summary: '插件已卸载' })
     if (signal?.aborted) {
       return raceWithAbortSignal(Promise.resolve(null), signal)
     }
@@ -747,18 +815,17 @@ export class Doctor {
       if (signal) {
         signal.addEventListener('abort', detach, { once: true })
       }
-      const raced = raceWithAbortSignal(entry.promise, signal)
-      entry.promise.finally(() => {
-        if (signal) signal.removeEventListener('abort', detach)
-      })
-      return raced
+      if (!signal) return entry.promise
+      return raceWithAbortSignal(entry.promise, signal)
+        .finally(() => signal.removeEventListener('abort', detach))
     }
-    if (this[slotKey]) {
+    if (this[slotKey] && !this[slotKey].abortCtrl.signal.aborted) {
       return attachWaiter(this[slotKey])
     }
     const abortCtrl = new AbortController()
     const entry = { promise: null, abortCtrl, activeWaiters: 0 }
-    const run = this.#diagnoseInternal({ repair, triggerError, triggerCategory, runtime, signal: abortCtrl.signal })
+    const diagnose = () => this.#diagnoseInternal({ repair, triggerError, triggerCategory, runtime, signal: abortCtrl.signal })
+    const run = (repair ? this.#writeRoute(diagnose) : diagnose())
       .finally(() => {
         if (this[slotKey] === entry) this[slotKey] = null
         if (repair && this.inFlight === run) this.inFlight = null
@@ -935,7 +1002,7 @@ export class Doctor {
     for (const w of proxy.warnings ?? []) report.warnings.push(w)
     report.proxy = { url: proxy.maskedUrl ?? maskProxyUrl(proxyUrl), host: proxyHost, port: proxyPort, source: proxy.source, tunDirect: proxy.tunDirect }
 
-    const mcpOk = !rt || (typeof snap.mcpPort === 'number' && snap.mcpPort > 0)
+    const mcpOk = !rt || snap.mcpDeferred || (typeof snap.mcpPort === 'number' && snap.mcpPort > 0)
     if (isLocalMode) {
       if (portStatus.ok) {
         const proxyDesc = proxy.directMode
@@ -952,7 +1019,7 @@ export class Doctor {
         report.layers.l1_infra = {
           status: mcpOk ? 'ok' : 'warn',
           label: '本地代理与 MCP 桥',
-          detail: mcpOk
+          detail: snap.mcpDeferred ? `${proxyDesc} 正常；首次对话时启动本机 MCP 桥` : mcpOk
             ? `${proxyDesc} 正常；MCP 端口 ${snap.mcpPort || '-'}`
             : `${proxyDesc} 正常；本机 MCP 桥端口未就绪（mcpPort=${snap.mcpPort || 0}）`,
         }
@@ -977,7 +1044,7 @@ export class Doctor {
         report.layers.l2_network = { status: 'skipped', label: 'Google AI 接口连通性', detail: '本地代理未就绪，已跳过' }
         report.layers.l3_auth = { status: 'skipped', label: 'agy 登录状态', detail: '本地代理未就绪，已跳过' }
         report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || '版本未知'})` : '未启动或已退出' }
-        this.#finalize(report)
+        this.#finalize(report, signal)
         return report
       }
     } else {
@@ -1028,6 +1095,7 @@ export class Doctor {
         deps: forwardedDeps,
       })
       if (switched.switched) {
+        this.#changedRoute()
         this.#recordSwitch()
         switchedNode = switched
         report.repaired = true
@@ -1096,7 +1164,7 @@ export class Doctor {
             ? `【自动诊断】${reasonDetail}。请更换支持地区的代理出口（如美国/日本/新加坡节点）。`
             : `【自动诊断】${reasonDetail}。请手动切换至支持地区的节点（如美国/日本/新加坡），或在设置中调整节点优先级。`
           this.lastUnrecoverable = { at: Date.now(), category: triggerCategory, report }
-          this.#finalize(report)
+          this.#finalize(report, signal)
           return report
         }
       }
@@ -1194,7 +1262,7 @@ export class Doctor {
             report.summary = l2Detail
             report.userHint = l2Hint
             this.lastUnrecoverable = { at: Date.now(), category: triggerCategory, report }
-            this.#finalize(report)
+            this.#finalize(report, signal)
             return report
           }
         }
@@ -1274,7 +1342,7 @@ export class Doctor {
         report.userHint = `【自动诊断】当前代理与 Google 接口正常，但检测到 agy 命令行登录状态已失效。请在${shellName}运行 \`${loginCmd}\` 完成重新登录后再重试对话。`
         report.layers.l4_process = { status: snap.linkAlive ? 'ok' : 'warn', label: 'ACP 通道进程', detail: snap.linkAlive ? `运行中 (${snap.agentVersion || '版本未知'})` : '未启动或已退出' }
         this.lastUnrecoverable = { at: Date.now(), category: triggerCategory, report }
-        this.#finalize(report)
+        this.#finalize(report, signal)
         return report
       } else if (auth.status === 'network_error') {
         authOk = false
@@ -1361,7 +1429,7 @@ export class Doctor {
         report.rootCause = 'acp_restart_failed'
         report.summary = report.layers.l4_process.detail
         report.userHint = `【自动诊断】网络与登录正常，但重启 ACP 进程失败：${msg.slice(0, 140)}`
-        this.#finalize(report)
+        this.#finalize(report, signal)
         return report
       }
     } else {
@@ -1395,7 +1463,7 @@ export class Doctor {
       report.userHint = `【自动诊断】${report.summary}`
     }
 
-    this.#finalize(report)
+    this.#finalize(report, signal)
     return report
   }
 
@@ -1420,7 +1488,10 @@ export class Doctor {
       if (res?.ok) anyOk = true
       if (res?.changed) anyChanged = true
     }
-    if (anyChanged) invalidateQuotaCache()
+    if (anyChanged) {
+      this.statusRead = null
+      invalidateQuotaCache()
+    }
     const snapshots = this.runtimes.map((rt) => rt.statusSnapshot?.() ?? {})
     const models = snapshots.flatMap((snap) => (Array.isArray(snap.models) ? snap.models : []).map((m) => ({
       provider: snap.provider,
@@ -1442,7 +1513,9 @@ export class Doctor {
     }
   }
 
-  #finalize(report) {
+  #finalize(report, signal) {
+    if (this.disposed || signal?.aborted) return
+    this.statusRead = null
     this.lastReport = report
     this.#pushHistory(report)
   }
@@ -1468,6 +1541,10 @@ export function applyDoctor(ctx, doctor) {
     if (typeof connection?.fetch?.register !== 'function') return
 
     const routesDef = [
+      {
+        path: '/api/agy-doctor/providers',
+        handler: () => ({ ok: true, providers: routes().map(route => route.provider) }),
+      },
       {
         path: '/api/agy-doctor/status',
         handler: async () => doctor.getStatus(),

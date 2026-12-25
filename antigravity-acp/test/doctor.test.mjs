@@ -291,11 +291,17 @@ function record(name, ok, detail = '') {
     body: JSON.stringify({ clash: { nodePriority: ['NodeX', 'NodeY'] } }),
   }))
   const cfgJson = await cfgResp.json()
+  const providers = await (await httpRoutes.get('/api/agy-doctor/providers').fetch(
+    new Request('http://local/api/agy-doctor/providers', { method: 'POST' }),
+  )).json()
+  record('provider discovery exposes only route IDs for custom badges',
+    providers.ok && Object.keys(providers).sort().join(',') === 'ok,providers'
+      && providers.providers.length > 0 && providers.providers.every(id => typeof id === 'string' && id))
   const toolRes = await registeredTool.execute({ action: 'status' })
   const toolJson = JSON.parse(toolRes.text)
   record(
     'HTTP API and antigravity_doctor tool share the same Doctor state & persisted config',
-    httpRoutes.size === 10 && httpRoutes.has('/api/agy-doctor/models/refresh') && httpRoutes.has('/api/agy-doctor/proxy') && httpRoutes.has('/api/agy-doctor/proxy/test') && httpRoutes.has('/api/agy-doctor/proxy/sync') && cfgJson.ok === true && JSON.stringify(toolJson.config.clash.nodePriority) === JSON.stringify(['NodeX', 'NodeY']),
+    httpRoutes.size === 11 && httpRoutes.has('/api/agy-doctor/models/refresh') && httpRoutes.has('/api/agy-doctor/proxy') && httpRoutes.has('/api/agy-doctor/proxy/test') && httpRoutes.has('/api/agy-doctor/proxy/sync') && cfgJson.ok === true && JSON.stringify(toolJson.config.clash.nodePriority) === JSON.stringify(['NodeX', 'NodeY']),
     `routes=${httpRoutes.size} priority=${JSON.stringify(toolJson.config.clash.nodePriority)}`,
   )
 }

@@ -74,6 +74,7 @@ export class ProxyManager {
     this.sidecarCooldownUntil = 0
     this.sidecarLastFailError = ''
     this.applyChain = Promise.resolve()
+    this.closing = null
     this.lastAppliedIsolated = null
     this.lastFallbackWarning = ''
     this.lastResolved = null
@@ -100,6 +101,7 @@ export class ProxyManager {
   }
 
   async ensureGateway() {
+    if (this.closing) throw new Error('本地代理已关闭')
     return this.gateway.start()
   }
 
@@ -174,6 +176,7 @@ export class ProxyManager {
   }
 
   async #ensureSidecarWithCooldown(opts, { bypassCooldown = false } = {}) {
+    if (this.closing) throw new Error('本地代理已关闭')
     if (!bypassCooldown && !this.#isSidecarRunning() && this.sidecarCooldownUntil > Date.now()) {
       return { ok: false, cooldown: true, error: this.sidecarLastFailError || '插件独享代理内核启动失败（冷却中）' }
     }
@@ -181,7 +184,10 @@ export class ProxyManager {
       return this.sidecarStartInFlight
     }
     const run = Promise.resolve()
-      .then(() => this.sidecar.ensureStarted(opts))
+      .then(() => {
+        if (this.closing) throw new Error('本地代理已关闭')
+        return this.sidecar.ensureStarted(opts)
+      })
       .then((started) => {
         if (started?.ok && started.port > 0) {
           this.clearSidecarCooldown()
@@ -202,6 +208,7 @@ export class ProxyManager {
 
   /** Resolve the currently active upstream target dynamically (used by gateway per-request & Doctor). */
   async resolveUpstream({ bypassCache = false, bypassSidecarCooldown = false, proxyConfigOverride = null } = {}) {
+    if (this.closing) throw new Error('本地代理已关闭')
     const pCfg = proxyConfigOverride ?? this.getProxyConfig()
     const docCfg = this.getDoctorConfig()
     const mode = pCfg?.mode || 'auto'
@@ -427,6 +434,7 @@ export class ProxyManager {
       }
     }
 
+    if (this.closing) throw new Error('本地代理已关闭')
     this.lastResolved = result
     this.lastFallbackWarning = result.fallbackUsed ? (result.warning || '') : ''
     return result
@@ -434,15 +442,13 @@ export class ProxyManager {
 
   /** Apply updated proxy config serially with zero-restart tunnel switch. */
   applyConfig(nextProxyCfg = null) {
-    const run = this.applyChain.then(
-      () => this.#applyConfigInternal(nextProxyCfg),
-      () => this.#applyConfigInternal(nextProxyCfg),
-    )
+    const run = this.applyChain.then(() => this.#applyConfigInternal(nextProxyCfg))
     this.applyChain = run.catch(() => {})
     return run
   }
 
   async #applyConfigInternal(nextProxyCfg = null) {
+    if (this.closing) throw new Error('本地代理已关闭')
     const cfg = nextProxyCfg ?? this.getProxyConfig()
     this.invalidateCache()
     this.clearSidecarCooldown()
@@ -498,6 +504,7 @@ export class ProxyManager {
 
   /** Return active Clash state from the right controller (isolated sidecar vs main Clash). */
   async getActiveClashState({ group = '' } = {}) {
+    if (this.closing) throw new Error('本地代理已关闭')
     const pCfg = this.getProxyConfig()
     if (pCfg?.mode === 'clash_isolated') {
       const iso = pCfg.isolated || {}
@@ -523,6 +530,7 @@ export class ProxyManager {
   }
 
   async syncIsolatedNodes({ force = true } = {}) {
+    if (this.closing) throw new Error('本地代理已关闭')
     this.clearSidecarCooldown()
     const pCfg = this.getProxyConfig()
     const iso = pCfg?.isolated || {}
@@ -608,10 +616,17 @@ export class ProxyManager {
     }
   }
 
-  async close() {
-    await Promise.allSettled([
-      this.sidecar.stop(),
-      this.gateway.close(),
-    ])
+  close() {
+    if (this.closing) return this.closing
+    this.invalidateCache()
+    this.closing = Promise.allSettled([
+      this.sidecar.stop(), this.gateway.close(), this.gateway.startingPromise,
+      this.applyChain, this.sidecarStartInFlight, this.sidecar.syncPromise,
+    ]).then(async () => {
+      if (this.#isSidecarRunning()) await this.sidecar.stop()
+      this.lastResolved = null
+      this.lastAppliedIsolated = null
+    })
+    return this.closing
   }
 }

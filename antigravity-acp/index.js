@@ -9,8 +9,7 @@
  * brings the tool result back.
  *
  * Concurrency model (v2):
- *   - one `agy acp` process PER conversation, so two DSH sessions never queue
- *     behind a single serialized turn;
+ *   - one ACP front per route, with a separate worker per conversation;
  *   - one shared MCP bridge server + one shared reverse tunnel, addressed by a
  *     tenant that is stable for the conversation's whole life (a rotating
  *     tenant used to 401 in-flight tool calls);
@@ -19,7 +18,6 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_STALL_TIMEOUT_SEC, deployment, doctorConfig, proxyConfig, requireSsh, routes, toolsConfig } from './deployment.js'
@@ -29,7 +27,7 @@ import { applyDoctor, Doctor } from './doctor/index.js'
 import { formatChatFailure, formatEmptyTurnMessage } from './errors.js'
 import { discoverModelsViaAcp, discoverModelsViaCli, formatEffortLabel, ModelCatalog, parseAcpConfigOptions, probeModelsOnSession } from './models-catalog.js'
 import { ProxyManager } from './proxy/manager.js'
-import { applyQuota } from './quota.js'
+import { applyQuota, invalidateQuotaCache } from './quota.js'
 import {
   buildBridgeAgentMarkdown,
   buildCompactToolInventory,
@@ -190,9 +188,9 @@ const SWEEP_MS = Number(process.env.DSH_AGY_SWEEP_MS ?? 60_000)
  * only `session/close` does. Size the cap to the remote host. The idle TTL is
  * what gives that memory back.
  */
-const MAX_SOFT_SESSIONS = Number(process.env.DSH_AGY_MAX_SESSIONS ?? 3)
+const MAX_SOFT_SESSIONS = parsePositiveInt(process.env.DSH_AGY_MAX_SESSIONS) ?? 3
 /** Past this, a new conversation is refused instead of piling onto the host. */
-const MAX_HARD_SESSIONS = Number(process.env.DSH_AGY_MAX_SESSIONS_HARD ?? 4)
+const MAX_HARD_SESSIONS = parsePositiveInt(process.env.DSH_AGY_MAX_SESSIONS_HARD) ?? 4
 /**
  * ACP gives sessions a stable id and a `session/resume` method that reconnects to
  * an existing session WITHOUT replaying history. Persisting that id means a new
@@ -399,6 +397,8 @@ class SessionStore {
   }
 
   save() {
+    clearTimeout(this.saveTimer)
+    this.saveTimer = undefined
     let tmp
     let renamed = false
     try {
@@ -572,9 +572,11 @@ class Link {
   }
 
   start() {
+    if (this.closed || this.runtime?.stopping) return Promise.reject(new Error('ACP link was stopped'))
     if (this.ready) return this.ready
     // A rejected `ready` used to stick forever, bricking every later turn.
-    this.ready = this.#start().catch((error) => {
+    const ready = this.#start().catch((error) => {
+      if (this.ready !== ready) throw error
       this.ready = undefined
       // initialize failed after the process was spawned: drop it, or the next
       // attempt adds a second `agy` and leaves this one running on the host.
@@ -583,12 +585,14 @@ class Link {
       }
       throw error
     })
-    return this.ready
+    this.ready = ready
+    return ready
   }
 
   async #start() {
-    this.closed = false
     this.buffer = ''
+    this.stderr = ''
+    this.#clearBufferedUpdates()
     // A replaced front must answer its in-flight calls: dropping the promises left
     // a turn waiting forever on a process that no longer exists.
     if (this.pending.size > 0) {
@@ -640,6 +644,7 @@ class Link {
           }
         } catch { /* fallback to process env */ }
       }
+      if (this.closed || epoch !== this.epoch || this.runtime?.stopping) throw new Error('ACP link was stopped')
       const spec = buildLocalAgySpawnSpec({
         route,
         acpCommand: ACP_COMMAND,
@@ -676,10 +681,11 @@ class Link {
       this.#failAllPending(new Error(`ACP stdin write failed: ${msg}`))
     })
     this.child.on('error', (error) => this.#onSpawnError(error, epoch))
-    this.child.stdout.on('data', (chunk) => this.#onData(typeof chunk === 'string' ? chunk : chunk.toString('utf8')))
+    this.child.stdout.on('data', (chunk) => {
+      if (epoch === this.epoch && !this.closed) this.#onData(chunk)
+    })
     this.child.stderr.on('data', (chunk) => {
-      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-      this.stderr = (this.stderr + text).slice(-2000)
+      if (epoch === this.epoch && !this.closed) this.stderr = (this.stderr + chunk).slice(-2000)
     })
     this.child.on('exit', (code) => this.#onExit(code, epoch))
     const init = await this.request('initialize', {
@@ -715,7 +721,8 @@ class Link {
     this.#clearBufferedUpdates()
     this.child = undefined
     this.ready = undefined
-    for (const conversation of this.listeners.values()) conversation.fail(error)
+    for (const conversation of this.listeners.values()) conversation.fail?.(error)
+    this.listeners.clear()
     log(this.ctx, `ACP spawn error: ${msg}`)
   }
 
@@ -727,8 +734,9 @@ class Link {
     this.child = undefined
     this.ready = undefined
     // One front process serves them all: every session on it dies with it.
-    for (const conversation of this.listeners.values()) conversation.fail(error)
+    for (const conversation of this.listeners.values()) conversation.fail?.(error)
     log(this.ctx, `ACP exited (${code ?? 'signal'}) with ${this.listeners.size} session(s) attached`)
+    this.listeners.clear()
   }
 
   /** Attach a conversation so its session's notifications route to it. */
@@ -884,6 +892,8 @@ class Link {
 
   stop(reason = 'ACP link was stopped') {
     this.closed = true
+    this.epoch++
+    this.buffer = this.stderr = ''
     this.#failAllPending(new Error(reason))
     this.#clearBufferedUpdates()
     this.listeners.clear()
@@ -1735,40 +1745,30 @@ function continuationResults(messages, conversation) {
 
 /** Keep the newest bytes of `text`, never splitting a UTF-8 sequence. */
 function tailByBytes(text, maxBytes) {
-  if (Buffer.byteLength(text) <= maxBytes) return text
-  let start = text.length
-  let bytes = 0
-  while (start > 0) {
-    const code = text.charCodeAt(start - 1)
-    // A low surrogate continues a 4-byte pair; count it together with its lead.
-    const step = code >= 0xdc00 && code <= 0xdfff ? 2 : 1
-    const slice = text.slice(start - step, start)
-    const size = Buffer.byteLength(slice)
-    if (bytes + size > maxBytes) break
-    bytes += size
-    start -= step
-  }
-  return text.slice(start)
+  if (!(maxBytes > 0)) return ''
+  if (text.length <= maxBytes && Buffer.byteLength(text) <= maxBytes) return text
+  // A byte budget never needs more UTF-16 units. Include one spare unit to
+  // keep a surrogate straddling the slice outside the selected UTF-8 range.
+  const bytes = Buffer.from(text.slice(-Math.floor(maxBytes) - 1))
+  let start = bytes.length - Math.floor(maxBytes)
+  while ((bytes[start] & 0xc0) === 0x80) start++
+  return bytes.toString('utf8', start)
 }
 
 /** Keep the oldest bytes of `text`, never splitting a UTF-8 sequence or surrogate pair. */
 function headByBytes(text, maxBytes) {
-  if (Buffer.byteLength(text) <= maxBytes) return text
-  let end = 0
-  let bytes = 0
-  for (const char of text) {
-    const size = Buffer.byteLength(char)
-    if (bytes + size > maxBytes) break
-    bytes += size
-    end += char.length
-  }
-  return text.slice(0, end)
+  if (!(maxBytes > 0)) return ''
+  if (text.length <= maxBytes && Buffer.byteLength(text) <= maxBytes) return text
+  let end = Math.floor(maxBytes)
+  const bytes = Buffer.from(text.slice(0, end + 1))
+  while ((bytes[end] & 0xc0) === 0x80) end--
+  return bytes.toString('utf8', 0, end)
 }
 
 /** Keep both head (initial goals/checkpoints) and tail (latest turns) when compacting oversized input. */
 function headTailByBytes(text, maxBytes, headRatio = 0.25) {
   const value = String(text ?? '')
-  if (Buffer.byteLength(value) <= maxBytes) return value
+  if (value.length <= maxBytes && Buffer.byteLength(value) <= maxBytes) return value
   const marker = '\n\n[... middle conversation omitted to fit compaction budget; beginning and most recent turns preserved ...]\n\n'
   const markerBytes = Buffer.byteLength(marker)
   if (maxBytes <= markerBytes + 200) return tailByBytes(value, maxBytes)
@@ -1785,7 +1785,7 @@ function headTailByBytes(text, maxBytes, headRatio = 0.25) {
  */
 export function fitInbandSystemPrompt(text, maxBytes = INBAND_SYSTEM_BUDGET_BYTES) {
   const value = String(text ?? '')
-  if (Buffer.byteLength(value) <= maxBytes) return value
+  if (value.length <= maxBytes && Buffer.byteLength(value) <= maxBytes) return value
   const marker = '\n\n[DSH system instructions trimmed for upstream size limits: middle section omitted; beginning and ending preserved.]\n\n'
   if (maxBytes <= Buffer.byteLength(marker) + 100) return headByBytes(value, maxBytes)
   const room = maxBytes - Buffer.byteLength(marker)
@@ -1918,8 +1918,7 @@ async function renderTranscript(messages, attachments, { dedupe = DEDUPE_CONTEXT
     }
     else if (body) lines.push(`[${message.role}]\n${body}`)
   }
-  const nonTimestamp = source.filter((m) => !(m.role === 'user' && isTurnTimestampReminder(m)))
-  const tailMessage = nonTimestamp[nonTimestamp.length - 1]
+  const tailMessage = source.findLast((m) => !(m.role === 'user' && isTurnTimestampReminder(m)))
   const lastUser = latestUserRequest(messages)
   const newest = lastUser ? textOf(lastUser).trim().slice(0, 120) : ''
   const joined = lines.join('\n\n')
@@ -2276,12 +2275,12 @@ class Runtime {
     this.sweeper = undefined
     this.ready = undefined
     this.stopping = false
-    sharedStore ??= new SessionStore(SESSION_STORE)
-    this.store = sharedStore
     /** Shared `agy acp` front process. */
     this.link = undefined
     /** Isolated `--gemini-dir` and bridge agent on the remote host. */
     this.isLocal = isLocalRoute(route)
+    this.deferBridge = this.isLocal && !route.mcpPort
+    this.bridgeStarting = null
     this.home = route.home
     this.agent = route.agent || AGENT_NAME
     this.prepared = undefined
@@ -2298,6 +2297,10 @@ class Runtime {
     this.modelsRefreshInFlight = undefined
     this.usageProbeInFlight = undefined
     this.frontRestartInFlight = undefined
+  }
+
+  get store() {
+    return sharedStore ??= new SessionStore(SESSION_STORE)
   }
 
   #onModelsChanged(diff) {
@@ -2333,6 +2336,7 @@ class Runtime {
         if (this.ready) {
           try { await this.ready } catch { /* link/local CLI may still work */ }
         }
+        if (this.stopping) throw new Error('ACP runtime was stopped')
         if (!this.link) this.link = new Link(this.ctx, this)
         await this.#prepareRemoteHome()
         await this.link.start()
@@ -2397,10 +2401,13 @@ class Runtime {
    * console windows on Windows). When `refreshModels: true`, reuses the same probe session
    * to refresh model efforts so manual refresh only opens one ephemeral session.
    */
-  async queryLocalUsage({ refreshModels = false, timeoutMs = 20_000 } = {}) {
-    if (this.usageProbeInFlight) return this.usageProbeInFlight
+  async queryLocalUsage({ refreshModels = false, timeoutMs = 20_000, epoch = 0 } = {}) {
+    if (this.stopping) return { ok: false, error: 'ACP runtime was stopped' }
+    if (this.usageProbeInFlight && this.usageEpoch === epoch) return this.usageProbeInFlight
+    this.usageEpoch = epoch
     const run = (async () => {
       let sessionId
+      let link
       let modelsRefreshed = false
       let releaseModelLock
       let modelPromise
@@ -2412,10 +2419,12 @@ class Runtime {
         if (this.ready) {
           try { await this.ready } catch { /* link may still start cleanly below */ }
         }
+        if (this.stopping) throw new Error('ACP runtime was stopped')
         if (!this.link) this.link = new Link(this.ctx, this)
+        link = this.link
         await this.#prepareRemoteHome()
-        await this.link.start()
-        const created = await this.link.request(
+        await link.start()
+        const created = await link.request(
           'session/new',
           { cwd: this.#probeWorkspace(), mcpServers: [] },
           timeoutMs,
@@ -2436,24 +2445,24 @@ class Runtime {
             }
           },
         }
-        this.link.register(sessionId, listener)
+        link.register(sessionId, listener)
         try {
-          await this.link.request(
+          await link.request(
             'session/prompt',
             { sessionId, prompt: [{ type: 'text', text: '/usage' }] },
             timeoutMs,
           )
         } finally {
-          this.link?.unregister(sessionId)
+          link.unregister(sessionId)
         }
 
-        if (!this.catalog.staticModels) {
+        if (!this.catalog.staticModels && epoch === this.usageEpoch && link === this.link && !this.stopping) {
           if (refreshModels && modelPromise) {
-            const probed = await probeModelsOnSession(this.link, sessionId, created, {
+            const probed = await probeModelsOnSession(link, sessionId, created, {
               probeEfforts: true,
               timeoutMs,
             })
-            if (probed && probed.models.length > 0) {
+            if (probed && probed.models.length > 0 && epoch === this.usageEpoch && !this.stopping && link === this.link) {
               const diff = this.catalog.applySnapshot(probed.models, {
                 source: probed.source,
                 fetchedAt: probed.fetchedAt,
@@ -2488,8 +2497,8 @@ class Runtime {
         }
       } finally {
         if (sessionId) {
-          this.link?.unregister(sessionId)
-          await this.link?.request('session/close', { sessionId }, 5_000).catch(() => {})
+          link.unregister(sessionId)
+          await link.request('session/close', { sessionId }, 5_000).catch(() => {})
         }
         if (releaseModelLock) {
           releaseModelLock({
@@ -2564,6 +2573,7 @@ class Runtime {
       proxyUrl: this.link?.proxyDisplayUrl ?? this.link?.proxyUrl ?? '',
       proxySource: this.link?.proxySource ?? '',
       mcpPort: this.port ?? this.route.mcpPort,
+      mcpDeferred: this.deferBridge && !this.server && !this.stopping,
       remotePort: this.remotePort,
       linkAlive: this.link?.alive ?? false,
       agentVersion: this.link?.agentVersion ?? null,
@@ -2591,7 +2601,7 @@ class Runtime {
     // makes it sit on a dead MCP port and then answer with no tools at all.
     if (WARMUP) {
       this.ready
-        .then(() => this.link?.start())
+        .then(() => !this.stopping && this.link?.start())
         .then(() => {
           if (!this.stopping && !this.catalog.staticModels && (!isMockAcpCommand() || MOCK_CATALOG_PROBE)) {
             void this.refreshModels({ reason: 'startup' }).catch(() => {})
@@ -2599,9 +2609,7 @@ class Runtime {
         })
         .catch(() => {})
     }
-    void this.ready.then(() => this.#reportRemote()).catch(() => {})
-    this.sweeper = setInterval(() => this.#sweep(), SWEEP_MS)
-    this.sweeper.unref?.()
+    void this.ready.then(() => !this.stopping && this.#reportRemote()).catch(() => {})
     return this.ready
   }
 
@@ -2651,6 +2659,7 @@ class Runtime {
    * the next attempt opens fresh ones on the new front.
    */
   async #restartFront(reason) {
+    if (this.stopping) throw new Error('ACP runtime was stopped')
     if (this.frontRestartInFlight) return this.frontRestartInFlight
     const run = this.#doRestartFront(reason).finally(() => {
       if (this.frontRestartInFlight === run) this.frontRestartInFlight = undefined
@@ -2704,8 +2713,13 @@ class Runtime {
   }
 
   async #bootstrap() {
+    if (this.stopping) return
     this.link = new Link(this.ctx, this)
-    await this.#listen()
+    // Discovery and /usage do not use MCP. Fixed ports and reverse SSH
+    // tunnels retain their startup contract. Other routes bind on first use.
+    if (this.deferBridge) return
+    await this.#ensureBridge()
+    if (this.stopping) return
     await this.#ensureTunnel()
   }
 
@@ -2808,31 +2822,36 @@ class Runtime {
     return this.prepared
   }
 
+  #ensureBridge() {
+    if (this.stopping) return Promise.reject(abortError())
+    if (this.port && this.server?.listening) return Promise.resolve()
+    return this.bridgeStarting ??= this.#listen().finally(() => { this.bridgeStarting = null })
+  }
+
   async #listen() {
-    this.server = createServer((req, res) => { void this.#http(req, res) })
-    // A tools/call parks on SSE for as long as the harness takes; Node's default
-    // request/headers/keep-alive timeouts would sever it mid-tool.
-    this.server.requestTimeout = 0
-    this.server.headersTimeout = 0
-    this.server.keepAliveTimeout = 0
-    await new Promise((resolve, reject) => {
-      this.server.once('error', reject)
-      this.server.listen(this.route.mcpPort, '127.0.0.1', () => {
-        this.server.removeListener('error', reject)
-        resolve()
-      })
-    }).catch(async () => {
-      // Port taken: fall back to an ephemeral one rather than refusing to start.
-      this.server = createServer((req, res) => { void this.#http(req, res) })
-      this.server.requestTimeout = 0
-      this.server.headersTimeout = 0
-      this.server.keepAliveTimeout = 0
-      await new Promise((resolve, reject) => {
-        this.server.once('error', reject)
-        this.server.listen(0, '127.0.0.1', resolve)
-      })
+    const { createServer } = await import('node:http')
+    if (this.stopping) throw abortError()
+    const server = createServer((req, res) => { void this.#http(req, res) })
+    // Tool calls can park on SSE until the harness returns a result.
+    server.requestTimeout = server.headersTimeout = server.keepAliveTimeout = 0
+    const bind = port => new Promise((resolve, reject) => {
+      const failed = error => { server.off('listening', ready); reject(error) }
+      const ready = () => { server.off('error', failed); resolve() }
+      server.once('error', failed).once('listening', ready)
+      server.listen(port, '127.0.0.1')
     })
-    this.port = this.server.address()?.port
+    try { await bind(this.route.mcpPort) }
+    catch (error) {
+      // A fixed Windows port may be occupied or in an excluded range.
+      if (this.stopping || !this.route.mcpPort || !['EADDRINUSE', 'EACCES'].includes(error?.code)) throw error
+      await bind(0)
+    }
+    if (this.stopping) {
+      server.close()
+      throw abortError()
+    }
+    this.server = server
+    this.port = server.address().port
     if (NO_TUNNEL || this.isLocal) this.remotePort = this.port
     log(this.ctx, `MCP bridge on 127.0.0.1:${this.port}`)
   }
@@ -3112,10 +3131,12 @@ class Runtime {
       let timer
       const grace = new Promise((resolve) => { timer = setTimeout(resolve, SHUTDOWN_GRACE_MS) })
       timer.unref?.()
-      await Promise.race([Promise.allSettled(closing), grace])
+      try { await Promise.race([Promise.allSettled(closing), grace]) }
+      finally { clearTimeout(timer) }
     }
     this.conversations.clear()
     this.tenants.clear()
+    await this.bridgeStarting?.catch(() => {})
     try { this.server?.close() } catch { /* already closed */ }
     try { this.server?.closeAllConnections?.() } catch { /* already closed */ }
     try { this.tunnel?.kill('SIGTERM') } catch { /* already gone */ }
@@ -3124,11 +3145,16 @@ class Runtime {
     this.link = undefined
     // The save timer is unref'd, so a session bound moments before exit would
     // otherwise be lost and the next start would replay instead of resuming.
-    this.store.save()
+    if (sharedStore?.saveTimer) sharedStore.save()
   }
 
   /** Drop ACP sessions that have been idle long enough to be worth reclaiming. */
   #sweep() {
+    if (!this.conversations.size) {
+      clearInterval(this.sweeper)
+      this.sweeper = undefined
+      return
+    }
     const now = Date.now()
     for (const [key, conversation] of this.conversations) {
       if (conversation.busy) { conversation.lastUsed = now; continue }
@@ -3284,7 +3310,7 @@ class Runtime {
   }
 
   async lock(key, signal = undefined) {
-    if (signal?.aborted) throw abortError()
+    if (this.stopping || signal?.aborted) throw abortError()
     const previous = this.locks.get(key) ?? Promise.resolve()
     let release
     const current = new Promise((resolve) => { release = resolve })
@@ -3300,6 +3326,7 @@ class Runtime {
     this.locks.set(key, tail)
     try {
       await raceAbort(previous, signal)
+      if (this.stopping) throw abortError()
     } catch (err) {
       unlock()
       throw err
@@ -3342,6 +3369,10 @@ class Runtime {
     }
     conversation.opening = true
     this.conversations.set(key, conversation)
+    if (!this.sweeper) {
+      this.sweeper = setInterval(() => this.#sweep(), SWEEP_MS)
+      this.sweeper.unref?.()
+    }
     this.tenants.set(conversation.tenant, conversation)
     log(this.ctx, `opened ACP session ${key} (live: ${this.conversations.size})`)
     return conversation
@@ -3380,6 +3411,8 @@ class Runtime {
     conversation.tools = tools ?? []
     conversation.mcpToolsSyncedKey = ''
     conversation.mcpToolsNotifiedKey = ''
+    const attachMcp = !(conversation.ephemeral && (tools ?? []).length === 0)
+    if (attachMcp && this.deferBridge && !this.port) await this.#ensureBridge()
     await conversation.link.start()
 
     const workspace = this.workspace()
@@ -3401,7 +3434,6 @@ class Runtime {
       ...(META_SYSTEM_PROMPT && appendSystem ? { systemPrompt: { append: appendSystem } } : {}),
     }
     const currentSystemHash = hashText(system)
-    const attachMcp = !(conversation.ephemeral && (tools ?? []).length === 0)
     conversation.hasMcpServer = attachMcp
     const params = {
       cwd: workspace,
@@ -4512,11 +4544,13 @@ export function apply(ctx) {
     getRoute: () => routes()[0] ?? null,
     logger: (message) => log(ctx, message),
   })
-  ctx.effect(() => () => {
-    void proxyManager.close()
-  })
   applyQuota(ctx, runtimes)
   const doctor = new Doctor(ctx, runtimes, { proxyManager, ...(ctx?.__doctorDeps ?? {}) })
+  ctx.effect(() => () => {
+    doctor.dispose()
+    invalidateQuotaCache()
+    return proxyManager.close()
+  })
   applyDoctor(ctx, doctor)
   for (const route of routes()) {
     const runtime = new Runtime(ctx, route)
@@ -4528,8 +4562,7 @@ export function apply(ctx) {
       const handle = ctx.llm.registerAdapter([route.provider], createAdapter(runtime))
       log(ctx, `registered provider ${route.provider} (${route.providerName})`)
       return async () => {
-        handle()
-        await runtime.stop()
+        try { handle() } finally { await runtime.stop() }
       }
     })
   }

@@ -8,3 +8,4 @@ antigravity-acp.local.json
 *.local.json
 !.local.example.json
 !antigravity-acp.local.example.json
+/dist/perf-*/
