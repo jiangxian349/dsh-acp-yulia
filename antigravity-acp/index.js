@@ -31,6 +31,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlink
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { engine, native } from './native.js'
+import { BridgeLog } from './diagnostics.js'
 import { blockHashOf, captureHistory, historyEntries, isHistory } from './history.js'
 import { DEFAULT_STALL_TIMEOUT_SEC, deployment, doctorConfig, proxyConfig, requireSsh, routes, toolsConfig } from './deployment.js'
 import { getClashState } from './doctor/clash.js'
@@ -627,7 +628,9 @@ class Link {
     if (this.closed || this.runtime?.stopping) return Promise.reject(new Error('ACP link was stopped'))
     if (this.ready) return this.ready
     // A rejected `ready` used to stick forever, bricking every later turn.
+    this.runtime?.events?.note('acp.start')
     const ready = this.#start().catch((error) => {
+      this.runtime?.events?.note('acp.startFailed', { code: error?.code })
       if (this.ready !== ready) throw error
       this.ready = undefined
       // initialize failed after the process was spawned: drop it, or the next
@@ -761,6 +764,7 @@ class Link {
     }, INIT_TIMEOUT_MS)
     const info = init?.agentInfo
     this.agentVersion = info?.version
+    this.runtime?.events?.note('acp.ready')
     log(this.ctx, `ACP ready: ${info?.name ?? 'unknown'} ${info?.version ?? ''} (sessions: ${this.listeners.size})`)
     return init
   }
@@ -782,6 +786,7 @@ class Link {
     if (epoch !== this.epoch || this.closed || !this.child) return
     clearTimeout(this.exitTimer)
     this.reader?.close()
+    this.runtime?.events?.note('acp.spawnError', { code: spawnError?.code })
     const msg = spawnError instanceof Error ? spawnError.message : String(spawnError)
     const hint = spawnError?.code === 'ENOENT'
       ? `（未找到可执行文件：${this.agyBinary || 'agy'}，请确认 Antigravity CLI 已安装）`
@@ -800,6 +805,7 @@ class Link {
     if (epoch !== this.epoch || this.closed || !this.child) return
     clearTimeout(this.exitTimer)
     this.reader?.close()
+    this.runtime?.events?.note('acp.exit', { exitCode: code, pending: this.pending.size, count: this.listeners.size, code: cause?.code })
     const error = cause ?? new Error(`agy acp exited (${code ?? 'signal'}); ${this.stderr.slice(-400)}`)
     this.#failAllPending(error)
     this.#clearBufferedUpdates()
@@ -2489,6 +2495,7 @@ class Runtime {
   constructor(ctx, route) {
     this.ctx = ctx
     this.route = route
+    this.events = new BridgeLog()
     this.conversations = new Map()
     this.tenants = new Map()
     this.locks = new Map()
@@ -2884,6 +2891,7 @@ class Runtime {
     const lost = conversation.sessionId
     if (lost === undefined) return
     log(this.ctx, `${conversation.key}: ACP session ${lost} is gone host-side (${why}); rebuilding on the next attempt`)
+    this.events.note('session.lost')
     diag('session.lost', { key: conversation.key })
     this.store.delete(this.persistedKey(conversation.key))
     // Nothing will answer the tool calls that session had parked. Close them here:
@@ -2917,6 +2925,7 @@ class Runtime {
   async #doRestartFront(reason) {
     const detail = String(reason).replace(/\s+/g, ' ').slice(0, 160)
     log(this.ctx, `${this.route.provider}: ACP front is running a replaced binary (${detail}); restarting it`)
+    this.events.note('acp.restart')
     diag('front.stale')
     const old = this.link
     this.link = undefined
@@ -3857,6 +3866,7 @@ class Runtime {
         // cache from the previous one must not answer for it.
         conversation.recent.clear()
         log(this.ctx, `resumed session ${saved.sessionId} for ${conversation.key} (no replay)`)
+        this.events.note('session.resumed')
         diag('session.resume', { key: conversation.key })
         return
       } catch (error) {
@@ -3909,6 +3919,7 @@ class Runtime {
       })
     }
     log(this.ctx, `session ${created.sessionId} for ${conversation.key}`)
+    this.events.note('session.new')
     diag('session.new', { key: conversation.key })
   }
 
@@ -4117,6 +4128,7 @@ class Runtime {
   }
 
   async *stream(options) {
+    const trace = this.events.turn(options)
     let conversation
     let release
     let priorDiagnosis = null
@@ -4161,6 +4173,7 @@ class Runtime {
               return
             }
             if (willRetryBoot) {
+              trace.step('acp.bootRetry')
               this.ready = this.#bootstrap()
               await raceAbort(this.ready, options.signal)
             } else {
@@ -4175,6 +4188,7 @@ class Runtime {
       release = await this.lock(conversation.key, options.signal)
       conversation.lastUsed = Date.now()
       conversation.streaming = true
+      trace.step('session.acquired', { reused: conversation.sessionId !== undefined, pending: conversation.openCalls.size })
       for (let attempt = 0; attempt < 2; attempt += 1) {
         let emittedRealOutput = false
         let openBlock = null
@@ -4193,9 +4207,11 @@ class Runtime {
           else this.store.delete(key)
         }
         try {
-          for await (const chunk of this.#streamLocked(conversation, options, { startBlockIndex: nextBlockIndex, forceNewSession: attempt > 0 })) {
+          for await (const chunk of this.#streamLocked(conversation, options, { startBlockIndex: nextBlockIndex, forceNewSession: attempt > 0, trace })) {
             if (this.stopping || options.signal?.aborted) throw abortError()
+            if (chunk.type === 'finish') trace.finish(chunk.reason.kind, chunk.reason.failure?.code)
             if (chunk.type === 'block-start') {
+              if (!emittedRealOutput) trace.step('turn.firstOutput', { attempt: attempt + 1 })
               emittedRealOutput = true
               openBlock = { index: chunk.index, blockType: chunk.blockType, text: '' }
               nextBlockIndex = Math.max(nextBlockIndex, chunk.index + 1)
@@ -4277,6 +4293,7 @@ class Runtime {
           // If no real model output has been streamed yet and doctor repaired the broken node/process, transparently retry once.
           if (attempt === 0 && !emittedRealOutput && diagnosis?.retryRecommended) {
             log(this.ctx, `${this.route.provider}: auto-repaired (${diagnosis.rootCause}); retrying turn transparently`)
+            trace.step('turn.retry', { attempt: attempt + 1 })
             diag('doctor.transparent-retry', { rootCause: diagnosis.rootCause })
             conversation.stopWatchdog()
             conversation.failed = undefined
@@ -4292,6 +4309,7 @@ class Runtime {
             isLocal: this.isLocal,
             model: options.model || this.route.modelId || '',
           })
+          trace.finish('error', failure.code)
           diag('turn.failed', { code: failure.code, doctorCause: diagnosis?.rootCause })
           yield { type: 'finish', reason: { kind: 'error', failure } }
           return
@@ -4309,10 +4327,12 @@ class Runtime {
         isLocal: this.isLocal,
         model: options.model || this.route.modelId || '',
       })
+      trace.finish('error', failure.code)
       diag('turn.failed', { code: failure.code, stage: 'setup' })
       yield { type: 'finish', reason: { kind: 'error', failure } }
       return
     } finally {
+      trace.finish(options.signal?.aborted ? 'aborted' : 'closed')
       if (conversation) {
         if (release) conversation.streaming = false
         conversation.reservations--
@@ -4328,7 +4348,7 @@ class Runtime {
     }
   }
 
-  async *#streamLocked(conversation, options, { startBlockIndex = 0, forceNewSession = false } = {}) {
+  async *#streamLocked(conversation, options, { startBlockIndex = 0, forceNewSession = false, trace } = {}) {
     const isAuxiliary = Boolean(options.purpose && options.purpose !== 'main')
     const isCompaction = options.purpose === 'compaction'
     const tools = isCompaction ? [] : (options.tools ?? [])
@@ -4349,6 +4369,8 @@ class Runtime {
       return
     }
     const continued = historyCompacted ? undefined : rawContinued
+    if (rawContinued) trace.step('tool.results', { count: rawContinued.length })
+    if (historyCompacted) trace.step('session.compacted')
     const stallTimeoutMs = this.#stallTimeoutMs({
       isCompaction,
       isContinuation: Boolean(continued),
@@ -4714,6 +4736,7 @@ class Runtime {
           if (c.type === 'block-end' && c.block?.type === 'text' && String(c.block.text ?? '').trim().length > 0) emitted = true
           yield c
         }
+        trace.step('tool.dispatch', { count: event.calls.length })
         let index = conversation.index
         for (const call of event.calls) {
           const args = JSON.stringify(call.args ?? {})

@@ -1,4 +1,4 @@
-# dsh-acp-yulia · 6.0.0
+# dsh-acp-yulia · 6.1.0
 
 这是可单独安装的 Rust 版本，使用原插件的标识和配置文件。当前提供 Windows x64 预编译包。其他平台可在目标机器编译，或者使用随包提供的 JavaScript 兼容实现。未对其他平台的原生构建做验收。
 
@@ -11,7 +11,7 @@
 5. 回退时切回原目录并热重载即可。请保留原有 `~/.dsh/antigravity-acp.local.json`。不会迁移或删除账号、登录态和节点配置。
 
 ```powershell
-npm install --offline --ignore-scripts --no-audit --no-fund --prefix ./dsh-rust ./dsh-acp-yulia-6.0.0.tgz
+npm install --offline --ignore-scripts --no-audit --no-fund --prefix ./dsh-rust ./dsh-acp-yulia-6.1.0.tgz
 # 插件根目录为 ./dsh-rust/node_modules/dsh-acp-yulia
 ```
 

@@ -1,6 +1,6 @@
 # dsh-acp-yulia
 
-> **Rust 6.0.0**　Windows x64 请使用下方的 npm 包或 Release 安装 ZIP。直接安装 GitHub 源码会使用 JS 兼容模式，可自行编译原生库。请仅启用一个同名插件，切换后热重载。详见[安装与回退](RUST.md)。
+> **Rust 6.1.0**　Windows x64 请使用下方的 npm 包或 Release 安装 ZIP。直接安装 GitHub 源码会使用 JS 兼容模式，可自行编译原生库。请仅启用一个同名插件，切换后热重载。详见[安装与回退](RUST.md)。
 
 [![Release](https://img.shields.io/github/v/release/jiangxian349/dsh-acp-yulia?label=release)](https://github.com/jiangxian349/dsh-acp-yulia/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/platform-Windows%20%7C%20SSH-0078D6)
 
@@ -23,7 +23,7 @@
 在准备长期存放插件的目录中运行以下命令，从 [npm 官方源](https://www.npmjs.com/package/dsh-acp-yulia) 安装指定版本。
 
 ```sh
-npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-acp-yulia@6.0.0
+npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-acp-yulia@6.1.0
 ```
 
 在 DSH「设置 → 插件 → 添加插件」中填入 `dsh-plugins/node_modules/dsh-acp-yulia` 的绝对路径，启用并热重载。与下方安装方式任选一种即可。
@@ -39,14 +39,14 @@ dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia
 如需安装指定 Release 版本：
 
 ```bash
-dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v6.0.0
+dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v6.1.0
 ```
 
 > 如果你使用的是其他 profile，把命令里的 `desktop` 替换成你的 profile 名称即可。
 
 ### 方式二：在 DSH 桌面端安装
 
-- 打开 DSH **设置 → 插件（Plugins）→ 添加插件（Add plugin）**，填入 `github:jiangxian349/dsh-acp-yulia`。也可以[下载 6.0.0 安装包](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v6.0.0/dsh-acp-yulia-6.0.0.zip)，解压后选择同时包含 `package.json` 和 `antigravity-acp/` 的目录。
+- 打开 DSH **设置 → 插件（Plugins）→ 添加插件（Add plugin）**，填入 `github:jiangxian349/dsh-acp-yulia`。也可以[下载 6.1.0 安装包](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v6.1.0/dsh-acp-yulia-6.1.0.zip)，解压后选择同时包含 `package.json` 和 `antigravity-acp/` 的目录。
 - 也可以直接在 DSH 对话框中让 AI 助手帮你安装：`帮我安装插件 github:jiangxian349/dsh-acp-yulia`。
 
 <details>
@@ -129,6 +129,9 @@ dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v6.0.0
 
 ## 常见问题
 
+- **连接卡住或工具没有返回，怎么导出日志？**
+  在「设置 → Antigravity 订阅 → 诊断与修复」点击「导出详细日志」。请在热重载前操作。桌面版将 `dsh-acp-yulia-logs-*.json` 保存到「下载」文件夹，网页版使用浏览器下载。文件包含版本、连接快照、耗时、错误码和各线路最近 256 条桥接事件。插件接口无响应时会单独保存最近的界面请求记录，并在面板中提示。日志仅保存在本机，排除聊天正文、工具参数与结果、账号、密钥和节点地址。
+
 - **安装后模型列表里看不到 Gemini / Claude？**  
   请确认已在 DSH 中**热重载插件**（仅刷新页面不会加载 Host 侧插件），并在终端执行过 `agy login`。
 - **不想开 Windows 系统代理，怎么让插件走代理？**  
@@ -152,7 +155,7 @@ npm run test:real:soak  # 真实环境长时/并发/恢复压测
 | 文档 | 说明 |
 | --- | --- |
 | [docs/project-guide.md](docs/project-guide.md) | 完整项目技术文档（架构、代理、诊断修复、上下文与排障） |
-| [CHANGELOG.md](CHANGELOG.md) | 全部版本更新记录（当前 **v6.0.0**） |
+| [CHANGELOG.md](CHANGELOG.md) | 全部版本更新记录（当前 **v6.1.0**） |
 | [docs/publishing.md](docs/publishing.md) | 公开仓库边界与发布说明 |
 
 ---

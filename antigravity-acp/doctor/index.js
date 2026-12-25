@@ -12,6 +12,7 @@ import { doctorConfig, proxyConfig, routes, saveDoctorConfig, saveProxyConfig } 
 import { invalidateQuotaCache } from '../quota.js'
 import { maskProxyUrl, parseUpstreamUrl, probeProxyProtocol } from '../proxy/gateway.js'
 import { checkAgyAuth, resolveAgyBinary } from './auth.js'
+import { BridgeLog, logRoute } from '../diagnostics.js'
 import {
   buildFailoverOrder,
   checkLocalPortListening,
@@ -338,6 +339,7 @@ export class Doctor {
   constructor(ctx, runtimes = [], deps = {}) {
     this.ctx = ctx
     this.runtimes = runtimes
+    this.events = new BridgeLog()
     this.deps = deps
     this.proxyManager = deps.proxyManager ?? null
     this.inFlight = null
@@ -1517,6 +1519,7 @@ export class Doctor {
     if (this.disposed || signal?.aborted) return
     this.statusRead = null
     this.lastReport = report
+    this.events.note('diagnosis.complete', { ok: report.ok, repaired: report.repaired })
     this.#pushHistory(report)
   }
 }
@@ -1540,6 +1543,7 @@ export function applyDoctor(ctx, doctor) {
     const connection = scoped.connection ?? scoped.get?.('connection')
     if (typeof connection?.fetch?.register !== 'function') return
 
+    scoped.effect(() => connection.fetch.register(logRoute(doctor)))
     const routesDef = [
       {
         path: '/api/agy-doctor/providers',
@@ -1596,11 +1600,17 @@ export function applyDoctor(ctx, doctor) {
         methods: ['POST'],
         requestBody: 'buffered',
         async fetch(request) {
+          const action = def.path.split('/').pop()
+          const start = Date.now()
           try {
             const body = await readJsonBody(request)
             const result = await def.handler(body)
+            if (!['status', 'providers'].includes(action)) {
+              doctor.events?.note('settings.complete', { action, elapsedMs: Date.now() - start, ok: result?.ok !== false })
+            }
             return Response.json(result)
           } catch (error) {
+            doctor.events?.note('settings.error', { action, elapsedMs: Date.now() - start, code: error?.code })
             return Response.json(
               { ok: false, error: error instanceof Error ? error.message : String(error) },
               { status: 500 },

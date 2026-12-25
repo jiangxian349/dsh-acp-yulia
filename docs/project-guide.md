@@ -1,8 +1,8 @@
 # dsh-acp-yulia 项目文档
 
-Windows x64 的 Release ZIP 和 npm 包内置经校验的 Rust Node-API 内核。GitHub 源码安装默认走 JS 兼容路径。参阅[原生构建、回退与复测](../RUST.md)。6.0.0 的验收使用离线模拟 CLI 和真实 DSH 宿主库，既有实机说明保留作历史参考。
+Windows x64 的 Release ZIP 和 npm 包内置经校验的 Rust Node-API 内核。GitHub 源码安装默认走 JS 兼容路径。参阅[原生构建、回退与复测](../RUST.md)。6.1.0 的验收使用离线模拟 CLI 和真实 DSH 宿主库，既有实机说明保留作历史参考。
 
-> 版本：**6.0.0**（2026-12-26）· 基于上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）衍生维护
+> 版本：**6.1.0**（2026-12-26）· 基于上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）衍生维护
 >
 > 适用：DeepSeek Harness（DSH）桌面版 / Host 插件；官方 Antigravity CLI（本文实机验证基于 `agy 1.6.1`）。
 > 本文包含项目说明与分版本的**代码索引**，覆盖架构、模块符号索引、集成接口、环境变量、模型发现、提示词投递、配置、排障与测试。独立更新日志维护于 [CHANGELOG.md](../CHANGELOG.md)；早期 SSH 阶段设计稿见 [architecture.md](architecture.md)、[configuration.md](configuration.md)、[decisions.md](decisions.md)，冲突处以本文和 `CHANGELOG.md` 为准。
@@ -35,14 +35,15 @@ Windows x64 的 Release ZIP 和 npm 包内置经校验的 Rust Node-API 内核�
 
 ## 3. 目录结构与代码索引
 
-**v6.0.0 常用入口**
+**v6.1.0 常用入口**
 
 | 任务 | 代码 |
 | --- | --- |
-| 注册、会话、流式回复 | [apply](../antigravity-acp/index.js#L4539)、[Runtime](../antigravity-acp/index.js#L2253)、[Conversation](../antigravity-acp/index.js#L906)、[Link](../antigravity-acp/index.js#L549)、[SessionStore](../antigravity-acp/index.js#L360) |
-| 模型和上下文窗口 | [ModelCatalog](../antigravity-acp/models-catalog.js#L622)、[resolveContextWindow](../antigravity-acp/index.js#L2190) |
-| 订阅页与额度 | [Panel](../antigravity-acp/client.js#L1757)、[Badge](../antigravity-acp/client.js#L2381)、[applyQuota](../antigravity-acp/quota.js#L681) |
-| 诊断和代理 | [applyDoctor](../antigravity-acp/doctor/index.js#L1536)、[ProxyManager](../antigravity-acp/proxy/manager.js#L50)、[LocalProxyGateway](../antigravity-acp/proxy/gateway.js#L593)、[IsolatedMihomoSidecar](../antigravity-acp/proxy/mihomo-sidecar.js#L539) |
+| 注册、会话、流式回复 | [apply](../antigravity-acp/index.js#L4910)、[Runtime](../antigravity-acp/index.js#L2494)、[Conversation](../antigravity-acp/index.js#L985)、[Link](../antigravity-acp/index.js#L601)、[SessionStore](../antigravity-acp/index.js#L382) |
+| 模型和上下文窗口 | [ModelCatalog](../antigravity-acp/models-catalog.js#L621)、[resolveContextWindow](../antigravity-acp/index.js#L2431) |
+| 订阅页与额度 | [Panel](../antigravity-acp/client.js#L1885)、[Badge](../antigravity-acp/client.js#L2515)、[applyQuota](../antigravity-acp/quota.js#L681) |
+| 诊断和代理 | [applyDoctor](../antigravity-acp/doctor/index.js#L1539)、[ProxyManager](../antigravity-acp/proxy/manager.js#L50)、[LocalProxyGateway](../antigravity-acp/proxy/gateway.js#L593)、[IsolatedMihomoSidecar](../antigravity-acp/proxy/mihomo-sidecar.js#L548) |
+| 详细日志 | [事件与字段筛选](../antigravity-acp/diagnostics.js#L32)、[导出接口](../antigravity-acp/diagnostics.js#L107)、[前端保存](../antigravity-acp/client.js#L85) |
 | 复测 | [离线测试目录](../antigravity-acp/test/)、[性能与生命周期](../tools/perf/README.md) |
 
 本地动态 MCP 端口在首次使用时监听，固定端口和 SSH 线路仍提前准备。默认 Gemini 窗口上限为 512,000 token，可通过配置覆盖。

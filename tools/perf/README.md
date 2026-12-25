@@ -14,6 +14,7 @@ $env:PLAYWRIGHT_BROWSERS_PATH = "$root/deps/browsers"
 node tools/perf/panel.mjs "$root/before" "$out/baseline" screens
 node tools/perf/panel.mjs . "$out/accepted" screens
 node tools/perf/panel.mjs . "$out/accepted" verify
+node tools/perf/panel.mjs . "$out/accepted" logs
 node tools/perf/panel.mjs "$root/before" "$out/paired" paired 11 .
 
 . ./tools/perf/isolate.ps1 -RegistrationOnly

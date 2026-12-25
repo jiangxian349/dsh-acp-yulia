@@ -107,12 +107,15 @@ for (const mode of ['rust', 'js']) {
 assert.equal(sha256(join(stage, binary)), digest)
 assert.equal(readFileSync(join(stage, selector), 'utf8').trim(), digest)
 if (!process.env.npm_execpath) throw Error('Run npm run pack:rust from the project root.')
-const [archive] = JSON.parse(
+const packed = JSON.parse(
   run(
     [process.env.npm_execpath, 'pack', '--offline', '--ignore-scripts', '--json', '--pack-destination', dir],
     'rust',
   ),
 )
+const archive = Array.isArray(packed) ? packed[0] : packed[pkg.name]
+assert.equal(archive?.name, pkg.name, 'Unexpected npm pack result')
+assert.equal(archive.version, pkg.version)
 assert.equal(archive.filename, basename(archive.filename))
 assert.deepEqual(archive.files.map((f) => f.path).sort(), [...files, 'package.json'].sort())
 const path = join(dir, archive.filename)
