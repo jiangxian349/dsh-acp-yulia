@@ -1856,6 +1856,7 @@ window.__ModuleLoader__.load({
       const clash = doc.clash
       const proxy = doctorState?.proxy
       const ps = doctorState?.proxySettings
+      const kernelLine = runtime?.engine && h(Line, { label: '插件内核' }, runtime.engine === 'rust' ? 'Rust · Node-API' : 'JavaScript · 兼容模式')
       const isLocal = runtime?.mode === 'local' || (!runtime && effectiveData?.accounts?.[0]?.security?.transport === 'local')
       const accounts = hasGoodQuota
         ? (Array.isArray(effectiveData.accounts) && effectiveData.accounts.length > 0
@@ -1990,6 +1991,7 @@ window.__ModuleLoader__.load({
             render: () => !runtime && !effectiveData ? '连接信息暂不可用' : isLocal
               ? h('div', null,
                 h(Line, { label: '通路' }, `本机官方 agy acp${runtime?.agentVersion ? ` (v${runtime.agentVersion})` : ''}${runtime?.launchKind === 'native-local' ? ' · 零配置原生直启' : runtime?.launchKind === 'command-local' ? ' · 环境变量启动' : ''}`),
+                kernelLine,
                 h(Line, { label: '工具' }, runtime?.mcpDeferred ? '首次对话时启动本机回环 MCP 桥' : `本机回环 MCP 桥（127.0.0.1:${runtime?.mcpPort || '-'}）`),
                 h(Line, { label: '代理' }, connectionProxyText),
                 h(Line, { label: '额度' }, '复用本机常驻 agy acp 通道读取 /usage（无弹窗、无需额外部署桥接）'),
@@ -2002,6 +2004,7 @@ window.__ModuleLoader__.load({
                   '代理配置与节点优先级保存在 ~/.dsh/antigravity-acp.local.json，热切换无需重启对话。'))
               : h('div', null,
                 h(Line, { label: '通路' }, 'SSH 上的官方 agy acp'),
+                kernelLine,
                 h(Line, { label: '工具' }, '经反向隧道回到运行 DSH 的这台机器上执行'),
                 h(Line, { label: '凭证' }, '登录态只留在远端的官方进程里'),
                 h(Line, { label: '认证' }, '由本机 SSH 配置决定，不写进插件'),

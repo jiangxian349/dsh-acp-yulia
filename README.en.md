@@ -1,5 +1,7 @@
 # dsh-acp-yulia (Antigravity ACP)
 
+> **Local Rust candidate 6.0.0-rc.1**. Use the extracted package root and reload the plugin. Keep the stable install for rollback. Both versions share the same plugin ID. The public download links below refer to stable builds. See [build and verification notes](RUST.md).
+
 [中文](README.md)
 
 > **Updated 2026-12-25 (v5.11.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).

@@ -99,10 +99,11 @@ export function matchAllowedBuiltinTool(toolCallOrName, allowedTools = DEFAULT_A
     // Prefer explicit toolName / name; only fall back to title when neither exists
     // and the title itself is a bare identifier (no spaces or command arguments).
     const explicit = toolCallOrName.toolName ?? toolCallOrName.name
-    if (explicit !== undefined && String(explicit).trim() !== '') {
-      raw = String(explicit)
+    if (explicit != null && typeof explicit !== 'string') return ''
+    if (explicit?.trim()) {
+      raw = explicit
     } else {
-      const title = String(toolCallOrName.title ?? '').trim()
+      const title = typeof toolCallOrName.title === 'string' ? toolCallOrName.title.trim() : ''
       if (/^[a-zA-Z0-9_.:-]+$/.test(title)) raw = title
     }
   }
@@ -179,10 +180,30 @@ function mediaKindLabel(fileName = '') {
   return '文件'
 }
 
-/**
- * Render a concise, user-facing progress line for a whitelisted native Antigravity
- * tool call so the DSH reasoning panel shows live activity instead of a frozen spinner.
- */
+// Only a tiny progress label is used on a later tool_call_update. Never
+// retain a tool body, base64 data or the backing store of a long V8 string.
+export function progressText(value, limit = 192, tail = false) {
+  if (typeof value !== 'string') return undefined
+  if (value.length <= limit) return value
+  const short = tail ? value.slice(-limit) : value.slice(0, limit)
+  return Buffer.from(short, 'utf16le').toString('utf16le')
+}
+
+export function progressArgs(name, args) {
+  if (!args) return undefined
+  if (name === 'search_web') {
+    const query = progressText(args.query ?? args.Query ?? args.q)
+    if (query != null) return { query }
+  } else if (name === 'generate_image') {
+    const ImageName = progressText(args.ImageName ?? args.image_name ?? args.Prompt ?? args.prompt)
+    if (ImageName != null) return { ImageName }
+  } else if (name === 'read_file') {
+    const path = progressText(args.Path ?? args.path ?? args.AbsolutePath ?? args.file_path, 256, true)
+    if (path != null) return { path }
+  }
+}
+
+/** Render a concise progress line for a whitelisted native tool. */
 export function formatNativeToolProgress(update, { canonicalName, phase } = {}) {
   if (!canonicalName || !phase) return ''
   const args = (update?.args && typeof update.args === 'object' ? update.args : null)

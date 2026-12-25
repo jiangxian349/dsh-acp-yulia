@@ -11,7 +11,7 @@ $bundle = Join-Path $dest $manifest.filename
 $paths = @(tar -tf $bundle)
 if ($LASTEXITCODE -or $paths.Count -ne $manifest.entryCount) { throw 'Archive listing failed' }
 foreach ($name in $paths) {
-  if ($name -notmatch '^package/(LICENSE|README(\.en)?\.md|package\.json|antigravity-acp/((doctor|proxy|locale)/)?[\w.-]+)$') {
+  if ($name -notmatch '^package/(antigravity-acp\.local\.example\.json|LICENSE|README(\.en)?\.md|RUST\.md|package\.json|antigravity-acp/(((doctor|proxy|locale)/)?[\w.-]+|native/(README\.md|[\w-]+\.(sha256|[a-f0-9]{64}\.node))))$') {
     throw "Unexpected path $name"
   }
 }

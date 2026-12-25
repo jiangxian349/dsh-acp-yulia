@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-yulia",
-  "version": "5.11.0",
+  "version": "6.0.0-rc.1",
   "license": "MIT",
   "type": "module",
   "description": "Windows-first DeepSeek Harness plugin for Gemini & Claude via official Antigravity ACP (agy acp). Forked from angusggsimid/dsh-antigravity-acp with zero-config local launch, standalone isolated Mihomo/custom proxy, stall & error auto-repair, dynamic model discovery, ACP /usage quota, and Windows portability hardening.",
@@ -22,6 +22,8 @@
     "./icon": "./antigravity-acp/icon.svg"
   },
   "files": [
+    "RUST.md",
+    "antigravity-acp.local.example.json",
     "antigravity-acp/index.js",
     "antigravity-acp/errors.js",
     "antigravity-acp/quota.js",
@@ -39,7 +41,15 @@
     "antigravity-acp/cordis.patch.yml",
     "antigravity-acp/locale",
     "antigravity-acp/icon.svg",
-    "antigravity-acp/README.md"
+    "antigravity-acp/README.md",
+    "antigravity-acp/native.js",
+    "antigravity-acp/transport.js",
+    "antigravity-acp/native",
+    "antigravity-acp/proxy/native-sidecar.js",
+    "antigravity-acp/history.js",
+    "antigravity-acp/fence.js",
+    "antigravity-acp/mcp.js",
+    "antigravity-acp/usage.js"
   ],
   "dsh": {
     "bundle": {
@@ -56,6 +66,9 @@
   },
   "scripts": {
     "test": "npm test --prefix antigravity-acp",
-    "test:real": "npm run test:real --prefix antigravity-acp"
+    "test:real": "npm run test:real --prefix antigravity-acp",
+    "pack:rust": "node tools/bundle/package.mjs",
+    "build:rust": "node tools/build-native.mjs",
+    "test:rust": "cargo test --manifest-path native/Cargo.toml --locked"
   }
 }

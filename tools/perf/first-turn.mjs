@@ -15,7 +15,7 @@ if(dest==='--trial'){
   Object.assign(process.env,{
     DSH_AGY_WARMUP:'0',DSH_AGY_MCP_PORT:'0',DSH_AGY_NO_TUNNEL:'1',DSH_AGY_DOCTOR:'0',
     DSH_AGY_SESSION_STORE:prefix+'-store.json',MOCK_LOG:prefix+'.log',MOCK_STATE:prefix+'.json',
-    DSH_AGY_ACP_COMMAND:'node "'+join(path,'test/mock-agy-acp.mjs')+'"',
+    DSH_AGY_ACP_COMMAND:'node "'+fileURLToPath(new URL('../../antigravity-acp/test/mock-agy-acp.mjs',import.meta.url))+'"',
   })
   const effects=[]
   let adapter

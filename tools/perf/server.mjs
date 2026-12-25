@@ -13,7 +13,7 @@ if (output==='--trial'){
   // No warmup, no remote bridge and no live model, proxy or account. Registration
   // and status serialization are measured separately from ACP or WAN latency.
   process.env.DSH_AGY_WARMUP='0'
-  process.env.DSH_AGY_ACP_COMMAND='node "'+join(path,'test/mock-agy-acp.mjs')+'"'
+  process.env.DSH_AGY_ACP_COMMAND='node "'+fileURLToPath(new URL('../../antigravity-acp/test/mock-agy-acp.mjs',import.meta.url))+'"'
   const cleanup=[]
   const ctx={effect(fn){cleanup.unshift(fn())},logger:{info(){}},get(){},llm:{registerAdapter(_p,adapter){
     assert.ok(adapter.listModels); return ()=>{}
@@ -30,6 +30,11 @@ if (output==='--trial'){
   global.gc()
   const heap=process.memoryUsage()
   for(const off of cleanup)await off?.()
+  if(process.env.DSH_PERF_REGISTER_ONLY==='1'){
+    // The distributed entry intentionally has no private doctor module.
+    console.log(JSON.stringify({importMs:imported-start,applyMs:registered-imported,registerMs:registered-start,
+      idleHeap:heap.heapUsed-base.heapUsed,idleRss:heap.rss-base.rss}))
+  }else{
   const {Doctor}=await import(new URL('./doctor/index.js',lib))
   const nodes=Array.from({length:600},(_,i)=>({name:'node-'+i,type:'Vless',delay:i+1}))
   let reads=0
@@ -61,6 +66,7 @@ if (output==='--trial'){
   }
   console.log(JSON.stringify({importMs:imported-start,applyMs:registered-imported,registerMs:registered-start,promptMs,
     idleHeap:heap.heapUsed-base.heapUsed,idleRss:heap.rss-base.rss,reads,batchMs,batchHeap}))
+  }
 } else {
   const labels=other?{before:src,after:other}:{single:src}
   const outputs={}

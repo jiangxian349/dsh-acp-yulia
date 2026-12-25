@@ -9,3 +9,12 @@ antigravity-acp.local.json
 !.local.example.json
 !antigravity-acp.local.example.json
 /dist/perf-*/
+
+/native/target/
+/**/native/*.node
+/**/native/*.node.*
+/dist/rust-*
+/**/native/*.sha256
+/**/native/*.sha256.*
+/**/native/.npmignore
+/**/native/.npmignore.*

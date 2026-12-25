@@ -1,5 +1,7 @@
 # dsh-acp-yulia
 
+> **Rust 候选版 6.0.0-rc.1**　请先看 [本地安装、回退与验证](RUST.md)。下方的 GitHub 与 npm 下载链接对应已发布稳定版。两版沿用同一插件 ID，请仅启用一份。
+
 [![Release](https://img.shields.io/github/v/release/jiangxian349/dsh-acp-yulia?label=release)](https://github.com/jiangxian349/dsh-acp-yulia/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/platform-Windows%20%7C%20SSH-0078D6)
 
 [快速安装](#快速安装) · [核心亮点](#核心亮点) · [可选配置](#可选配置) · [常见问题](#常见问题) · [完整技术文档](docs/project-guide.md) · [更新日志](CHANGELOG.md) · [English](README.en.md)

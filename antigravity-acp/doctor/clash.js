@@ -8,6 +8,7 @@
  * - Standard local HTTP external-controller fallback (or user-configured URL + secret)
  * - Direct HTTP/HTTPS/SOCKS5 CONNECT + TLS probes (and TUN direct TLS probes) against Google AI endpoints
  */
+import { mainProxyData, mainProxyOptions, proxyDelay, requestController } from '../proxy/native-sidecar.js'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import net from 'node:net'
@@ -36,46 +37,8 @@ export function isInfoPlaceholderNode(name = '') {
 }
 
 /** Perform an HTTP request over either a Windows named pipe / Unix socket or TCP host:port. */
-export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined, timeoutMs = 5000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const headers = {}
-    let payload
-    if (body !== undefined) {
-      payload = typeof body === 'string' ? body : JSON.stringify(body)
-      headers['content-type'] = 'application/json'
-      headers['content-length'] = Buffer.byteLength(payload)
-    }
-    if (conn.secret) headers.authorization = `Bearer ${conn.secret}`
-
-    const options = conn.transport === 'pipe'
-      ? { socketPath: conn.target, path: reqPath, method, headers }
-      : { hostname: conn.hostname, port: conn.port, path: reqPath, method, headers }
-
-    let settled = false
-    const finish = (err, value) => {
-      if (settled) return
-      settled = true
-      if (err) reject(err)
-      else resolve(value)
-    }
-
-    const req = require('node:http').request(options, (res) => {
-      const chunks = []
-      res.on('data', (chunk) => chunks.push(chunk))
-      res.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8')
-        let json
-        try { json = text ? JSON.parse(text) : undefined } catch { json = undefined }
-        finish(null, { status: res.statusCode ?? 0, text, json })
-      })
-    })
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`mihomo request timed out (${reqPath})`))
-    })
-    req.on('error', (err) => finish(err))
-    if (payload !== undefined) req.write(payload)
-    req.end()
-  })
+export function mihomoRequest(conn, reqPath, options = {}) {
+  return requestController(require('node:http'), conn, reqPath, options)
 }
 
 function parseHttpController(urlString, secret = '') {
@@ -335,7 +298,7 @@ export async function getClashState(clashCfg = {}, { controller, reqFn, mihomoRe
   try {
     const [cfgRes, proxiesRes] = await Promise.all([
       req(conn, '/configs', { timeoutMs: 3000 }),
-      req(conn, '/proxies', { timeoutMs: 3000 }),
+      req(conn, '/proxies', mainProxyOptions()),
     ])
     if (cfgRes.status !== 200 || proxiesRes.status !== 200) {
       const authErr = cfgRes.status === 401 || proxiesRes.status === 401
@@ -353,12 +316,17 @@ export async function getClashState(clashCfg = {}, { controller, reqFn, mihomoRe
         tunEnabled: false,
       }
     }
-    const cfg = cfgRes.json ?? {}
-    const proxiesMap = proxiesRes.json?.proxies ?? {}
+    const cfg = cfgRes.json
+    const data = mainProxyData(proxiesRes)
+    const proxiesMap = data.proxiesMap
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg) ||
+        !proxiesMap || typeof proxiesMap !== 'object' || Array.isArray(proxiesMap)) {
+      throw new Error('无法确认 Clash 控制器状态。')
+    }
     const mixedPort = Number(cfg['mixed-port'] || cfg.port || 0) || 0
     const socksPort = Number(cfg['socks-port'] || 0) || 0
     const proxyProtocol = mixedPort > 0 ? 'http' : (socksPort > 0 ? 'socks5' : '')
-    const groups = Object.values(proxiesMap)
+    const groups = (data.groupEntries ?? Object.values(proxiesMap))
       .filter((entry) => entry && Array.isArray(entry.all) && entry.all.length > 0)
       .map((entry) => ({
         name: String(entry.name),
@@ -378,10 +346,7 @@ export async function getClashState(clashCfg = {}, { controller, reqFn, mihomoRe
 
     const nodes = (chosenGroup?.all ?? []).map((name) => {
       const info = proxiesMap[name] ?? {}
-      const last = Array.isArray(info.history) && info.history.length > 0
-        ? info.history[info.history.length - 1]
-        : undefined
-      const delay = typeof last?.delay === 'number' ? last.delay : 0
+      const delay = proxyDelay(info)
       return {
         name,
         type: String(info.type || 'Unknown'),

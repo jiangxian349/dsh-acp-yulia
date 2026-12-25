@@ -495,17 +495,16 @@ export async function discoverModelsViaAcp(link, {
       try { onSessionCreated?.(sessionId) } catch { /* ignore */ }
     }
   }
-  if (sessionId && typeof link.register === 'function') {
-    link.register(sessionId, { refusals: [], onUpdate() {} })
-  }
+  const owner = { refusals: [], onUpdate() {} }
+  if (sessionId && typeof link.register === 'function') link.register(sessionId, owner)
   try {
     return await probeModelsOnSession(link, sessionId, created, { probeEfforts, timeoutMs })
   } finally {
-    if (sessionId) {
+    if (sessionId && (!link.listeners || link.listeners.get(sessionId) === owner)) {
       try {
         await link.request('session/close', { sessionId }, 5_000).catch(() => {})
       } finally {
-        if (typeof link.unregister === 'function') link.unregister(sessionId)
+        if (typeof link.unregister === 'function') link.unregister(sessionId, owner)
       }
     }
   }

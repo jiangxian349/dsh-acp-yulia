@@ -120,7 +120,9 @@ await check('immediate unload leaves zero bridge listeners after twenty hot relo
   assert.equal(leaked.length,0)
 })
 await check('Unicode system prompt matches frozen reference and byte budget',async()=>{
-  const original=await import(pathToFileURL(join(root,'before/antigravity-acp/index.js')))
+  const reference=resolve(process.env.YULIA_BASELINE || join(root,'before'),'antigravity-acp/index.js')
+  assert.notEqual(pathToFileURL(reference).href,lib.href,'provide a separate YULIA_BASELINE checkout')
+  const original=await import(pathToFileURL(reference))
   for(const bytes of [1,2,3,4,5,10,107,199,216,1000,16000,119999]){
     for(const s of ['初始😀αabc','foo/bar🔩','a','\r\n边缘🧭']){
       const text=s.repeat(120000)

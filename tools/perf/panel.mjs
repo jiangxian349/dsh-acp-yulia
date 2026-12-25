@@ -72,7 +72,9 @@ async function withPanel(count,scene,width,measure,run) {
   } finally {await context.close()}
 }
 async function screenshots(){
-  for(const scene of ['overview','diagnosis','nodes','failure','models','light','narrow','quota','shared','custom','connection','multi']){
+  const scenes = ['overview','diagnosis','nodes','failure','models','light','narrow','quota','shared','custom','connection','multi']
+  if(client.includes('插件内核')) scenes.push('compat')
+  for(const scene of scenes){
     const width=scene==='narrow'?380:650
     const info=await withPanel(12,scene,width,false,async page=>{
       await page.evaluate(async scene=>{
@@ -80,7 +82,7 @@ async function screenshots(){
         if(['narrow','shared','custom','failure'].includes(scene))await b.expand('clash')
         if(scene==='models')await b.expand('models')
         if(scene==='nodes')await b.expand('clash')
-        if(scene==='connection')await b.expand('connection')
+        if(scene==='connection'||scene==='compat')await b.expand('connection')
         if(scene==='diagnosis'){
           b.button('立即诊断').click()
           await b.waitFor(()=>document.querySelector('[data-panel=diagnosis-details]'))
@@ -92,6 +94,10 @@ async function screenshots(){
         await document.fonts.ready
         await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
       },scene)
+      if(scene==='connection' && client.includes('插件内核')) {
+        assert.match(await page.locator('main').innerText(),/Rust · Node-API/)
+      }
+      if(scene==='compat') assert.match(await page.locator('main').innerText(),/JavaScript · 兼容模式/)
       const path=join(dir,scene+'.png')
       await page.screenshot({path,fullPage:true,animations:'disabled'})
       return page.evaluate(()=>{
@@ -101,6 +107,8 @@ async function screenshots(){
           dom:el.querySelectorAll('*').length}
       })
     })
+    assert.equal(info.overflow,0,scene+' document overflow')
+    assert.equal(info.elementOverflow,0,scene+' panel overflow')
     raw.screens.push({scene,...info});save()
     console.log(scene,info.width+'x'+info.height,'overflow',info.overflow,info.elementOverflow)
   }

@@ -52,7 +52,7 @@ export function fixture({count, scene, fixed}) {
       clash:{available:true,isolated,group:config.clash.group,activeNode,mixedPort:54871,version:'1.19.35',
         groups:[{name:'PROXY',all:names,type:'Selector'},{name:'GLOBAL',all:names,type:'Selector'}],nodes,
         orderedNames:config.clash.nodePriority,disabledNodes:config.clash.disabledNodes},
-      runtime:{mode:'local',agentVersion:'2.0.0',linkAlive:true},models,modelsMeta:{source:'live-acp'},
+      runtime:{engine:scene==='compat'?'js':'rust',mode:'local',agentVersion:'2.0.0',mcpDeferred:true,linkAlive:true},models,modelsMeta:{source:'live-acp'},
       lastReport:report,history:[report]}
   }
   const pair=(name,a,b)=>({name,

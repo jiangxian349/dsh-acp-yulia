@@ -8,6 +8,7 @@
  *   Mihomo CLI flags (`-d`, `-f`, `-t`, `-ext-ctl-pipe`/`-ext-ctl-unix`).
  *   No external GPL source code is copied.
  */
+import { hasProxyYamlNodes, prepareProxyYaml, readProxyYaml, readSidecarNodes } from './native-sidecar.js'
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -46,6 +47,8 @@ function toYamlSafePath(filePath) {
 
 /** Check whether raw YAML text declares a non-empty top-level `proxies` or `proxy-providers` block. */
 export function yamlHasProxiesOrProviders(rawYaml) {
+  const hasNodes = hasProxyYamlNodes(rawYaml)
+  if (hasNodes != null) return hasNodes
   const lines = String(rawYaml || '').replace(/^\uFEFF/, '').split(/\r?\n/)
   for (let i = 0; i < lines.length; i += 1) {
     const m = TOP_LEVEL_KEY_RE.exec(lines[i])
@@ -80,7 +83,13 @@ export function yamlHasProxiesOrProviders(rawYaml) {
  *   and sets `interval: 0` to prevent Windows file-lock contention with the main client.
  * - Forces `mode: global` so Mihomo exposes every node/provider under `GLOBAL`.
  */
-export function sanitizeClashYamlForSidecar(rawYaml, {
+export function sanitizeClashYamlForSidecar(rawYaml, options) {
+  const result = prepareSidecarYaml(rawYaml, options)
+  if (Buffer.isBuffer(result.yaml)) result.yaml = result.yaml.toString('utf8')
+  return result
+}
+
+function prepareSidecarYaml(rawYaml, {
   mixedPort,
   sourceDir = '',
   isolatedDir = '',
@@ -114,50 +123,31 @@ export function sanitizeClashYamlForSidecar(rawYaml, {
     return destPath
   }
 
-  const lines = String(rawYaml || '').replace(/^\uFEFF/, '').split(/\r?\n/)
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (trimmed === '---' || trimmed === '...') continue
-    const topMatch = TOP_LEVEL_KEY_RE.exec(line)
-    if (topMatch) {
-      currentTopKey = (topMatch[1] || topMatch[2] || topMatch[3] || '').toLowerCase()
-      skipping = STRIP_TOP_LEVEL_KEYS.has(currentTopKey)
-      if (currentTopKey === 'proxies' || currentTopKey === 'proxy-providers') {
-        hasProxiesOrProviders = true
-      }
-    }
-    if (skipping) continue
-
-    if (currentTopKey === 'proxy-providers') {
-      // Support flow-style provider mappings (e.g. `Sub: { type: http, path: ./p.yaml, interval: 600 }`)
-      if (line.includes('{') && line.includes('}')) {
-        let rewritten = line.replace(/(\binterval\s*:\s*)\d+/g, '$10')
-        rewritten = rewritten.replace(/(\bpath\s*:\s*)(?:'([^']*)'|"([^"]*)"|([^,}\s#]+))/g, (_m, prefix, sq, dq, bare) => {
-          const rawPath = (sq ?? dq ?? bare ?? '').trim()
-          const target = isolateProviderPath(rawPath)
-          return target ? `${prefix}"${toYamlSafePath(target)}"` : `${prefix}${rawPath}`
-        })
-        keptLines.push(rewritten)
-        continue
-      }
-      // Rewrite block-style interval to 0 so isolated sidecar never races main Clash for provider writes
-      const intervalMatch = /^(\s*interval\s*:)\s*\d+.*$/.exec(line)
-      if (intervalMatch) {
-        keptLines.push(`${intervalMatch[1]} 0`)
-        continue
-      }
-      const pathMatch = /^(\s*path\s*:)\s*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([^#\r\n]+?))\s*(#.*)?$/.exec(line)
-      if (pathMatch && isolatedDir) {
-        const rawPath = (pathMatch[2] ?? pathMatch[3] ?? pathMatch[4] ?? '').trim()
+  const rewriteProvider = line => {
+    // Support flow-style provider mappings (e.g. `Sub: { type: http, path: ./p.yaml, interval: 600 }`)
+    if (line.includes('{') && line.includes('}')) {
+      let rewritten = line.replace(/(\binterval\s*:\s*)\d+/g, '$10')
+      rewritten = rewritten.replace(/(\bpath\s*:\s*)(?:'([^']*)'|"([^"]*)"|([^,}\s#]+))/g, (_m, prefix, sq, dq, bare) => {
+        const rawPath = (sq ?? dq ?? bare ?? '').trim()
         const target = isolateProviderPath(rawPath)
-        if (target) {
-          keptLines.push(`${pathMatch[1]} "${toYamlSafePath(target)}"`)
-          continue
-        }
+        return target ? `${prefix}"${toYamlSafePath(target)}"` : `${prefix}${rawPath}`
+      })
+      return rewritten
+    }
+    // Rewrite block-style interval to 0 so isolated sidecar never races main Clash for provider writes
+    const intervalMatch = /^(\s*interval\s*:)\s*\d+.*$/.exec(line)
+    if (intervalMatch) {
+      return `${intervalMatch[1]} 0`
+    }
+    const pathMatch = /^(\s*path\s*:)\s*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([^#\r\n]+?))\s*(#.*)?$/.exec(line)
+    if (pathMatch && isolatedDir) {
+      const rawPath = (pathMatch[2] ?? pathMatch[3] ?? pathMatch[4] ?? '').trim()
+      const target = isolateProviderPath(rawPath)
+      if (target) {
+        return `${pathMatch[1]} "${toYamlSafePath(target)}"`
       }
     }
-
-    keptLines.push(line)
+    return line
   }
 
   const header = [
@@ -178,10 +168,29 @@ export function sanitizeClashYamlForSidecar(rawYaml, {
     '  store-selected: false',
     '  store-fake-ip: false',
     '',
-  ]
+  ].join('\n') + '\n'
+  const prepared = prepareProxyYaml(rawYaml, header, rewriteProvider)
+  if (prepared) return { yaml: prepared.yaml, copiedProviders, hasProxiesOrProviders: prepared.hasProxiesOrProviders }
+
+  const lines = String(rawYaml || '').replace(/^\uFEFF/, '').split(/\r?\n/)
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed === '---' || trimmed === '...') continue
+    const topMatch = TOP_LEVEL_KEY_RE.exec(line)
+    if (topMatch) {
+      currentTopKey = (topMatch[1] || topMatch[2] || topMatch[3] || '').toLowerCase()
+      skipping = STRIP_TOP_LEVEL_KEYS.has(currentTopKey)
+      if (currentTopKey === 'proxies' || currentTopKey === 'proxy-providers') {
+        hasProxiesOrProviders = true
+      }
+    }
+    if (skipping) continue
+
+    keptLines.push(currentTopKey === 'proxy-providers' ? rewriteProvider(line) : line)
+  }
 
   return {
-    yaml: [...header, ...keptLines].join('\n') + '\n',
+    yaml: header + (keptLines.length ? keptLines.join('\n') + '\n' : ''),
     copiedProviders,
     hasProxiesOrProviders,
   }
@@ -349,7 +358,7 @@ export function discoverClashSourceYamlCandidates({
       const base = basename(file).toLowerCase()
       const fullConfigBias = base === 'clash-verge.yaml' || base === 'clash-config.yaml' || base === 'mihomo.yaml' ? 1 : 0
       try {
-        const content = readFileFn(file, 'utf8')
+        const content = readFileFn === readFileSync ? readProxyYaml(file) : readFileFn(file, 'utf8')
         if (yamlHasProxiesOrProviders(content)) {
           verified.push({ file, mtimeMs: st.mtimeMs || 0, fullConfigBias, idx })
         }
@@ -665,7 +674,7 @@ export class IsolatedMihomoSidecar {
       let rawYaml = ''
       let srcMtime = 0
       try {
-        rawYaml = readFileSync(candidateYaml, 'utf8')
+        rawYaml = readProxyYaml(candidateYaml)
         srcMtime = statSync(candidateYaml).mtimeMs || 0
       } catch (err) {
         lastCandidateErr = `读取 Clash 节点配置失败：${err instanceof Error ? err.message : String(err)}`
@@ -674,7 +683,7 @@ export class IsolatedMihomoSidecar {
 
       const candidatePort = await pickPort()
       if (this.startEpoch !== myEpoch) return { ok: false, aborted: true, error: '独立代理内核启动已取消' }
-      const sanitized = sanitizeClashYamlForSidecar(rawYaml, {
+      const sanitized = prepareSidecarYaml(rawYaml, {
         mixedPort: candidatePort,
         sourceDir: dirname(candidateYaml),
         isolatedDir: this.isolatedDir,
@@ -710,7 +719,7 @@ export class IsolatedMihomoSidecar {
       if (attempt > 0) {
         port = await pickPort()
         if (this.startEpoch !== myEpoch) return { ok: false, aborted: true, error: '独立代理内核启动已取消' }
-        const reSanitized = sanitizeClashYamlForSidecar(selectedRawYaml, {
+        const reSanitized = prepareSidecarYaml(selectedRawYaml, {
           mixedPort: port,
           sourceDir: dirname(selectedYaml),
           isolatedDir: this.isolatedDir,
@@ -866,21 +875,26 @@ export class IsolatedMihomoSidecar {
 
   async #selectInitialNode({ preferredNode, nodePriority, disabledNodes, reqFn }) {
     try {
-      const state = await this.getClashState({ reqFn })
+      const selection = { preferredNode, nodePriority, disabledNodes }
+      const state = await this.getClashState({ reqFn, selection })
       if (!state.available) return
-      const nodeNames = new Set(state.nodes.map((n) => n.name))
-      const disabled = new Set(disabledNodes || [])
-      const candidates = []
-      if (preferredNode && nodeNames.has(preferredNode) && !disabled.has(preferredNode)) {
-        candidates.push(preferredNode)
+      let chosen = state.chosen
+      if (chosen === undefined) {
+        const nodeNames = new Set(state.nodes.map((n) => n.name))
+        const disabled = new Set(disabledNodes || [])
+        const candidates = []
+        if (preferredNode && nodeNames.has(preferredNode) && !disabled.has(preferredNode)) {
+          candidates.push(preferredNode)
+        }
+        for (const n of (nodePriority || [])) {
+          if (nodeNames.has(n) && !disabled.has(n)) candidates.push(n)
+        }
+        for (const n of state.nodes) {
+          if (!n.isSpecial && !disabled.has(n.name)) candidates.push(n.name)
+        }
+        chosen = candidates[0]
       }
-      for (const n of (nodePriority || [])) {
-        if (nodeNames.has(n) && !disabled.has(n)) candidates.push(n)
-      }
-      for (const n of state.nodes) {
-        if (!n.isSpecial && !disabled.has(n.name)) candidates.push(n.name)
-      }
-      const chosen = candidates[0] || state.activeNode || ''
+      chosen ||= state.activeNode || ''
       if (chosen && chosen !== state.activeNode) {
         const sel = await this.selectNode(chosen, { reqFn })
         if (sel.ok) this.activeNode = chosen
@@ -894,11 +908,13 @@ export class IsolatedMihomoSidecar {
     if (!this.isRunning()) return { ok: false, error: '插件独立代理内核未运行' }
     if (!nodeName) return { ok: false, error: '未指定节点名称' }
     try {
-      const res = await reqFn(this.controller, '/proxies/GLOBAL', {
+      const controller = this.controller
+      const res = await reqFn(controller, '/proxies/GLOBAL', {
         method: 'PUT',
         body: { name: nodeName },
         timeoutMs: 3000,
       })
+      if (this.controller !== controller || !this.isRunning()) return { ok: false, error: '切换期间独立代理状态已改变。' }
       if (res.status === 204 || res.status === 200) {
         this.activeNode = nodeName
         return { ok: true, node: nodeName }
@@ -910,7 +926,7 @@ export class IsolatedMihomoSidecar {
   }
 
   /** Read isolated sidecar state in the exact same shape as doctor/clash.js getClashState(). */
-  async getClashState({ reqFn = this.deps.mihomoRequest ?? mihomoRequest } = {}) {
+  async getClashState({ reqFn = this.deps.mihomoRequest ?? mihomoRequest, selection } = {}) {
     if (!this.isRunning()) {
       return {
         available: false,
@@ -927,12 +943,16 @@ export class IsolatedMihomoSidecar {
       }
     }
     try {
-      const proxiesRes = await reqFn(this.controller, '/proxies', { timeoutMs: 3000 })
-      if (proxiesRes.status !== 200 || !proxiesRes.json?.proxies) {
+      const controller = this.controller
+      const { status, snapshot, proxiesMap } = await readSidecarNodes(reqFn, controller, { acp: true, selection })
+      if (this.controller !== controller || !this.isRunning()) {
+        throw new Error('读取期间独立代理状态已改变。')
+      }
+      if (status !== 200 || (!snapshot && !Array.isArray(proxiesMap?.GLOBAL?.all))) {
         return {
           available: false,
           isolated: true,
-          error: `读取独立代理内核状态失败（HTTP ${proxiesRes.status ?? 0}）`,
+          error: `读取独立代理内核状态失败（HTTP ${status ?? 0}）`,
           groups: [],
           group: 'GLOBAL',
           activeNode: null,
@@ -943,9 +963,9 @@ export class IsolatedMihomoSidecar {
           tunEnabled: false,
         }
       }
-      const proxiesMap = proxiesRes.json.proxies
-      const nodes = extractSidecarNodes(proxiesMap)
-      const activeNode = proxiesMap.GLOBAL?.now ? String(proxiesMap.GLOBAL.now) : this.activeNode
+      const nodes = snapshot?.nodes ?? extractSidecarNodes(proxiesMap)
+      const selected = snapshot ? snapshot.activeNode : proxiesMap.GLOBAL?.now
+      const activeNode = selected ? String(selected) : this.activeNode
       this.activeNode = activeNode
       return {
         available: true,
@@ -958,10 +978,11 @@ export class IsolatedMihomoSidecar {
         proxyProtocol: 'http',
         mode: 'global',
         tunEnabled: false,
-        groups: [{ name: 'GLOBAL', type: 'Selector', now: activeNode, all: nodes.map((n) => n.name) }],
+        groups: [{ name: 'GLOBAL', type: 'Selector', now: activeNode, all: snapshot?.names ?? nodes.map((n) => n.name) }],
         group: 'GLOBAL',
         activeNode,
         nodes,
+        ...(selection && snapshot ? { chosen: snapshot.chosen } : {}),
       }
     } catch (err) {
       return {
@@ -1016,8 +1037,8 @@ export class IsolatedMihomoSidecar {
       if (!force && srcYaml === this.sourceYamlPath && mtime > 0 && mtime === this.sourceMtimeMs) {
         return { ok: true, reloaded: false, activeNode: this.activeNode }
       }
-      const rawYaml = readFileSync(srcYaml, 'utf8')
-      const sanitized = sanitizeClashYamlForSidecar(rawYaml, {
+      const rawYaml = readProxyYaml(srcYaml)
+      const sanitized = prepareSidecarYaml(rawYaml, {
         mixedPort: this.port,
         sourceDir: dirname(srcYaml),
         isolatedDir: this.isolatedDir,
