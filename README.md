@@ -16,6 +16,16 @@
 1. 已安装并登录官方 Antigravity CLI（在终端运行 `agy login` 完成 Google 登录）。
 2. 已安装 DeepSeek Harness（Node.js `>= 20.12.0`）。
 
+### 通过 npm 安装
+
+在准备长期存放插件的目录中运行以下命令，从 [npm 官方源](https://www.npmjs.com/package/dsh-acp-yulia) 安装指定版本。
+
+```sh
+npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-acp-yulia@5.11.0
+```
+
+在 DSH「设置 → 插件 → 添加插件」中填入 `dsh-plugins/node_modules/dsh-acp-yulia` 的绝对路径，启用并热重载。与下方安装方式任选一种即可。
+
 ### 方式一：一键命令安装（推荐）
 
 在终端运行以下命令即可安装到 DSH 桌面版（默认 profile 为 `desktop`）：

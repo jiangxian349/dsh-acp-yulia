@@ -61,7 +61,15 @@ Routes live in the local config file, not in the repository. Chat, tool transpor
 
 ## Install
 
-Install from the repository URL. Add this dependency, and add `dsh-acp-yulia` to `dsh.profile.bundles`:
+To use the [npm package](https://www.npmjs.com/package/dsh-acp-yulia), run the following command in a persistent folder.
+
+```sh
+npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-acp-yulia@5.11.0
+```
+
+Add the absolute path of `dsh-plugins/node_modules/dsh-acp-yulia` in DSH Settings → Plugins, enable the plugin and hot reload it. Keep only one installation of this plugin enabled.
+
+For a GitHub installation, add this dependency and include `dsh-acp-yulia` in `dsh.profile.bundles`.
 
 ```json
 "dsh-acp-yulia": "github:jiangxian349/dsh-acp-yulia"

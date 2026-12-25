@@ -1,6 +1,6 @@
 # 公开时守住的边界
 
-仓库在 GitHub 上公开（衍生自 MIT 上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)）。别人用 `github:jiangxian349/dsh-acp-yulia` 安装时，读的是仓库根目录的 `package.json`，其中的入口指向 `antigravity-acp/`。本机开发可用 `link:` 指到仓库根目录或 `antigravity-acp/`。包名是 `dsh-acp-yulia`，没有 `"private": true`，尚未执行 `npm publish`。
+项目衍生自 MIT 上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)，在 GitHub 和 [npm](https://www.npmjs.com/package/dsh-acp-yulia) 公开发布。两种安装方式均使用仓库根目录的 `package.json`，入口指向 `antigravity-acp/`。本机开发可用 `link:` 指到仓库根目录或 `antigravity-acp/`。
 
 许可证是 [MIT](../LICENSE)。
 
@@ -29,7 +29,7 @@ dsh-acp-yulia → <clone> 或 <clone>/antigravity-acp
 
 不要把 `antigravity-acp/` 改名或搬走，除非同时改掉 profile 里的 `link:` 和根目录 `package.json` 的入口。只改 profile 的 `package.json` 文本、却不重新安装，插件管理器不会跟着走。
 
-## 还没做的事
+## 发布校验
 
-- 包名是 `dsh-acp-yulia`，尚未发布到 npm；发布前再确认一次名字没被占用。
+- 首次公开发布的 npm 版本为 [5.11.0](https://www.npmjs.com/package/dsh-acp-yulia/v/5.11.0)。发布使用 [GitHub Release](https://github.com/jiangxian349/dsh-acp-yulia/releases/tag/v5.11.0) 中相同的 TGZ。可将从 npm 下载的 TGZ 与该版本的 `SHA256SUMS.txt` 核对。
 - `peerDependencies` 先不写。本插件没有直接 `import` `@deepseek-ai/*`，这些依赖由 DSH 在运行时注入。上架插件列表时再按那个列表的要求补。
