@@ -1,6 +1,8 @@
 # dsh-acp-yulia 项目文档
 
-> 版本：**5.11.0**（2026-12-25）· 基于上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）衍生维护
+Windows x64 的 Release ZIP 和 npm 包内置经校验的 Rust Node-API 内核。GitHub 源码安装默认走 JS 兼容路径。参阅[原生构建、回退与复测](../RUST.md)。6.0.0 的验收使用离线模拟 CLI 和真实 DSH 宿主库，既有实机说明保留作历史参考。
+
+> 版本：**6.0.0**（2026-12-26）· 基于上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）衍生维护
 >
 > 适用：DeepSeek Harness（DSH）桌面版 / Host 插件；官方 Antigravity CLI（本文实机验证基于 `agy 1.6.1`）。
 > 本文包含项目说明与分版本的**代码索引**，覆盖架构、模块符号索引、集成接口、环境变量、模型发现、提示词投递、配置、排障与测试。独立更新日志维护于 [CHANGELOG.md](../CHANGELOG.md)；早期 SSH 阶段设计稿见 [architecture.md](architecture.md)、[configuration.md](configuration.md)、[decisions.md](decisions.md)，冲突处以本文和 `CHANGELOG.md` 为准。
@@ -33,7 +35,7 @@
 
 ## 3. 目录结构与代码索引
 
-**v5.11.0 常用入口**
+**v6.0.0 常用入口**
 
 | 任务 | 代码 |
 | --- | --- |

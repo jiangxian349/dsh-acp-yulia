@@ -1,6 +1,6 @@
-# dsh-acp-yulia · 6.0.0-rc.1
+# dsh-acp-yulia · 6.0.0
 
-这是可单独安装的 Rust 候选版，使用原插件的标识和配置文件。当前提供 Windows x64 预编译包。其他平台可在目标机器编译，或者使用随包提供的 JavaScript 兼容实现。未对其他平台的原生构建做验收。
+这是可单独安装的 Rust 版本，使用原插件的标识和配置文件。当前提供 Windows x64 预编译包。其他平台可在目标机器编译，或者使用随包提供的 JavaScript 兼容实现。未对其他平台的原生构建做验收。
 
 ## 安装与回退
 
@@ -11,7 +11,7 @@
 5. 回退时切回原目录并热重载即可。请保留原有 `~/.dsh/antigravity-acp.local.json`。不会迁移或删除账号、登录态和节点配置。
 
 ```powershell
-npm install --offline --ignore-scripts --no-audit --no-fund --prefix ./dsh-rust ./dsh-acp-yulia-6.0.0-rc.1.tgz
+npm install --offline --ignore-scripts --no-audit --no-fund --prefix ./dsh-rust ./dsh-acp-yulia-6.0.0.tgz
 # 插件根目录为 ./dsh-rust/node_modules/dsh-acp-yulia
 ```
 
@@ -47,14 +47,14 @@ $env:DSH_YULIA_ENGINE = 'js'
 npm test
 ```
 
-在新的 PowerShell 进程中运行打包。需要可用的 Cargo 本机目标依赖和含标准库版权说明的 Rust 工具链。源码根目录的 `npm pack` 仅用于开发检查，正式候选包使用以下命令。
+在新的 PowerShell 进程中运行打包。需要可用的 Cargo 本机目标依赖和含标准库版权说明的 Rust 工具链。源码根目录的 `npm pack` 仅用于开发检查，发布包使用以下命令。
 
 ```powershell
 npm ci --ignore-scripts --prefix tools/bundle
 npm run pack:rust
 ```
 
-输出位于 `dist/perf-rust/release/`。运行包内含编译后的入口、前端、语言包、图标、单个平台的内核和第三方声明。插件目录原有的 DLL 即使被 Windows 锁定，也不会进入新包。源码、单元测试和测量脚本在独立源码包内。
+输出位于 `dist/perf-rust/release/`。运行包内含编译后的入口、前端、语言包、图标、单个平台的内核和第三方声明。插件目录原有的 DLL 即使被 Windows 锁定，也不会进入新包。源码、单元测试和测量脚本在 GitHub 的对应版本标签内。
 
 ## 配对复测
 
@@ -74,9 +74,9 @@ node tools/perf/turn-isolation.mjs . dist/perf-rust/isolation.json 1000
 
 `DSH_YULIA_ENGINE` 默认 `auto`。指定 `rust` 会在加载失败时直接报错，指定 `js` 可复核兼容实现。测试只设置当前进程及其子进程的环境，关闭该 PowerShell 即可还原。不要把测试用的隔离环境用于日常登录。
 
-## 复核候选包
+## 复核发布包
 
-在独立的 PowerShell 中运行，每种引擎使用独立进程。设置 `$baseline` 为上文的旧版目录，`$installed` 为已安装的候选包根目录。脚本只针对本机测试数据。需要 Node.js 24，使用设置页面测试时需另备 Playwright Core、React 与 Chromium，详见 `tools/perf`。
+在独立的 PowerShell 中运行，每种引擎使用独立进程。设置 `$baseline` 为上文的旧版目录，`$installed` 为已安装的发布包根目录。脚本只针对本机测试数据。需要 Node.js 24，使用设置页面测试时需另备 Playwright Core、React 与 Chromium，详见 `tools/perf`。
 
 ```powershell
 pwsh -NoProfile -File tools/perf/audit/run.ps1 -Engine rust -Strict

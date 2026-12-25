@@ -31,5 +31,7 @@ dsh-acp-yulia → <clone> 或 <clone>/antigravity-acp
 
 ## 发布校验
 
+自 6.0.0 起，Windows x64 发布包用 npm run pack:rust 生成，校验后将同一份 TGZ 分发至 GitHub Release 与 npm。仓库中的源码不带二进制。打包流程见 [RUST.md](../RUST.md)。
+
 - 首次公开发布的 npm 版本为 [5.11.0](https://www.npmjs.com/package/dsh-acp-yulia/v/5.11.0)。发布使用 [GitHub Release](https://github.com/jiangxian349/dsh-acp-yulia/releases/tag/v5.11.0) 中相同的 TGZ。可将从 npm 下载的 TGZ 与该版本的 `SHA256SUMS.txt` 核对。
 - `peerDependencies` 先不写。本插件没有直接 `import` `@deepseek-ai/*`，这些依赖由 DSH 在运行时注入。上架插件列表时再按那个列表的要求补。

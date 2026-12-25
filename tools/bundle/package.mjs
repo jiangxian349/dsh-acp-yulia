@@ -54,7 +54,7 @@ for (const path of files) {
   if (path.endsWith('.md')) {
     // The runtime archive omits source-only files and large guide images.
     // Keep those links usable against the corresponding stable docs.
-    const ref = folder === 'chatgpt' ? 'v1.4.0' : 'v5.11.0'
+    const ref = 'v' + pkg.version
     const base = 'https://github.com/jiangxian349/' + pkg.name
     const markdown = readFileSync(path, 'utf8').replace(
       /\]\((?:\.\.\/)?((?:docs\/|tools\/|scripts\/|antigravity-acp\/package\.json)[^)\s]*)\)/g,

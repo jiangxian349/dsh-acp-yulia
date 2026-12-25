@@ -1,10 +1,10 @@
 # dsh-acp-yulia (Antigravity ACP)
 
-> **Local Rust candidate 6.0.0-rc.1**. Use the extracted package root and reload the plugin. Keep the stable install for rollback. Both versions share the same plugin ID. The public download links below refer to stable builds. See [build and verification notes](RUST.md).
+> **Rust 6.0.0**. Install the npm package or release ZIP for the prebuilt Windows x64 kernel. A Git checkout uses the JavaScript fallback until you build the native library. Enable one copy, then hot reload in DSH. See [installation and rollback](RUST.md).
 
 [中文](README.md)
 
-> **Updated 2026-12-25 (v5.11.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).
+> **Updated 2026-12-26 (v6.0.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).
 >
 > **Upstream Attribution:** `dsh-acp-yulia` is a Windows-first fork of [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp) (MIT License, branched from commit `7ea843d`). Original MIT copyright and commit history are preserved. Major additions include zero-config native Windows `agy` launch, standalone isolated Mihomo/custom proxy with zero-restart hot switching, first-response stall watchdog & L1–L4 auto-repair, dynamic model/effort discovery, per-step usage diffing, in-band ACP `/usage` quota, Chinese UI/errors, and cross-machine Windows portability hardening.
 
@@ -66,7 +66,7 @@ Routes live in the local config file, not in the repository. Chat, tool transpor
 To use the [npm package](https://www.npmjs.com/package/dsh-acp-yulia), run the following command in a persistent folder.
 
 ```sh
-npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-acp-yulia@5.11.0
+npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-acp-yulia@6.0.0
 ```
 
 Add the absolute path of `dsh-plugins/node_modules/dsh-acp-yulia` in DSH Settings → Plugins, enable the plugin and hot reload it. Keep only one installation of this plugin enabled.
@@ -77,7 +77,7 @@ For a GitHub installation, add this dependency and include `dsh-acp-yulia` in `d
 "dsh-acp-yulia": "github:jiangxian349/dsh-acp-yulia"
 ```
 
-The same spec is `dsh plugin --profile <profile> add github:jiangxian349/dsh-acp-yulia`. The desktop profile is named `desktop`, not `web`. Alternatively, [download the 5.11.0 ZIP](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v5.11.0/dsh-acp-yulia-5.11.0.zip), extract it and add the directory containing `package.json` and `antigravity-acp/`. Hot reload the plugin in DSH after installation.
+The same spec is `dsh plugin --profile <profile> add github:jiangxian349/dsh-acp-yulia`. The desktop profile is named `desktop`, not `web`. Alternatively, [download the 6.0.0 ZIP](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v6.0.0/dsh-acp-yulia-6.0.0.zip), extract it and add the directory containing `package.json` and `antigravity-acp/`. Hot reload the plugin in DSH after installation.
 
 While changing the code locally, point the dependency at the cloned `antigravity-acp/` directory:
 
