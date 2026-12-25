@@ -1,9 +1,9 @@
 # dsh-acp-yulia 项目文档
 
-> 版本：**5.10.1**（2026-12-21）· 基于上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）衍生维护
+> 版本：**5.11.0**（2026-12-25）· 基于上游 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp)（MIT）衍生维护
 >
 > 适用：DeepSeek Harness（DSH）桌面版 / Host 插件；官方 Antigravity CLI（本文实机验证基于 `agy 1.6.1`）。
-> 本文是当前版本的权威说明与**代码索引**（精确到源码文件与行号），覆盖架构、模块符号索引、集成接口、环境变量、模型发现、提示词投递、配置、排障与测试。独立更新日志维护于 [CHANGELOG.md](../CHANGELOG.md)；早期 SSH 阶段设计稿见 [architecture.md](architecture.md)、[configuration.md](configuration.md)、[decisions.md](decisions.md)，冲突处以本文和 `CHANGELOG.md` 为准。
+> 本文包含项目说明与分版本的**代码索引**，覆盖架构、模块符号索引、集成接口、环境变量、模型发现、提示词投递、配置、排障与测试。独立更新日志维护于 [CHANGELOG.md](../CHANGELOG.md)；早期 SSH 阶段设计稿见 [architecture.md](architecture.md)、[configuration.md](configuration.md)、[decisions.md](decisions.md)，冲突处以本文和 `CHANGELOG.md` 为准。
 
 ## 1. 项目是什么
 
@@ -33,7 +33,19 @@
 
 ## 3. 目录结构与代码索引
 
-> 索引基线：**v5.9.0**（commit `e4a54b6`，2026-12-20）。修改核心结构、新增文件或增删关键接口后请同步更新本节行号与说明；版本变更统一记录到独立文件 [CHANGELOG.md](../CHANGELOG.md)。
+**v5.11.0 常用入口**
+
+| 任务 | 代码 |
+| --- | --- |
+| 注册、会话、流式回复 | [apply](../antigravity-acp/index.js#L4539)、[Runtime](../antigravity-acp/index.js#L2253)、[Conversation](../antigravity-acp/index.js#L906)、[Link](../antigravity-acp/index.js#L549)、[SessionStore](../antigravity-acp/index.js#L360) |
+| 模型和上下文窗口 | [ModelCatalog](../antigravity-acp/models-catalog.js#L622)、[resolveContextWindow](../antigravity-acp/index.js#L2190) |
+| 订阅页与额度 | [Panel](../antigravity-acp/client.js#L1757)、[Badge](../antigravity-acp/client.js#L2381)、[applyQuota](../antigravity-acp/quota.js#L681) |
+| 诊断和代理 | [applyDoctor](../antigravity-acp/doctor/index.js#L1536)、[ProxyManager](../antigravity-acp/proxy/manager.js#L50)、[LocalProxyGateway](../antigravity-acp/proxy/gateway.js#L593)、[IsolatedMihomoSidecar](../antigravity-acp/proxy/mihomo-sidecar.js#L539) |
+| 复测 | [离线测试目录](../antigravity-acp/test/)、[性能与生命周期](../tools/perf/README.md) |
+
+本地动态 MCP 端口在首次使用时监听，固定端口和 SSH 线路仍提前准备。默认 Gemini 窗口上限为 512,000 token，可通过配置覆盖。
+
+> 下面 3.1 至 3.6 的详细行号、行数和测试数量保留为历史索引，基线为 [v5.9.0 的源码](https://github.com/jiangxian349/dsh-acp-yulia/tree/e4a54b6/antigravity-acp)。查阅新版时请使用上表或按符号定位。
 
 ### 3.1 仓库布局与运行入口
 

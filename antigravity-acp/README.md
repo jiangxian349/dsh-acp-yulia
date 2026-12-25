@@ -1,6 +1,6 @@
 # dsh-acp-yulia
 
-DeepSeek Harness 插件包（v5.10.2，基于 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp) MIT 上游衍生维护，面向 Windows 开箱即用）。通过官方 `agy acp` 在本机原生或 SSH 上运行 Gemini / Claude；模型和思考档位默认从上游动态发现，内置独立代理与 L1–L4 自动诊断修复，主系统提示词采用带内安全预算，工具在运行 DSH 的机器上执行。项目说明、上游声明、安装方式和许可证在仓库根目录：
+DeepSeek Harness 插件包（v5.11.0，基于 [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp) MIT 上游衍生维护，面向 Windows 开箱即用）。通过官方 `agy acp` 在本机原生或 SSH 上运行 Gemini / Claude；模型和思考档位默认从上游动态发现，内置独立代理与 L1–L4 自动诊断修复，主系统提示词采用带内安全预算，工具在运行 DSH 的机器上执行。项目说明、上游声明、安装方式和许可证在仓库根目录：
 
 - [../README.md](../README.md)
 - [../README.en.md](../README.en.md)

@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-> **Updated 2026-12-21 (v5.10.2):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).
+> **Updated 2026-12-25 (v5.11.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).
 >
 > **Upstream Attribution:** `dsh-acp-yulia` is a Windows-first fork of [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp) (MIT License, branched from commit `7ea843d`). Original MIT copyright and commit history are preserved. Major additions include zero-config native Windows `agy` launch, standalone isolated Mihomo/custom proxy with zero-restart hot switching, first-response stall watchdog & L1–L4 auto-repair, dynamic model/effort discovery, per-step usage diffing, in-band ACP `/usage` quota, Chinese UI/errors, and cross-machine Windows portability hardening.
 
@@ -67,7 +67,7 @@ Install from the repository URL. Add this dependency, and add `dsh-acp-yulia` to
 "dsh-acp-yulia": "github:jiangxian349/dsh-acp-yulia"
 ```
 
-The same spec is `dsh plugin --profile <profile> add github:jiangxian349/dsh-acp-yulia`. The desktop profile is named `desktop`, not `web`. Reload DeepSeek Harness after installing. A page refresh is not enough for host-side changes.
+The same spec is `dsh plugin --profile <profile> add github:jiangxian349/dsh-acp-yulia`. The desktop profile is named `desktop`, not `web`. Alternatively, [download the 5.11.0 ZIP](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v5.11.0/dsh-acp-yulia-5.11.0.zip), extract it and add the directory containing `package.json` and `antigravity-acp/`. Hot reload the plugin in DSH after installation.
 
 While changing the code locally, point the dependency at the cloned `antigravity-acp/` directory:
 

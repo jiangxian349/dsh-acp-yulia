@@ -5,7 +5,7 @@
 [快速安装](#快速安装) · [核心亮点](#核心亮点) · [可选配置](#可选配置) · [常见问题](#常见问题) · [完整技术文档](docs/project-guide.md) · [更新日志](CHANGELOG.md) · [English](README.en.md)
 
 > **把官方 Antigravity CLI（`agy`）里的 Gemini / Claude 模型直接接入 DeepSeek Harness（DSH），Windows 零配置开箱即用。**  
-> 模型请求由官方进程发出，文件读写、终端与代码工具全部留在你自己的电脑上运行。
+> 默认在本机启动官方 `agy`。选择 SSH 模式时，插件会建立 SSH 连接，在远端启动 `agy`，通过反向隧道将 DSH 工具调用送回运行 DSH 的机器。
 
 ---
 
@@ -27,14 +27,14 @@ dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia
 如需安装指定 Release 版本：
 
 ```bash
-dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v5.10.2
+dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v5.11.0
 ```
 
 > 如果你使用的是其他 profile，把命令里的 `desktop` 替换成你的 profile 名称即可。
 
 ### 方式二：在 DSH 桌面端安装
 
-- 打开 DSH **设置 → 插件（Plugins）→ 添加插件（Add plugin）**，填入 `github:jiangxian349/dsh-acp-yulia`（或从 [Releases](https://github.com/jiangxian349/dsh-acp-yulia/releases) 下载压缩包解压后选择本地目录）。
+- 打开 DSH **设置 → 插件（Plugins）→ 添加插件（Add plugin）**，填入 `github:jiangxian349/dsh-acp-yulia`。也可以[下载 5.11.0 安装包](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v5.11.0/dsh-acp-yulia-5.11.0.zip)，解压后选择同时包含 `package.json` 和 `antigravity-acp/` 的目录。
 - 也可以直接在 DSH 对话框中让 AI 助手帮你安装：`帮我安装插件 github:jiangxian349/dsh-acp-yulia`。
 
 <details>
@@ -59,7 +59,7 @@ dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v5.10.2
 
 ### 生效方式
 
-安装或更新完成后，**完全重新加载 / 重启 DSH**（仅刷新网页不够）。重启后无需任何额外配置，直接在模型下拉菜单中选择 Gemini / Claude 即可开始对话。
+安装或更新完成后，在 DSH 的插件管理中**热重载插件**。等待模型列表更新后，在下拉菜单中选择 Gemini 或 Claude。
 
 ---
 
@@ -68,8 +68,9 @@ dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v5.10.2
 | 特性 | 说明 |
 | --- | --- |
 | **Windows 开箱即用** | 自动识别本机 `agy.exe` / `agy.cmd`，兼容中文与空格路径，无需 Git Bash，零配置直连；同时也保留远端 SSH 路线。 |
-| **独立代理，免开系统代理** | 内置本地代理网关，支持 **独享 Mihomo 节点 / 借用后台 Clash / 自定义 HTTP & SOCKS5 / 直连** 4 种模式，设置页零重启热切换，不影响电脑其他软件。 |
+| **独立代理，免开系统代理** | 支持独享 Mihomo 节点、借用后台 Clash、自定义代理、直连和自动检测。节点列表可搜索、测速和排序。 |
 | **卡死与报错自动修复** | 发消息后默认 45 秒无输出或遇到网络/地区/节点错误时，自动触发诊断修复、切换节点并无感重试，告别干等。 |
+| **订阅面板** | 连接诊断和额度常驻。按需展开排查日志、代理设置、模型列表和连接详情。长列表只渲染可见区域及附近节点。 |
 | **模型与思考强度自动同步** | 启动时自动向官方 `agy` 探测最新可用模型与思考档位，无需手动维护列表，设置页可一键刷新。 |
 | **实时额度显示** | 输入框旁实时显示 5 小时与每周订阅额度，点击徽章即可强制刷新，全程无弹窗打扰。 |
 | **长对话更稳** | 默认锁定安全上下文窗口（Gemini 默认 512K 阈值），空闲回收后自动恢复原会话，文件与代码工具始终在本机执行。 |
@@ -117,7 +118,7 @@ dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v5.10.2
 ## 常见问题
 
 - **安装后模型列表里看不到 Gemini / Claude？**  
-  请确认已**重启 DSH**（仅刷新页面不会加载 Host 侧插件），并在终端执行过 `agy login`。
+  请确认已在 DSH 中**热重载插件**（仅刷新页面不会加载 Host 侧插件），并在终端执行过 `agy login`。
 - **不想开 Windows 系统代理，怎么让插件走代理？**  
   打开 DSH 设置中的插件面板，直接选择「独享 Mihomo」「借用 Clash」或填写自定义 HTTP / SOCKS5 代理地址，即时生效无需重启。
 - **之前用过上游 `dsh-antigravity-acp`，切过来需要重新配置吗？**  
@@ -139,7 +140,7 @@ npm run test:real:soak  # 真实环境长时/并发/恢复压测
 | 文档 | 说明 |
 | --- | --- |
 | [docs/project-guide.md](docs/project-guide.md) | 完整项目技术文档（架构、代理、诊断修复、上下文与排障） |
-| [CHANGELOG.md](CHANGELOG.md) | 全部版本更新记录（当前 **v5.10.2**） |
+| [CHANGELOG.md](CHANGELOG.md) | 全部版本更新记录（当前 **v5.11.0**） |
 | [docs/publishing.md](docs/publishing.md) | 公开仓库边界与发布说明 |
 
 ---
