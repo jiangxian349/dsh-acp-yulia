@@ -319,17 +319,26 @@ async function handlePrompt(id, params) {
     const server = config.mcpServers?.[0]
     if (!server) throw new Error('no mcp server configured for session')
     const headers = Object.fromEntries((server.headers ?? []).map((h) => [h.name, h.value]))
+    const ptc = tool[1] === 'run_code' && text.includes('KW_DSH_PTC')
     const skipList = text.includes('KW_NO_PRELIST')
     if (!skipList) {
       const list = await mcpCall(server.url, headers, 'tools/list', {})
       const names = (list?.result?.tools ?? []).map((t) => t.name)
       log(`mcp tools/list session=${sessionId} -> ${JSON.stringify(names)}`)
+      if (ptc) {
+        const required = list.result.tools.find(entry => entry.name === 'run_code')?.inputSchema?.required
+        if (!required?.includes('code') || !required.includes('description') || !text.includes('Double n')) {
+          throw Error('Missing run_code schema or tools:sdk')
+        }
+      }
     }
     const call = await mcpCall(
       server.url,
       headers,
       'tools/call',
-      { name: tool[1], arguments: { probe: true } },
+      { name: tool[1], arguments: ptc
+        ? { code: 'inspect(await tools.double({ n: 461 }))', description: 'Double the test number' }
+        : { probe: true } },
       { onNotification: (note) => handleMcpNotification(server, headers, note) },
     )
     const body = (call?.result?.content ?? []).map((b) => b.text).join(' ')

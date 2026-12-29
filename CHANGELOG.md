@@ -6,10 +6,17 @@
 > 1. 日常开发改动先追加到下方 `## [Unreleased]`，按 `新增 / 优化 / 修复 / 文档 / 维护` 分类并注明涉及文件与验证结果。
 > 2. 发版时将 `[Unreleased]` 切换为 `## x.y.z — YYYY-MM-DD`，同步更新根 [package.json](package.json) 与 [antigravity-acp/package.json](antigravity-acp/package.json) 的 `version`，并在需要时更新 [docs/project-guide.md](docs/project-guide.md) 的代码索引。
 
+## 6.2.0 — 2026-12-29
+
+- **新增** 在「Antigravity 订阅 → 模型列表」按模型勾选、全选或清空。选择保存在本地，按提供商和模型 ID 区分。菜单通过 DSH 的 `llm/models-updated` 事件刷新。涉及 `antigravity-acp/client.js`、`antigravity-acp/model-visibility.js`、`antigravity-acp/index.js` 和 `antigravity-acp/doctor/index.js`。
+- **兼容** 优先使用 DSH 0.4 的 `remote:session` 服务，保留旧版入口。
+- **验证** 使用 DSH 0.4.0-rc.1 宿主库与模拟上游验证主菜单、辅助模型、热重载及工具回传。离线面板测试覆盖连续点击、保存失败、响应丢失和窄屏布局。
+
 ## 版本总览
 
 | 版本 | 日期 | Git 标记 / 提交 | 核心摘要 |
 | --- | --- | --- | --- |
+| `6.2.0` | 2026-12-29 | `v6.2.0` | 按线路勾选模型，联动 DSH 主菜单和辅助模型列表，适配 0.4 系列 |
 | `6.1.0` | 2026-12-26 | `v6.1.0` | 一键导出本机诊断日志，按线路记录 ACP、工具回传和重试状态 |
 | `6.0.0` | 2026-12-26 | `v6.0.0` | Rust 原生内核、JS 兼容模式、历史复用、取消隔离、工具重试与传输保护 |
 | `5.11.0` | 2026-12-25 | `v5.11.0` | 订阅面板适配窄屏和大型节点列表，修复会话、额度、代理并发和卸载清理问题 |

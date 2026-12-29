@@ -1,10 +1,10 @@
 # dsh-acp-yulia (Antigravity ACP)
 
-> **Rust 6.1.0**. Install the npm package or release ZIP for the prebuilt Windows x64 kernel. A Git checkout uses the JavaScript fallback until you build the native library. Enable one copy, then hot reload in DSH. See [installation and rollback](RUST.md).
+> **Rust 6.2.0**. The GitHub Release ZIP and TGZ include the Windows x64 kernel. A Git checkout uses the JavaScript fallback until you build the native library. Enable one copy, then hot reload in DSH. See [installation and rollback](RUST.md).
 
 [中文](README.md)
 
-> **Updated 2026-12-26 (v6.1.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).
+> **Updated 2026-12-29 (v6.2.0):** The detailed current documentation is maintained in Chinese at [docs/project-guide.md](docs/project-guide.md); see also [CHANGELOG.md](CHANGELOG.md).
 >
 > **Upstream Attribution:** `dsh-acp-yulia` is a Windows-first fork of [`angusggsimid/dsh-antigravity-acp`](https://github.com/angusggsimid/dsh-antigravity-acp) (MIT License, branched from commit `7ea843d`). Original MIT copyright and commit history are preserved. Major additions include zero-config native Windows `agy` launch, standalone isolated Mihomo/custom proxy with zero-restart hot switching, first-response stall watchdog & L1–L4 auto-repair, dynamic model/effort discovery, per-step usage diffing, in-band ACP `/usage` quota, Chinese UI/errors, and cross-machine Windows portability hardening.
 
@@ -65,10 +65,10 @@ Routes live in the local config file, not in the repository. Chat, tool transpor
 
 ## Install
 
-To use the [npm package](https://www.npmjs.com/package/dsh-acp-yulia), run the following command in a persistent folder.
+To install the release TGZ with npm, run the following command in a persistent folder.
 
 ```sh
-npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-acp-yulia@6.1.0
+npm install --ignore-scripts --no-audit --no-fund --prefix ./dsh-plugins --save-exact https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v6.2.0/dsh-acp-yulia-6.2.0.tgz
 ```
 
 Add the absolute path of `dsh-plugins/node_modules/dsh-acp-yulia` in DSH Settings → Plugins, enable the plugin and hot reload it. Keep only one installation of this plugin enabled.
@@ -79,7 +79,7 @@ For a GitHub installation, add this dependency and include `dsh-acp-yulia` in `d
 "dsh-acp-yulia": "github:jiangxian349/dsh-acp-yulia"
 ```
 
-The same spec is `dsh plugin --profile <profile> add github:jiangxian349/dsh-acp-yulia`. The desktop profile is named `desktop`, not `web`. Alternatively, [download the 6.1.0 ZIP](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v6.1.0/dsh-acp-yulia-6.1.0.zip), extract it and add the directory containing `package.json` and `antigravity-acp/`. Hot reload the plugin in DSH after installation.
+The same spec is `dsh plugin --profile <profile> add github:jiangxian349/dsh-acp-yulia`. The desktop profile is named `desktop`, not `web`. Alternatively, [download the 6.2.0 ZIP](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v6.2.0/dsh-acp-yulia-6.2.0.zip), extract it and add the directory containing `package.json` and `antigravity-acp/`. Hot reload the plugin in DSH after installation.
 
 While changing the code locally, point the dependency at the cloned `antigravity-acp/` directory:
 
@@ -97,6 +97,8 @@ While changing the code locally, point the dependency at the cloned `antigravity
 ```
 
 Install dependencies in the profile, then reload DeepSeek Harness. A page refresh is not enough for host-side changes.
+
+In **Settings → Antigravity subscription → 模型列表**, check the models you want to see in DSH. Changes are saved locally. Hiding the active model keeps the current chat and pending tool calls intact. Each provider has its own selection. By default all models appear. After filtering a provider, select newly discovered models here to show them. **清空** hides every model from this plugin. **全选** restores automatic discovery.
 
 ## Configure
 

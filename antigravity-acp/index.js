@@ -4858,6 +4858,7 @@ function createAdapter(runtime) {
       return { width: image.width || 1, height: image.height || 1, maxBytes: 4_000_000 }
     },
     async listModels(provider) {
+      if (runtime.doctor.visibility.hidden(route.provider)) return []
       if (canProbe()) {
         if (!runtime.catalog.hasModels()) {
           await runtime.refreshModels({ reason: 'listModels-cold' }).catch(() => {})
@@ -4865,7 +4866,7 @@ function createAdapter(runtime) {
           void runtime.refreshModels({ reason: 'listModels-stale' }).catch(() => {})
         }
       }
-      return runtime.catalog.list().map((entry) => ({
+      return runtime.catalog.list().filter(entry => runtime.doctor.visibility.allows(route.provider, entry.id)).map((entry) => ({
         provider,
         id: entry.id,
         name: entry.name,

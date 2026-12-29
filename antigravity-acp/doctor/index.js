@@ -8,7 +8,8 @@
  *   + Clash priority failover) -> L3 (agy auth status, hint-only) -> L4 (ACP front process).
  * - Single-flight lock, node quarantine, switch budget, and cooldown prevent repair storms.
  */
-import { doctorConfig, proxyConfig, routes, saveDoctorConfig, saveProxyConfig } from '../deployment.js'
+import { doctorConfig, proxyConfig, readLocalConfig, routes, saveDoctorConfig, saveProxyConfig, writeLocalConfig } from '../deployment.js'
+import { ModelVisibility } from '../model-visibility.js'
 import { invalidateQuotaCache } from '../quota.js'
 import { maskProxyUrl, parseUpstreamUrl, probeProxyProtocol } from '../proxy/gateway.js'
 import { checkAgyAuth, resolveAgyBinary } from './auth.js'
@@ -339,6 +340,17 @@ export class Doctor {
   constructor(ctx, runtimes = [], deps = {}) {
     this.ctx = ctx
     this.runtimes = runtimes
+    this.visibility = new ModelVisibility({
+      initial: readLocalConfig().visibleModels,
+      catalog: () => new Map(runtimes.filter(rt => rt.route?.provider && rt.catalog)
+        .map(rt => [rt.route.provider, rt.catalog.list().map(model => model.id)])),
+      save: visibleModels => writeLocalConfig({ visibleModels }),
+      notify: provider => {
+        this.statusRead = null
+        try { ctx.emit?.('llm/models-updated', provider) } catch { /* host may be unloading */ }
+      },
+      stopped: () => this.disposed,
+    })
     this.events = new BridgeLog()
     this.deps = deps
     this.proxyManager = deps.proxyManager ?? null
@@ -674,6 +686,7 @@ export class Doctor {
       runtime: primary,
       runtimes: runtimeSnapshots,
       models,
+      modelVisibility: this.visibility.snapshot(),
       modelsMeta: primary?.modelsMeta ?? null,
       lastReport: this.lastReport,
       history: this.history,
@@ -1510,6 +1523,7 @@ export class Doctor {
       changed: anyChanged,
       error: anyOk ? null : firstError,
       models,
+      modelVisibility: this.visibility.snapshot(),
       modelsMeta: snapshots[0]?.modelsMeta ?? null,
       results,
     }
@@ -1544,6 +1558,7 @@ export function applyDoctor(ctx, doctor) {
     if (typeof connection?.fetch?.register !== 'function') return
 
     scoped.effect(() => connection.fetch.register(logRoute(doctor)))
+    scoped.effect(() => connection.fetch.register(doctor.visibility.route('/api/agy-doctor/models/visibility')))
     const routesDef = [
       {
         path: '/api/agy-doctor/providers',

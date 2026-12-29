@@ -1852,26 +1852,126 @@ window.__ModuleLoader__.load({
     let modelDirectoriesForPanel
     const mainSession = state => Object.values(state?.byId ?? {}).find(s => s.retainedBy?.mainView > 0)?.id
     const noSession = () => undefined
-    function Models({ models, useSessions = noSession }) {
+    function Models({ models, useSessions = noSession, visibility }) {
       const sessionId = useSessions(mainSession)
       let store
       try { if (sessionId) store = modelDirectoriesForPanel?.directoryFor(sessionId)?.store } catch {}
       const subscribe = React.useCallback(fn => store?.subscribe(fn) ?? (() => {}), [store])
       const read = () => selectionKey(store)
       const current = React.useSyncExternalStore(subscribe, read, read)
-      return h('div', null, models.map(model => h(ModelRow, {
-        key: (model.provider ?? '') + '-' + model.id, model,
-        active: current === (model.provider ?? 'antigravity') + '\u0000' + model.id,
+      const multiple = new Set(models.map(modelProvider)).size > 1
+      return h('div', null, h(ModelActions, { visibility }), models.map(model => h(ModelRow, {
+        key: JSON.stringify([modelProvider(model), model.id]), model, visibility, multiple,
+        active: current === modelProvider(model) + '\u0000' + model.id,
       })))
     }
 
+    // Serialize writes across panel mounts. Replay pending clicks over the last
+    // acknowledgement so a slow response cannot undo a newer selection.
+    const modelListeners = new Set()
+    let modelState = { saved: null, pending: [], error: '' }
+    const modelSnapshot = () => modelState
+    const subscribeModels = fn => { modelListeners.add(fn); return () => modelListeners.delete(fn) }
+    function publishModels(patch) {
+      modelState = { ...modelState, ...patch }
+      for (const fn of modelListeners) fn()
+    }
+    function editModels(edit) {
+      const idle = !modelState.pending.length
+      publishModels({ pending: [...modelState.pending, edit], ...(idle ? { error: '' } : {}) })
+      if (idle) void saveModels()
+    }
+    const requestModels = edit => doctorPost('/api/agy-doctor/models/visibility', edit, 'models')
+    function selectionMatches(edit, selected) {
+      if (edit.action === 'set') {
+        const ids = Object.hasOwn(selected, edit.provider) ? selected[edit.provider] : null
+        return (ids?.includes(edit.id) ?? true) === edit.visible
+      }
+      const lists = Object.values(selected)
+      return edit.action === 'all' ? !lists.length : lists.length > 0 && lists.every(ids => !ids.length)
+    }
+    async function saveModels() {
+      while (modelState.pending.length) {
+        const edit = modelState.pending[0]
+        let patch
+        try {
+          const res = await requestModels(edit)
+          if (!res?.ok || !res.modelVisibility) throw new Error(res?.error || '请热重载插件后重试。')
+          patch = { saved: res.modelVisibility }
+        } catch (error) {
+          const message = edit.action === 'read' ? '读取模型选择失败。' : '模型选择保存失败，请刷新确认。'
+          patch = { error: message + (error?.message || '') }
+          if (edit.action !== 'read') {
+            // A lost acknowledgement can still mean the write succeeded.
+            const latest = await requestModels({ action: 'read' }).catch(() => null)
+            if (latest?.ok && latest.modelVisibility) {
+              patch.saved = latest.modelVisibility
+              if (selectionMatches(edit, patch.saved.selected)) delete patch.error
+            }
+          }
+        }
+        publishModels({ ...patch, pending: modelState.pending.slice(1) })
+      }
+    }
+
+    const modelProvider = model => model.provider ?? 'antigravity'
+    function useModelVisibility(models, remote) {
+      const { saved, pending, error } = React.useSyncExternalStore(subscribeModels, modelSnapshot, modelSnapshot)
+      const current = remote && (!saved || remote.revision >= saved.revision) ? remote : saved
+      const allowed = new Map(Object.entries(current?.selected ?? {}).map(([key, ids]) => [key, new Set(ids)]))
+      const checked = model => {
+        const provider = modelProvider(model)
+        let shown = allowed.get(provider)?.has(model.id) ?? true
+        for (const edit of pending) {
+          if (edit.action === 'all' || edit.action === 'none') shown = edit.action === 'all'
+          else if (edit.action === 'set' && edit.provider === provider && edit.id === model.id) shown = edit.visible
+        }
+        return shown
+      }
+      const count = models.filter(checked).length
+      return {
+        count, checked, error, saving: pending.some(edit => edit.action !== 'read'), ready: !!current,
+        summary: count === models.length ? models.length + ' 个模型' : '显示 ' + count + '/' + models.length + ' 个模型',
+      }
+    }
+
+    function ModelActions({ visibility }) {
+      // Only read separately if the expanded panel lacks selection data.
+      React.useEffect(() => {
+        if (!visibility.ready && !modelState.pending.length && !modelState.error) editModels({ action: 'read' })
+      }, [visibility.ready])
+      const button = (action, text) => h('button', {
+        type: 'button', className: 'dsh-agy-btn', style: { fontSize: '12px', padding: '2px 7px' },
+        key: action, title: action === 'all' ? '自动显示现有模型和以后新增的模型' : '仅从菜单中隐藏，保留当前对话',
+        disabled: !visibility.ready, onClick: () => editModels({ action }),
+      }, text)
+      return h('div', null,
+        h('div', { className: 'ya-model-actions' },
+          h('span', { role: 'status' }, !visibility.ready
+            ? visibility.error ? '模型菜单设置不可用' : '正在读取模型菜单设置…'
+            : visibility.saving ? '正在保存…'
+            : visibility.count === 0 ? '已全部隐藏，重新勾选即可恢复。' : '勾选后显示在 DSH 模型菜单，自动保存。'),
+          !visibility.ready && visibility.error
+            ? h('button', { type: 'button', className: 'dsh-agy-btn', onClick: () => editModels({ action: 'read' }) }, '重试')
+            : [button('all', '全选'), button('none', '清空')]),
+        visibility.error && h(NoticeBox, { notice: { kind: 'error', text: visibility.error } }))
+    }
+
     const effortLabels = { xhigh: 'Extra', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', none: 'None' }
-    function ModelRow({ model, active }) {
-      return h('div', { className: 'ya-model' },
-        h('div', null,
-          h('strong', null, model.name),
-          active && h('span', { 'data-current-model': model.id }, '当前'),
-          model.id !== model.name && h('div', { className: 'ya-model-id' }, model.id)),
+    function ModelRow({ model, active, visibility, multiple }) {
+      const checked = visibility.checked(model)
+      const provider = modelProvider(model)
+      const label = multiple ? (model.providerName || provider) + ' · ' + model.name : model.name
+      return h('div', { className: 'ya-model', 'data-hidden': !checked || undefined },
+        h('label', { className: 'ya-model-choice' },
+          h('input', { type: 'checkbox', checked, disabled: !visibility.ready,
+            'aria-label': '在模型菜单中显示 ' + label,
+            onChange: e => editModels({ action: 'set', provider, id: model.id, visible: e.target.checked }) }),
+          h('span', null,
+            h('strong', null, model.name),
+            active && h('span', { 'data-current-model': model.id }, checked ? '当前' : '当前 · 已隐藏'),
+            (multiple || model.id !== model.name) && h('span', { className: 'ya-model-id', style: { display: 'block' } },
+              (multiple ? (model.providerName || provider) + ' · ' : '') + model.id))),
         h('div', { className: 'ya-effort' }, model.efforts?.length ? model.efforts.map(effort => {
           const isDefault = effort === model.defaultEffort
           const label = model.effortLabels?.[effort] || (Object.hasOwn(effortLabels, effort) ? effortLabels[effort] : effort)
@@ -1954,6 +2054,7 @@ window.__ModuleLoader__.load({
             setDoctorState((prev) => ({
               ...(prev ?? {}),
               models: Array.isArray(res.models) ? res.models : (prev?.models ?? []),
+              modelVisibility: res.modelVisibility ?? prev?.modelVisibility,
               modelsMeta: res.modelsMeta ?? prev?.modelsMeta ?? null,
             }))
             const count = Array.isArray(res.models) ? res.models.length : 0
@@ -2050,8 +2151,9 @@ window.__ModuleLoader__.load({
           ? `当前：${clash.activeNode || '-'} · ${doc.doctorEnabled ? '自动修复已开' : '自动修复已关'}`
           : (doc.doctorEnabled ? 'Clash 未连接 · 自动修复已开' : '自动修复已关'))
       const logsSummary = doc.history.length > 0 ? `${doc.history.length} 条记录` : '暂无记录'
-      const modelsSummary = modelsNotice?.text
-        || `${displayModels.length} 个模型${modelsSourceLabel ? ` · ${modelsSourceLabel}` : ''}`
+      const visibility = useModelVisibility(displayModels, doctorState?.modelVisibility)
+      const modelsSummary = modelsNotice?.kind === 'error' ? modelsNotice.text
+        : visibility.summary + (modelsSourceLabel ? ' · ' + modelsSourceLabel : '')
       const warningCount = Array.isArray(proxy?.warnings) ? proxy.warnings.length : 0
       const connSummary = warningCount > 0
         ? `⚠ ${warningCount} 条代理提示`
@@ -2110,7 +2212,7 @@ window.__ModuleLoader__.load({
             action: h('button', { type: 'button', className: 'dsh-agy-btn', onClick: refreshModelsNow,
               disabled: doc.networkBusy }, modelsBusy ? '拉取中…' : '刷新模型'),
           }, h(NoticeBox, { notice: modelsNotice }),
-          displayModels.length ? h(Models, { models: displayModels, useSessions })
+          displayModels.length ? h(Models, { models: displayModels, useSessions, visibility })
             : h('div', { className: 'ya-help' }, modelsBusy ? '正在读取上游模型…' :
               modelsMeta?.lastError ? formatClientApiError(modelsMeta.lastError, 'models') : '尚未获取模型，请刷新模型列表。')),
           h(CollapsibleSection, {
@@ -2239,6 +2341,13 @@ window.__ModuleLoader__.load({
 .dsh-agy-panel .ya-pair > span:first-child, .dsh-agy-panel .ya-caption,
 .dsh-agy-panel .ya-model-id { color: var(--ya-dim) }
 .dsh-agy-panel .ya-caption { margin-bottom: 7px }
+.dsh-agy-panel .ya-model-actions { display: flex; align-items: center; gap: 6px; margin-bottom: 8px }
+.dsh-agy-panel .ya-model-actions > span { flex: 1; min-width: 0; color: var(--ya-dim); overflow-wrap: anywhere }
+.dsh-agy-panel .ya-model-actions button { flex: none; white-space: nowrap }
+.dsh-agy-panel .ya-model-choice { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 158px; cursor: pointer; overflow-wrap: anywhere }
+.dsh-agy-panel .ya-model-choice input { margin: 0; flex: none; width: 15px; height: 15px; cursor: pointer; accent-color: var(--ya-info) }
+.dsh-agy-panel .ya-model-choice input:focus-visible { outline: 2px solid var(--ya-info); outline-offset: 3px }
+.dsh-agy-panel .ya-model[data-hidden] strong, .dsh-agy-panel .ya-model[data-hidden] .ya-effort { color: var(--ya-dim) }
 .dsh-agy-panel .ya-model { padding: 10px 0; border-top: 1px solid var(--ya-line) }
 .dsh-agy-panel .ya-model:last-child { padding-bottom: 0 }
 .dsh-agy-panel .ya-model strong { font-size: 13px; font-weight: 600 }
@@ -2686,13 +2795,12 @@ window.__ModuleLoader__.load({
           }, Badge))
         }
 
-        try {
-          const remote = ctx.get?.('remote.session')
-          if (remote === undefined) install(ctx)
-          else ctx.inject(['remote.session'], install)
-        } catch {
-          install(ctx)
-        }
+        // Scoped services use a colon in DSH 0.4. Keep the 0.3 alias as fallback.
+        const remote = ['remote:session', 'remote.session'].find(key => {
+          try { return ctx.get?.(key) !== undefined } catch { return false }
+        })
+        if (remote && ctx.inject) ctx.inject([remote], install)
+        else install(ctx)
       },
     }
   },

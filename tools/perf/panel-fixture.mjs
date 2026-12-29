@@ -52,7 +52,7 @@ export function fixture({count, scene, fixed}) {
       clash:{available:true,isolated,group:config.clash.group,activeNode,mixedPort:54871,version:'1.19.35',
         groups:[{name:'PROXY',all:names,type:'Selector'},{name:'GLOBAL',all:names,type:'Selector'}],nodes,
         orderedNames:config.clash.nodePriority,disabledNodes:config.clash.disabledNodes},
-      runtime:{engine:scene==='compat'?'js':'rust',mode:'local',agentVersion:'2.0.0',mcpDeferred:true,linkAlive:true},models,modelsMeta:{source:'live-acp'},
+      runtime:{engine:scene==='compat'?'js':'rust',mode:'local',agentVersion:'2.0.0',mcpDeferred:true,linkAlive:true},models,modelVisibility:{revision:0,selected:{}},modelsMeta:{source:'live-acp'},
       lastReport:report,history:[report]}
   }
   const pair=(name,a,b)=>({name,
@@ -118,7 +118,13 @@ export function fixture({count, scene, fixed}) {
   function setup(){
     plugin.factory(()=>React).apply({
       effect:fn=>{cleanup=fn()},
-      get:key=>key==='modelDirectories'?{directoryFor:()=>({store:dir})}:undefined,
+      get(key) {
+        if (key === 'modelDirectories') return {directoryFor:()=>({store:dir})}
+        if (scene === 'models-current' && key === 'remote:session') return {}
+        if (scene === 'models-legacy' && key === 'remote:session') throw Error('legacy service key')
+        if (scene === 'models-legacy' && key === 'remote.session') return {}
+      },
+      inject([key], install) { window.bench.injected = key; install(this) },
       slots:{inject:(_id,fn)=>fn(),register:(meta,value)=>{if(meta.name==='settings.section')Panel=value;else Badge=value}},
     })
     root=renderer.createRoot(el)
@@ -163,7 +169,7 @@ export function fixture({count, scene, fixed}) {
     const row=[...el.querySelectorAll('.dsh-agy-node-row')].find(n=>n.textContent.includes(name))
     return [...row.querySelectorAll('button')].find(n=>n.textContent==='切换'||n.getAttribute('aria-label')==='切换到 '+name)
   }
-  window.bench={mount,exercise,expand,after,log,button,search,toggle,waitFor,select,requests,mock,snapshot,quota,dir,listeners,
+  window.bench={models,mount,exercise,expand,after,log,button,search,toggle,waitFor,select,requests,mock,snapshot,quota,dir,listeners,
     badge(provider,model=models[0].id){
       current.current={provider,model}
       dom.flushSync(()=>{root.render(React.createElement(Badge,{directory:dir})); for(const fn of listeners)fn()})

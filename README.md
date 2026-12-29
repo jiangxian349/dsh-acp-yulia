@@ -1,6 +1,6 @@
 # dsh-acp-yulia
 
-> **Rust 6.1.0**　Windows x64 请使用下方的 npm 包或 Release 安装 ZIP。直接安装 GitHub 源码会使用 JS 兼容模式，可自行编译原生库。请仅启用一个同名插件，切换后热重载。详见[安装与回退](RUST.md)。
+> **Rust 6.2.0**　Windows x64 请使用本版 Release 的 ZIP 或 TGZ 安装包。直接安装 GitHub 源码会使用 JS 兼容模式，可自行编译原生库。请仅启用一个同名插件，切换后热重载。详见[安装与回退](RUST.md)。
 
 [![Release](https://img.shields.io/github/v/release/jiangxian349/dsh-acp-yulia?label=release)](https://github.com/jiangxian349/dsh-acp-yulia/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/platform-Windows%20%7C%20SSH-0078D6)
 
@@ -18,12 +18,12 @@
 1. 已安装并登录官方 Antigravity CLI（在终端运行 `agy login` 完成 Google 登录）。
 2. 已安装 DeepSeek Harness（Node.js `>= 20.12.0`）。
 
-### 通过 npm 安装（推荐）
+### 使用 npm 安装 Release 附件
 
-在准备长期存放插件的目录中运行以下命令，从 [npm 官方源](https://www.npmjs.com/package/dsh-acp-yulia) 安装指定版本。
+在准备长期存放插件的目录中运行以下命令，从 GitHub Release 安装本版 TGZ。
 
 ```sh
-npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-acp-yulia@6.1.0
+npm install --ignore-scripts --no-audit --no-fund --prefix ./dsh-plugins --save-exact https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v6.2.0/dsh-acp-yulia-6.2.0.tgz
 ```
 
 在 DSH「设置 → 插件 → 添加插件」中填入 `dsh-plugins/node_modules/dsh-acp-yulia` 的绝对路径，启用并热重载。与下方安装方式任选一种即可。
@@ -39,14 +39,14 @@ dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia
 如需安装指定 Release 版本：
 
 ```bash
-dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v6.1.0
+dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v6.2.0
 ```
 
 > 如果你使用的是其他 profile，把命令里的 `desktop` 替换成你的 profile 名称即可。
 
 ### 方式二：在 DSH 桌面端安装
 
-- 打开 DSH **设置 → 插件（Plugins）→ 添加插件（Add plugin）**，填入 `github:jiangxian349/dsh-acp-yulia`。也可以[下载 6.1.0 安装包](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v6.1.0/dsh-acp-yulia-6.1.0.zip)，解压后选择同时包含 `package.json` 和 `antigravity-acp/` 的目录。
+- 打开 DSH **设置 → 插件（Plugins）→ 添加插件（Add plugin）**，填入 `github:jiangxian349/dsh-acp-yulia`。也可以[下载 6.2.0 安装包](https://github.com/jiangxian349/dsh-acp-yulia/releases/download/v6.2.0/dsh-acp-yulia-6.2.0.zip)，解压后选择同时包含 `package.json` 和 `antigravity-acp/` 的目录。
 - 也可以直接在 DSH 对话框中让 AI 助手帮你安装：`帮我安装插件 github:jiangxian349/dsh-acp-yulia`。
 
 <details>
@@ -88,6 +88,12 @@ dsh plugin --profile desktop add github:jiangxian349/dsh-acp-yulia#v6.1.0
 | **长对话更稳** | 默认锁定安全上下文窗口（Gemini 默认 512K 阈值），空闲回收后自动恢复原会话，文件与代码工具始终在本机执行。 |
 
 ---
+
+## 选择菜单中的模型
+
+在 **设置 → Antigravity 订阅 → 模型列表** 勾选要在 DSH 模型菜单中显示的模型。操作自动保存，刷新模型或热重载后仍然生效。取消勾选不会切换当前对话，也不会中断工具回传。
+
+首次使用默认全部显示。各线路的同名模型可独立选择。手动筛选后，这条线路新增的模型需要在这里勾选。「清空」会隐藏本插件的全部模型，设置页仍保留完整列表。「全选」恢复自动显示现有和新增模型。
 
 ## 可选配置
 
@@ -155,7 +161,7 @@ npm run test:real:soak  # 真实环境长时/并发/恢复压测
 | 文档 | 说明 |
 | --- | --- |
 | [docs/project-guide.md](docs/project-guide.md) | 完整项目技术文档（架构、代理、诊断修复、上下文与排障） |
-| [CHANGELOG.md](CHANGELOG.md) | 全部版本更新记录（当前 **v6.1.0**） |
+| [CHANGELOG.md](CHANGELOG.md) | 全部版本更新记录（当前 **v6.2.0**） |
 | [docs/publishing.md](docs/publishing.md) | 公开仓库边界与发布说明 |
 
 ---

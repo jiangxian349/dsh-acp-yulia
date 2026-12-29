@@ -3,6 +3,7 @@
  * hint-only auth check, single-flight deduplication, config persistence, and
  * HTTP/tool parity.
  */
+import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,7 +17,7 @@ writeFileSync(localFile, JSON.stringify({
 process.env.DSH_AGY_LOCAL_FILE = localFile
 process.env.DSH_AGY_DOCTOR = '1'
 
-const { doctorConfig, normalizeConfiguredModels, readLocalConfig, routes, saveDoctorConfig } = await import('../deployment.js')
+const { doctorConfig, normalizeConfiguredModels, readLocalConfig, routes, saveDoctorConfig, saveProxyConfig } = await import('../deployment.js')
 const { classifyAuthOutput } = await import('../doctor/auth.js')
 const { buildFailoverOrder, failoverClashNode } = await import('../doctor/clash.js')
 const { applyDoctor, classifyRepairableError, Doctor } = await import('../doctor/index.js')
@@ -25,6 +26,30 @@ const results = []
 function record(name, ok, detail = '') {
   results.push({ name, ok, detail })
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  — ${detail}` : ''}`)
+}
+
+{
+  const before = readFileSync(localFile, 'utf8')
+  const runtimes = ['primary', 'other'].map(provider => ({
+    route: { provider }, catalog: { list: () => [{ id: 'same' }, { id: 'other' }] },
+  }))
+  const doctor = new Doctor({}, runtimes)
+  assert.ok(doctor.visibility.update({ action: 'set', provider: 'primary', id: 'same', visible: false }).ok)
+  saveProxyConfig({ mode: 'direct' })
+  saveDoctorConfig({ enabled: false })
+  doctor.dispose()
+  const next = new Doctor({}, runtimes)
+  assert.equal(next.visibility.allows('primary', 'same'), false)
+  assert.equal(next.visibility.allows('other', 'same'), true)
+  assert.ok(next.visibility.update({ action: 'all' }).ok)
+  const restored = readLocalConfig()
+  assert.equal(restored.visibleModels, undefined)
+  assert.equal(restored.proxy.mode, 'direct')
+  assert.equal(restored.doctor.enabled, false)
+  assert.equal(restored.clientName, 'dsh')
+  next.dispose()
+  writeFileSync(localFile, before)
+  record('per-provider model choices survive proxy, policy edits and reload', true)
 }
 
 // 1. Failover priority ordering & quarantine
@@ -307,7 +332,7 @@ function record(name, ok, detail = '') {
   const toolJson = JSON.parse(toolRes.text)
   record(
     'HTTP API and antigravity_doctor tool share the same Doctor state & persisted config',
-    httpRoutes.size === 12 && httpRoutes.has('/api/agy-doctor/logs') && httpRoutes.has('/api/agy-doctor/models/refresh') && httpRoutes.has('/api/agy-doctor/proxy') && httpRoutes.has('/api/agy-doctor/proxy/test') && httpRoutes.has('/api/agy-doctor/proxy/sync') && cfgJson.ok === true && JSON.stringify(toolJson.config.clash.nodePriority) === JSON.stringify(['NodeX', 'NodeY']),
+    httpRoutes.size === 13 && httpRoutes.has('/api/agy-doctor/models/visibility') && httpRoutes.has('/api/agy-doctor/logs') && httpRoutes.has('/api/agy-doctor/models/refresh') && httpRoutes.has('/api/agy-doctor/proxy') && httpRoutes.has('/api/agy-doctor/proxy/test') && httpRoutes.has('/api/agy-doctor/proxy/sync') && cfgJson.ok === true && JSON.stringify(toolJson.config.clash.nodePriority) === JSON.stringify(['NodeX', 'NodeY']),
     `routes=${httpRoutes.size} priority=${JSON.stringify(toolJson.config.clash.nodePriority)}`,
   )
 }
